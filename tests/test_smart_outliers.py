@@ -93,6 +93,8 @@ def _run(synthetic) -> dict:
 
 def test_commands_trace_the_faults_to_their_antennas_and_the_target_scans_next_to_them(synthetic):
     report = _run(synthetic)
+    # Raw data: every scan aligned in phase, and the complex values tested (the phases with their own noise).
+    assert report["settings"]["align_phases"] and report["settings"]["use_phases"]
     commands = report["commands"]
     assert all("antenna='A3'" in c or "antenna='A1'" in c for c in commands), commands
     cal = [c for c in commands if "field='CAL'" in c]

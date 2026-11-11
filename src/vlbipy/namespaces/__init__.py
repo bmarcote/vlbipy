@@ -2167,8 +2167,9 @@ class FlagNamespace(Namespace):
             warnings.warn(f"{self._code}: off-source flagging failed ({exc}); continuing without it")
             return {}
 
-    #: Smart-outlier passes: stage -> (state step, data column, phases tested).
-    SMART_STAGES = {"precal": ("flag_smart_precal", "data", False),
+    #: Smart-outlier passes: stage -> (state step, data column, phases tested). Raw data are tested on the complex
+    #: values too: the phase part has its own noise, which takes up their wander (docs/smart_outliers_appendix.md).
+    SMART_STAGES = {"precal": ("flag_smart_precal", "data", True),
                     "phasecal": ("flag_smart_phasecal", "corrected", True),
                     "target": ("flag_smart_target", "corrected", False),
                     "manual": ("flag_smart_outliers", "corrected", True)}
@@ -2226,8 +2227,8 @@ class FlagNamespace(Namespace):
             ``precal`` (raw data of the calibrators, before any solve), ``phasecal`` (after the instrumental
             calibration and mbd2, on the phase-reference sources), ``target`` (after self-calibration, on the
             targets and check sources) or ``manual``. Sets the default column, whether the phases are tested
-            (not on raw data, nor on targets without phase self-calibration: ``[flagging.smart].target_phases``)
-            and the state step.
+            (always, raw data included, except on the targets unless ``[flagging.smart].target_phases``) and the
+            state step.
         column : str, optional
             ``data`` or ``corrected`` (the stage's by default).
         step : str, optional
@@ -2266,7 +2267,7 @@ class FlagNamespace(Namespace):
         column = column or default_column
         settings = {k: v for k, v in config.items() if k not in self.SMART_OPTIONS}
         settings.setdefault("align_phases", column == "data")
-        settings.setdefault("use_phases", phases and column != "data")
+        settings.setdefault("use_phases", phases)
         plan = obs.phaseref_plan()
         receivers = {} if stage == "target" else {ref: list(plan.receivers) for ref in plan.references}
         logger.info("smart outliers [{}]: {} on {} ({} phases)", stage, column, ", ".join(names),

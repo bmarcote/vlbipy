@@ -232,7 +232,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_flag.add_argument("--antenna-sigma", type=float, dest="antenna_sigma",
                         help="smart-outliers: threshold of an antenna's combined statistic (default 5)")
     p_flag.add_argument("--no-phases", action="store_true", dest="no_phases",
-                        help="smart-outliers: test the amplitudes only (phases not calibrated on the source itself)")
+                        help="smart-outliers: test the amplitudes only, as |V|-|M| (default: the complex values, "
+                             "the phases with their own noise)")
     p_flag.add_argument("--dry-run", action="store_true", dest="dry_run",
                         help="smart-outliers: write the flag commands and report under flags/, apply nothing")
 
