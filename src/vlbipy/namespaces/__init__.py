@@ -1549,10 +1549,26 @@ class CalibrateNamespace(Namespace):
         coverage = self._backend.calibrate.solution_coverage(self._code, table, obs.metadata)
         # Only the usable band can be solved: a subband with a single antenna has no baseline.
         usable = set(obs.metadata.usable_subbands) if obs.metadata else set()
+        # The scalar bandpass of an earlier pass flags an antenna's subband without signal, and applying it flagged
+        # the data: no solution there is the intended outcome, not a gap (RM015: MC spw0, GLONASS).
+        dropped: dict[str, set[int]] = {}
+        earlier = self._existing_table("scalar_bp") if "scalar_bandpass" in obs._state.completed() else None
+        if earlier is not None:
+            try:
+                levelled = self._backend.calibrate.solution_coverage(self._code, earlier, obs.metadata)
+            except BackendError as exc:
+                logger.debug("verify_solutions: could not read the earlier scalar bandpass: {}", exc)
+            else:
+                dropped = {name: set(range(max(usable, default=-1) + 1)) - spws for name, spws in levelled.items()}
         for name in antennas:
             recorded = set(obs.metadata.antennas[name].subbands) & usable if obs.metadata else set()
             solved = coverage.get(name, set())
             missing = sorted(recorded - solved)
+            intended = [s for s in missing if s in dropped.get(name, set())]
+            missing = [s for s in missing if s not in intended]
+            if intended:
+                logger.info("{}: {} has no {} solution in subband(s) {}, which the scalar bandpass of an earlier "
+                            "pass flagged (no signal)", self._code, name, table.cal_type, intended)
             if missing:
                 warnings.anomaly(f"{self._code}: {name} has no {table.cal_type} solution in "
                                  f"subband(s) {missing} although it recorded them")

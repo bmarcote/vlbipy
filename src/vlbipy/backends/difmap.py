@@ -234,6 +234,11 @@ def amplitude_calibration(obs, prefix: str, parent_ms: str, *, models=("current"
     except Exception:  # noqa: BLE001 - the JSON report on disk has the details anyway
         summary["report"] = {}
     logger.info("difmapy Bayesian gscale: best model {}; table {}", summary["best_model"], table)
+    stuck = [f"{run['model']}{'' if run.get('exclude') is None else ' without ' + str(run['exclude'])} -> "
+             f"{run['fallback']}" for run in (summary["report"].get("runs") or []) if run.get("fallback")]
+    if stuck:
+        logger.info("difmapy Bayesian gscale: {} model fit(s) stuck above a simpler model of their family, replaced "
+                    "by it: {}", len(stuck), ", ".join(stuck))
     return summary
 
 
