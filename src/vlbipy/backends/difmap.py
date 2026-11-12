@@ -313,6 +313,22 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     sol.amp = np.repeat(np.where(dead, 1.0, curve)[:, None, :], amp.shape[1], axis=1)
     sol.phs = np.zeros_like(sol.phs)
     sol.bad = sol.bad | np.repeat(dead[:, None, :], amp.shape[1], axis=1)
+    # Calibrate the difmap data with the table that is exported, not with the raw solve: the solve leaves every
+    # station at its own floating level, and a station the model cannot constrain runs away. V589B J1346-6024:
+    # its 1.7 mas Gaussian predicts ~0 Jy on HH's 9500 km baselines, so the solve scaled HH's noise down by orders of
+    # magnitude; the table (median-normalised) said HH x1, but difmap kept the solve, raised HH's weights by 1/g^2
+    # and every image after it had HH's fringe spacing as its beam (0.76 x 0.29 mas, peak 98 mJy of a 1.4 Jy
+    # source, rms 3.8 uJy) - and those numbers went into the summary.
+    trial.set_gains(snapshot["amp"] * sol.amp, snapshot["phs"], sol.bad)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        relative = level / np.nanmedian(level[np.isfinite(level) & (level > 0)]) if np.isfinite(level).any() else level
+    runaway = {names[a]: float(relative[a]) for a in range(min(len(names), relative.size))
+               if names[a] not in held and np.isfinite(relative[a]) and relative[a] > 0
+               and (relative[a] > max_factor or relative[a] < 1.0 / max_factor)}
+    if runaway:
+        logger.info("difmapy: the time-dependent amplitude solve moved {} by {} against the array as a whole (the model "
+                    "does not constrain them: no signal, or a model that is ~0 on their baselines); they keep their "
+                    "Bayesian level", ", ".join(runaway), ", ".join(f"x{v:.3g}" for v in runaway.values()))
     curve = np.where(dead, np.nan, curve)
     info = trial.savecaltable(f"{prefix}.ampt", outformat="CASA", ms=str(parent_ms), solutions=sol, quiet=False,
                               verbose=False)
@@ -320,6 +336,7 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     report["range"] = {names[a]: [float(np.nanmin(curve[:, a])), float(np.nanmax(curve[:, a]))]
                        for a in range(min(len(names), curve.shape[1]))
                        if np.isfinite(curve[:, a]).any() and np.nanmax(curve[:, a]) - np.nanmin(curve[:, a]) > 0.02}
+    report["runaway"] = runaway
     report["flagged"] = {names[a]: int(dead[:, a].sum()) for a in range(min(len(names), dead.shape[1])) if dead[:, a].any()}
     record = {"source": obs.source, "solint": solint, "improvement": improvement,
               "convention": "amplitude factor the visibilities of the station were multiplied by, normalised to its "
