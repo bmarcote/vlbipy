@@ -81,3 +81,17 @@ def test_amplitudes_of_the_scalar_bandpass_decide_a_weak_receptor(monkeypatch):
     assert ("manual", {"antenna": "WK", "correlation": "RR,RL,LR"}) in calls
     obs.config["flagging"]["weak_polarization_ratio"] = 8.0
     assert obs.flag.weak_polarizations_from_gains(levels) == {"CD": "LL"}
+
+
+def test_a_hand_the_fringe_survey_detects_is_not_flagged_for_lacking_scalar_bandpass_solutions(monkeypatch):
+    """V589C: KE's LCP had no scalar-bandpass solution on the phase calibrators (its RCP only a few), while the fringe
+    survey detects it on the fringe finder in every scan: weak there, not dead."""
+    obs, calls = _observation(monkeypatch)
+    survey = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 100.0, 45.0]] * 3)
+    obs._snr_surveys["FF"] = survey
+    levels = {"BB": {"ratio": None, "pairs": 0, "solved": {"RR": 4, "LL": 0}}}
+    assert obs.flag.weak_polarizations_from_gains(levels) == {}
+    assert calls == []
+    # Not detected in the survey either: flagged as before.
+    obs._snr_surveys["FF"] = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 2.0, 45.0]] * 3)
+    assert obs.flag.weak_polarizations_from_gains(levels) == {"BB": "LL"}

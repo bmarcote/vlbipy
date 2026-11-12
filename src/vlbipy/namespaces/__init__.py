@@ -37,6 +37,8 @@ logger = get_logger()
 
 #: Flagged-fraction above which a flag step is flagged as an anomaly.
 _HIGH_FLAG_FRACTION = 0.3
+#: Surveyed scans in which a hand is detected that keep it from being flagged as dead on the scalar bandpass alone.
+HAND_DETECTED_SCANS = 2
 
 TargetLike = Union[str, Source, Image, None]
 
@@ -2489,8 +2491,29 @@ class FlagNamespace(Namespace):
                       f"{'RCP' if hand == 'LL' else 'LCP'} in amplitude (scalar bandpass)"
             else:
                 continue
+            # The scalar bandpass is solved on the phase calibrators, where a weak station may solve a hand in
+            # no subband while the fringe finder shows it plainly (V589C: KE, RCP solved in 2 of 8 subbands, LCP
+            # in none; LCP detected at the same coherence as RCP in every fringe-finder scan). A hand the fringe
+            # survey detects is weak on these sources, not dead.
+            seen = self._hand_detections(antenna, hand)
+            if seen >= HAND_DETECTED_SCANS and "no amplitude solution" in how:
+                logger.info("flag[weak_polarization]: {} {} {}, but the fringe survey detects it in {} scan(s): weak "
+                            "on the phase calibrators, not dead; left unflagged", antenna,
+                            "LCP" if hand == "LL" else "RCP", how, seen)
+                continue
             flagged[antenna] = self._flag_hand(antenna, hand, how)
         return flagged
+
+    def _hand_detections(self, antenna: str, hand: str) -> int:
+        """Most scans in which one hand of ``antenna`` reaches the detection SNR, over the fringe surveys already made."""
+        detection = float(self._obs.config.get("calibration", {}).get("detection_snr", 7.0))
+        best = 0
+        for survey in list(getattr(self._obs, "_snr_surveys", {}).values()):
+            if survey is None or antenna not in survey.antennas or hand not in survey.snr:
+                continue
+            column = survey.antennas.index(antenna)
+            best = max(best, sum(1 for row in survey.snr[hand] if row[column] == row[column] and row[column] >= detection))
+        return best
 
     def _flag_hand(self, antenna: str, hand: str, why: str) -> str:
         """Flag one receptor of ``antenna``: its parallel hand and both cross hands, on every baseline."""
