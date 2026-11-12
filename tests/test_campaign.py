@@ -776,3 +776,23 @@ def test_deleted_joint_table_invalidates_cache(rig):
     assert not redone["failed"]
     assert table.is_dir()
     assert len(rig.calls["joint_model"]) == 2
+
+
+def test_an_epoch_whose_calibrators_all_moved_together_is_a_flux_scale_outlier():
+    """V589 (model fluxes of the 12-Nov-2026 run): D has both phase calibrators x2.1, the others are within 20%."""
+    from vlbipy.campaign import flux_scale_outliers
+    fluxes = {"J1346-6024": {"A": 1.075, "B": 1.385, "C": 1.16, "D": 2.376},
+              "J1355-6326": {"A": 0.611, "B": 0.6945, "C": 0.743, "D": 1.549}}
+    outliers = flux_scale_outliers(fluxes)
+    assert set(outliers) == {"D"}
+    assert 1.9 < outliers["D"]["J1346-6024"] < 2.2 and 2.0 < outliers["D"]["J1355-6326"] < 2.4
+
+
+def test_one_variable_calibrator_or_two_disagreeing_ones_are_not_a_flux_scale_problem():
+    from vlbipy.campaign import flux_scale_outliers
+    # Only one calibrator moved: variability.
+    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 1.1, "C": 2.5}, "P2": {"A": 0.5, "B": 0.52, "C": 0.5}}) == {}
+    # Both moved, but by very different factors.
+    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 1.1, "C": 3.0}, "P2": {"A": 0.5, "B": 0.52, "C": 0.7}}) == {}
+    # Two epochs only: no reference to tell which one is off.
+    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 2.0}, "P2": {"A": 0.5, "B": 1.0}}) == {}

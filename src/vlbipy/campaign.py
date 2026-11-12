@@ -93,6 +93,65 @@ def _epoch_flux(obs, source: str) -> Optional[float]:
     return float(np.median(fluxes)) if fluxes else None
 
 
+#: An epoch whose phase calibrators are all this factor (or its inverse) away from their flux density in the other
+#: epochs, and agree with each other within :data:`FLUX_SCALE_AGREEMENT`, has its own flux scale off.
+FLUX_SCALE_TOLERANCE = 1.3
+FLUX_SCALE_AGREEMENT = 1.25
+
+
+def flux_scale_outliers(fluxes: dict[str, dict[str, Optional[float]]], *, tolerance: float = FLUX_SCALE_TOLERANCE,
+                        agreement: float = FLUX_SCALE_AGREEMENT) -> dict[str, dict[str, float]]:
+    """Epochs whose calibrators are all brighter (or all fainter) than in the other epochs by the same factor.
+
+    One calibrator changing between epochs is variability; every calibrator of one epoch changing together, by
+    the same factor, is that epoch's amplitude scale (a-priori DPFU/Tsys, which the self-calibration only levels
+    between stations, never as a whole). V589D (LBA, 8.4 GHz): J1346-6024 and J1355-6326 both x2.1 against the
+    three other epochs - with DPFUs in the FITS-IDI that disagree between epochs by up to x10 for one station.
+
+    Parameters
+    ----------
+    fluxes : dict
+        ``{source: {epoch: flux density (Jy) or None}}``.
+    tolerance, agreement : float
+        Factor an epoch has to be off by on every calibrator, and the largest spread between its calibrators.
+
+    Returns
+    -------
+    dict
+        ``{epoch: {source: ratio to the median of the other epochs}}`` for the epochs that are off; a source counts
+        when at least two other epochs measured it, and an epoch needs two such sources.
+    """
+    ratios: dict[str, dict[str, float]] = {}
+    for source, per_epoch in fluxes.items():
+        known = {code: float(value) for code, value in per_epoch.items() if value and value > 0}
+        for code, value in known.items():
+            others = [flux for other, flux in known.items() if other != code]
+            if len(others) >= 2:
+                ratios.setdefault(code, {})[source] = value / float(np.median(others))
+    outliers = {}
+    for code, per_source in ratios.items():
+        values = np.array(list(per_source.values()))
+        if values.size < 2 or values.max() / values.min() > agreement:
+            continue
+        if (values > tolerance).all() or (values < 1.0 / tolerance).all():
+            outliers[code] = per_source
+    return outliers
+
+
+def check_flux_scale(observations: list, calibrators: list[str]) -> dict:
+    """Warn about an epoch whose flux scale is off against the others (:func:`flux_scale_outliers`); return the record."""
+    fluxes = {source: {obs.project_code: _epoch_flux(obs, source) for obs in observations if _has_source(obs, source)}
+              for source in calibrators}
+    outliers = flux_scale_outliers(fluxes)
+    for code, per_source in outliers.items():
+        factor = float(np.exp(np.mean(np.log(list(per_source.values())))))
+        warnings.warn(f"{code}: every phase calibrator is x{factor:.2f} against its flux density in the other epochs "
+                      f"({', '.join(f'{s} x{r:.2f}' for s, r in per_source.items())}): the flux scale of this epoch "
+                      f"is likely off (a-priori DPFU/Tsys of its stations), not the calibrators variable; its target "
+                      f"flux densities, and the combined images, carry this factor")
+    return {"fluxes_jy": fluxes, "outliers": outliers}
+
+
 def _own_model_sigma(obs, source: str) -> dict:
     """Station -> per-IF log-gain uncertainty that the epoch's own amplitude step found for ``source``.
 
@@ -420,6 +479,7 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
             logger.info("campaign {}: imaging {} again before the combination: {}", name, obs.project_code, reason)
             vlbi._image_all(obs, force=True, reimage=True)
     report["images_before"] = {obs.project_code: epoch_image_statistics(obs) for obs in observations}
+    report["flux_scale"] = check_flux_scale(observations, calibrators)
 
     changed: set[str] = set()
     for source in calibrators:
