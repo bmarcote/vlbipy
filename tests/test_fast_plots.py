@@ -180,3 +180,70 @@ def test_time_evolution_rows_lead_with_the_reference_antenna_and_skip_unrecorded
     match = np.flatnonzero((other == 3) & (times == ms["time"][row]))
     np.testing.assert_allclose(vis[match[0]], np.where(good, ms["data"][row], 0).sum(axis=0) / good.sum(axis=0),
                                rtol=1e-5)
+
+
+def _reads(ms):
+    """Plot reads of different kinds, fields and correlations (name -> callable)."""
+    path = ms["path"]
+    edges = np.linspace(ms["time"].min(), ms["time"].max(), 5)
+    starts = {1: float(ms["time"][ms["scan"] == 1].min()), 2: float(ms["time"][ms["scan"] == 2].min())}
+    return {
+        "dynamic": lambda: plot_read.read_dynamic_spectra(path, fields=["CAL"], column="DATA", corrs=[0, 1],
+                                                          edges=edges, workers=1),
+        "uvdistance": lambda: plot_read.read_uvdistance(path, fields=["TARGET"], column="DATA", corrs=[1],
+                                                        time_bin=6.0, scan_starts=starts, workers=1),
+        "spectrum": lambda: plot_read.read_spectrum(path, fields=["TARGET"], scans=None, column="DATA", corrs=[1],
+                                                    refant=0, workers=1),
+        "timeseries": lambda: plot_read.read_timeseries(path, fields=None, scans=None, column="DATA", corrs=None,
+                                                        refant=2, edges=edges, workers=1),
+        "total": lambda: plot_read.read_total_visibility(path, fields=None, column="DATA", corrs=[0], workers=1),
+        "phases": lambda: plot_read.read_subband_phases(path, fields=["CAL"], scans=[1], column="DATA",
+                                                        corrs=[0, 1], refant=1, first=1, last=7, workers=1),
+        "autocorr": lambda: plot_read.read_autocorr_spectrum(path, fields=None, scans=None, column="DATA",
+                                                             corrs=[0], workers=1),
+    }
+
+
+def _assert_same(left, right):
+    if isinstance(left, dict):
+        assert set(left) == set(right)
+        for key in left:
+            if key != "seconds":
+                _assert_same(left[key], right[key])
+    elif isinstance(left, (list, tuple)) and not isinstance(left, str):
+        assert len(left) == len(right)
+        for a, b in zip(left, right):
+            _assert_same(a, b)
+    elif (isinstance(left, np.ndarray) or np.isscalar(left)) and np.asarray(left).dtype.kind in "biufc":
+        np.testing.assert_allclose(np.asarray(left), np.asarray(right), rtol=1e-9, atol=1e-12)
+    elif isinstance(left, np.ndarray):
+        np.testing.assert_array_equal(left, right)
+    else:
+        assert left == right
+
+
+def test_shared_reads_give_every_reader_what_its_own_read_gives(ms, monkeypatch):
+    """One pass over the rows for every read of a plot set: the same products as reading each on its own."""
+    from vlbipy.solvers import msio
+    monkeypatch.setattr(plot_read, "PLOT_ROWS", 37)          # several row blocks, cut across runs and fields
+    reads = _reads(ms)
+    alone = {name: read() for name, read in reads.items()}
+    calls = []
+    original = plot_read.read_view_runs
+    monkeypatch.setattr(plot_read, "read_view_runs", lambda *a, **k: calls.append(1) or original(*a, **k))
+    shared = plot_read.shared_reads(ms["path"])
+    try:
+        for read in reads.values():
+            with pytest.raises(plot_read.Recorded):
+                read()
+        assert len(shared.requests) == len(reads) and not calls     # recorded, nothing read
+        shared.run(workers=1)
+        blocks = len(calls)
+        together = {name: read() for name, read in reads.items()}
+        assert len(calls) == blocks                                  # the replay reads nothing more
+    finally:
+        plot_read.end_shared()
+    nrows = msio.read_layout(ms["path"])["nrows"]
+    assert shared.passes == 1 and shared.rows == nrows and blocks == -(-nrows // 37)
+    for name in reads:
+        _assert_same(alone[name], together[name])

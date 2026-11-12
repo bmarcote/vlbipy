@@ -44,7 +44,7 @@ obs.run()
 | `apply` | full calibration (deferred on dask-ms) |
 | `reweight` | `statwt` from the calibrated scatter; then `flag.outliers` and a third pass |
 | `export.per_source` | split per source, export UVFITS |
-| `flag.statistics` | flagged fraction per antenna / subband over observable data; goes into the report |
+| `flag.statistics` | flagged fraction per antenna / subband over the recorded data left by the a-priori flags (their share reported apart); goes into the report |
 | `selfcal` | difmapy self-calibration of the calibrators, re-split; ends with the final `apply`, which writes CORRECTED_DATA |
 | `plot.diagnostics("corrected")` | the same plots on the calibrated data, with the final calibration |
 

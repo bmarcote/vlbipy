@@ -197,7 +197,7 @@ def test_selection_is_replanned_when_flagging_empties_an_antennas_stage_scan(mon
     obs.set_cal_selection(antennas, [first], plan)
     assert obs.calibrate.select_calibration_data() == (antennas, [first])       # nothing lost: reused as it is
 
-    def summary(code, where=""):
+    def summary(code, where="", exclude_apriori=True):
         """JB has no unflagged data left in the first scan."""
         lost = where.endswith(f"== {first}")
         return {"antenna": {name: {"flagged": 100 if lost and name == "JB" else 10, "observable": 100,

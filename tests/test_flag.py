@@ -319,6 +319,97 @@ def test_native_summary_matches_the_taql_summary(ms, monkeypatch):
     assert backend.flag.flagged_fraction("p") == pytest.approx(CasaFlagOps(backend).flagged_fraction("p"))
 
 
+def _version_flags(vis, name):
+    from vlbipy.solvers.flagmanager import versions_dir
+    tb = casatools.table()
+    tb.open(str(versions_dir(vis) / f"flags.{name}"))
+    try:
+        return np.ascontiguousarray(np.asarray(tb.getcol("FLAG")).T)
+    finally:
+        tb.close()
+
+
+def _with_apriori_flags(vis):
+    """As the pipeline does it: import flags, flag.apriori (EF in scan 1), then a calibration flag (JB, spw 1)."""
+    from vlbipy.flag_snapshots import APRIORI_START, record_apriori
+    from vlbipy.solvers import flagmanager
+    imported = np.concatenate([_read(part)["FLAG"] for part in _parts_of(vis)])
+    flagmanager.save_version(vis, "as_imported")
+    flagmanager.save_version(vis, APRIORI_START)
+    _flag(vis, antenna="EF", scan="1")
+    assert record_apriori(vis) == flagdata.APRIORI_FLAG_VERSION
+    assert APRIORI_START not in {name for name, _ in flagmanager.list_versions(vis)}
+    _flag(vis, antenna="JB", spw="1")
+    return imported
+
+
+def _parts_of(vis):
+    return [vis / "SUBMSS" / name for name in sorted(p.name for p in (vis / "SUBMSS").glob("*.ms"))] \
+        if (vis / "SUBMSS").is_dir() else [vis]
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_count_flags_leaves_the_a_priori_flags_out(ms, mms, multi, monkeypatch):
+    from vlbipy.solvers import flagmanager
+    vis = mms if multi else ms
+    monkeypatch.setattr(flagmanager, "_parts", _parts_of)        # the fixture Multi-MS has no concat table.dat
+    imported = _with_apriori_flags(vis)
+    main = {name: np.concatenate([_read(part)[name] for part in _parts_of(vis)])
+            for name in ("FLAG", "DATA", "ANTENNA1", "ANTENNA2")}
+    apriori = _version_flags(vis, flagdata.APRIORI_FLAG_VERSION)
+    ef = 0
+    np.testing.assert_array_equal(apriori, imported | (main["FLAG"] & ((main["ANTENNA1"] == ef) |
+                                                                       (main["ANTENNA2"] == ef))[:, None, None]
+                                                       & apriori))     # import flags plus what flag.apriori added
+    assert apriori.sum() > imported.sum()
+    usable = (main["DATA"] != 0) & (main["ANTENNA1"] != main["ANTENNA2"])[:, None, None]
+    counts = count_flags(vis, workers=1)
+    assert counts["reference"] is not None
+    assert int(counts["apriori"].sum()) == int((apriori & usable).sum())
+    assert int(counts["observable"].sum()) == int((~apriori & usable).sum())
+    assert int(counts["flagged"].sum()) == int((main["FLAG"] & ~apriori & usable).sum())
+    every = count_flags(vis, workers=1, exclude_apriori=False)
+    assert every["reference"] is None and not every["apriori"].any()
+    assert int(every["observable"].sum()) == int(usable.sum())
+    assert int(every["flagged"].sum()) == int((main["FLAG"] & usable).sum())
+
+
+def test_record_apriori_keeps_flags_of_an_earlier_run_out(ms):
+    """Flags still in place from an earlier run are not a-priori flags, even where flag.apriori flags too."""
+    from vlbipy.flag_snapshots import APRIORI_START, record_apriori
+    from vlbipy.solvers import flagmanager
+    flagmanager.save_version(ms, "as_imported")
+    imported = _read(ms)["FLAG"]
+    _flag(ms, antenna="JB")                                      # left over from a previous run
+    flagmanager.save_version(ms, APRIORI_START)
+    _flag(ms, antenna="EF")
+    record_apriori(ms)
+    main = _read(ms)
+    apriori = _version_flags(ms, flagdata.APRIORI_FLAG_VERSION)
+    jb_only = ((main["ANTENNA1"] == 1) | (main["ANTENNA2"] == 1)) & ~((main["ANTENNA1"] == 0) |
+                                                                     (main["ANTENNA2"] == 0))
+    ef = ((main["ANTENNA1"] == 0) | (main["ANTENNA2"] == 0)) & (main["ANTENNA1"] != main["ANTENNA2"])
+    assert apriori[ef & ~((main["ANTENNA1"] == 1) | (main["ANTENNA2"] == 1))].all()
+    np.testing.assert_array_equal(apriori[jb_only], imported[jb_only])
+
+
+def test_native_summary_matches_the_taql_summary_with_a_priori_flags(ms, monkeypatch):
+    pytest.importorskip("daskms")
+    from vlbipy.backends.casa import CasaFlagOps
+    from vlbipy.backends.dask_ms import DaskMsBackend
+    _with_apriori_flags(ms)
+    backend = DaskMsBackend(str(Path(ms).parent))
+    monkeypatch.setattr(backend, "ms_path", lambda code: Path(ms))
+    native, taql = backend.flag.summary("p"), CasaFlagOps(backend).summary("p")
+    assert native == taql
+    assert native["apriori"] > 0 and 0 < native["apriori_fraction"] < 1
+    assert native["antenna"]["EF"]["apriori_fraction"] > native["antenna"]["MC"]["apriori_fraction"]
+    assert backend.flag.flagged_fraction("p") == pytest.approx(CasaFlagOps(backend).flagged_fraction("p"))
+    every = backend.flag.summary("p", exclude_apriori=False)
+    assert every == CasaFlagOps(backend).summary("p", exclude_apriori=False)
+    assert every["fraction"] > native["fraction"] and every["apriori"] == 0
+
+
 def test_flagdata_falls_back_to_casa_for_what_it_cannot_do_natively(ms, monkeypatch):
     pytest.importorskip("daskms")
     from vlbipy.backends.dask_ms import NativeFlagTasks

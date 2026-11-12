@@ -217,7 +217,12 @@ def _solve_block(block: dict, setup: dict, spw_sel: dict, spw_groups: list[list[
             solution = fringefit_interval(data, refant, t_sol=t_sol, priors=prior, prior_window=prior_window,
                                           **solve_kwargs)
             table = solution.to_fparam()
-            rows.append({"time": t_sol, "interval": 0.0 if not np.isfinite(solint_sec) else solint_sec,
+            # Antennas with any unflagged sample in this interval (see _departs_from_prediction).
+            usable = ~np.asarray(block["flag"][keep], dtype=bool).reshape(int(keep.sum()), -1).all(axis=1)
+            has_data = np.zeros(nant, dtype=bool)
+            has_data[np.asarray(block["antenna1"][keep])[usable]] = True
+            has_data[np.asarray(block["antenna2"][keep])[usable]] = True
+            rows.append({"time": t_sol, "has_data": has_data, "interval": 0.0 if not np.isfinite(solint_sec) else solint_sec,
                          "field_id": field_id, "scan": scan, "spw": int(min(group)), "refant": refant,
                          "f_ref_hz": solution.f_ref_hz, "nchan_sel": int(chans.size * len(group)), **table,
                          "n_prior": int(np.count_nonzero(solution.prior_used)),
@@ -303,11 +308,17 @@ def predict_from_previous(rows: list[dict], nprev: int = 3, min_snr: float = PRE
 
 
 def _departs_from_prediction(row: dict, prediction: np.ndarray, window) -> bool:
-    """Whether an antenna with a prediction was flagged or solved outside its window (see predict_from_previous)."""
+    """Whether an antenna with a prediction was flagged or solved outside its window (see predict_from_previous).
+
+    An antenna without unflagged data in the interval (``row["has_data"]``: not scheduled in the scan, or flagged
+    out) is flagged by necessity, and searching again cannot solve it: it does not count. On RM015 (T6 and HH
+    in part of the scans) such antennas alone sent 5 of 65 intervals through the second search.
+    """
     fparam, flag = row["fparam"], row["flag"]
+    has_data = np.asarray(row.get("has_data", np.ones(fparam.shape[0], dtype=bool)), dtype=bool)
     for pol in range(2):
         delay0, rate0 = prediction[:, pol, 0], prediction[:, pol, 1]
-        known = np.isfinite(delay0) & np.isfinite(rate0)
+        known = np.isfinite(delay0) & np.isfinite(rate0) & has_data
         if not known.any():
             continue
         flagged = flag[:, 4 * pol + 1]

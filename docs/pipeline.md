@@ -127,13 +127,16 @@ Uses a CASA cal library rather than parallel `gaintable`/`interp`/`spwmap`
 lists — see [The cal libraries](usage/index.md#the-cal-libraries) for the
 format.
 
-`apply(defer=True)`, which the pipeline uses for every application before
-the last one, lets the dask-ms backend skip writing CORRECTED_DATA: it writes
-the calibration flags and records the chain, and the readers of the corrected
-data calibrate DATA as they read it (see
-[Deferred application](backends/index.md#deferred-application)).
-`calibrate.write_corrected()` writes the column; the pipeline calls it before
-the calibrated diagnostics. Other backends apply as usual.
+`apply(defer=True)`, which the pipeline uses for every application, lets the
+dask-ms backend skip writing CORRECTED_DATA: it writes the calibration flags
+and records the chain, and the readers of the corrected data calibrate DATA as
+they read it (see [Deferred application](backends/index.md#deferred-application)).
+Reading DATA through the chain costs the same disk reads as reading a written
+column, so writing it only adds a full read and write of the data set (20 min
+of a 70 GB EVN experiment on a spinning disk). `calibrate.write_corrected()`
+writes the column; the pipeline calls it only before something reads the column
+itself (a CASA task, jplotter), or at the end of the run with
+`[calibration].write_corrected = true`. Other backends apply as usual.
 
 ### `calibrate.fringefit`
 
@@ -202,8 +205,17 @@ until now, so the pipeline flags outliers again and re-runs the whole chain
 ### `flag.statistics`
 
 Flagged fraction overall and per antenna / subband, counted over observable
-data only (no autocorrelations, no never-recorded visibilities), so an
-antenna at 100% really lost the data it recorded. Included in `report()`.
+data only: no autocorrelations, no never-recorded visibilities (a station
+absent from a scan, a subband it did not observe), and no a-priori flags
+(the import's and the observatory flag file's: off source, slewing, known
+station problems). `flag.apriori` keeps the latter as the flag version
+`apriori` (only what it newly flagged plus the import's flags, never flags
+an earlier run left in place); every flagged fraction in the log after it
+("... of the data left by the a-priori flags") is what the reduction itself
+flagged, and the a-priori share is reported apart (`apriori_fraction`, overall
+and per antenna / subband). A measurement set without that version (reduced
+by an older vlbipy) is counted over all its recorded data. Included in
+`report()`.
 
 ### `calibrate.second_pass`
 

@@ -405,3 +405,7 @@ def test_predict_from_previous_uses_the_median_of_up_to_three_previous_solutions
     assert np.isnan(pred[4][0]).all()                               # the reference antenna has no prediction
     assert _departs_from_prediction(rows[3], pred[3], (2.0, 1e-12))      # 10 ns against ~1.1
     assert not _departs_from_prediction(rows[4], pred[4], (2.0, 1e-12))
+    # A flagged antenna departs only when it had data in the interval (RM015: T6/HH absent from many scans).
+    assert _departs_from_prediction(rows[5], pred[5], (2.0, 1e-12))
+    absent = dict(rows[5], has_data=np.array([True, False, True]))
+    assert not _departs_from_prediction(absent, pred[5], (2.0, 1e-12))

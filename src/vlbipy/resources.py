@@ -105,13 +105,18 @@ def _cgroup_dirs(controller: str) -> list[Path]:
     return []
 
 
-def cgroup_memory_room() -> Optional[int]:
+def cgroup_memory_room(hard: bool = False) -> Optional[int]:
     """Bytes this process's cgroups still let it take before their memory limit, or None when no cgroup
-    above it has one. Page cache they could drop (``inactive_file``) counts as room."""
+    above it has one. Page cache they could drop (``inactive_file``) counts as room.
+
+    The limit is the lower of ``memory.max`` and ``memory.high`` (v2), or with ``hard`` ``memory.max`` alone:
+    above ``memory.high`` the kernel only reclaims and throttles, so it is where new work should stop, not a
+    reason to kill running work."""
     room = None
     for directory in _cgroup_dirs("memory"):
         if (directory / "memory.max").exists():                         # v2
-            limits = [_int(_read(directory / name)) for name in ("memory.max", "memory.high")]
+            names = ("memory.max",) if hard else ("memory.max", "memory.high")
+            limits = [_int(_read(directory / name)) for name in names]
             used = _int(_read(directory / "memory.current"))
             reclaimable = _stat_value(directory / "memory.stat", "inactive_file")
         else:                                                            # v1
@@ -196,13 +201,56 @@ def total_memory() -> Optional[int]:
     return None
 
 
-def available_memory() -> Optional[int]:
+def available_memory(hard: bool = False) -> Optional[int]:
     """Bytes of memory new work can take without swapping or reaching a cgroup limit, or None when unknown.
 
-    The smaller of the system's available memory and the room left under this process's cgroups.
+    The smaller of the system's available memory and the room left under this process's cgroups (below their
+    hard limit only, with ``hard``: see :func:`cgroup_memory_room`).
     """
-    figures = [value for value in (_system_available_memory(), cgroup_memory_room()) if value is not None]
+    figures = [value for value in (_system_available_memory(), cgroup_memory_room(hard=hard)) if value is not None]
     return min(figures) if figures else None
+
+
+#: Environment variable overriding :func:`memory_reserve` (e.g. ``4G`` on a desktop that also runs a browser).
+MEMORY_RESERVE_ENV = "VLBIPY_MEMORY_RESERVE"
+
+
+def memory_reserve() -> int:
+    """Bytes of available memory vlbipy always leaves to the rest of the machine: ``$VLBIPY_MEMORY_RESERVE``,
+    else 10 % of the physical memory and at least 2 GiB (the desktop, the terminal, the file cache the
+    data are read through). Below it new worker jobs wait; below half of it a running one is stopped.
+
+    "Available" (Linux ``MemAvailable``) counts file cache as free, but while the data are read from a busy
+    disk much of it is refaulted as fast as it is dropped, and with little swap the kernel's out-of-memory
+    killer fires while ~1 GB still looks available (RM015, 2026-11-12): hence the margin."""
+    configured = os.environ.get(MEMORY_RESERVE_ENV, "").strip()
+    if configured:
+        return max(0, parse_size(configured))
+    total = total_memory() or 0
+    return max(2 << 30, int(0.10 * total))
+
+
+def process_rss(pid: int) -> Optional[int]:
+    """Resident memory of process ``pid`` in bytes (psutil, else Linux ``/proc``, else ``ps``), or None."""
+    try:
+        import psutil  # noqa: WPS433 - optional
+        return int(psutil.Process(pid).memory_info().rss)
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001 - the process is gone
+        return None
+    text = _read(_PROC_ROOT / str(pid) / "statm")
+    if text:
+        try:
+            return int(text.split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (IndexError, ValueError, OSError):
+            return None
+    try:
+        output = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True,
+                                timeout=5, check=True).stdout
+        return int(output.strip()) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def usable_cpus() -> int:

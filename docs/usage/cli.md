@@ -105,8 +105,14 @@ Steps already recorded as complete are skipped:
 ```bash
 --scratch              # re-run: forget all progress, reset the data and run again
 --from-step bandpass   # invalidate that step and everything after it
+--restore-flags        # start from the flags the first step to run had last time (implied by --scratch)
 --force                # kept for compatibility: same as --scratch
 ```
+
+Flags only accumulate, so `--from-step` alone re-runs on the flags the previous run's later steps left. Every step
+keeps the flags it starts from as a CASA flag version (`<ms>.flagversions/flags.pipeline_<step>`, written only when
+they changed since the previous step; `[flagging].snapshots = false` turns this off), and `--restore-flags` puts
+back those of the step the run starts from.
 
 ## The ionosphere
 

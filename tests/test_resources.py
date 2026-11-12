@@ -59,6 +59,7 @@ def test_cgroup_v2_memory_high_counts_as_the_limit(fake_host):
     _write(cgroup, {"a.service/memory.max": f"{10 * GB}\n", "a.service/memory.high": f"{6 * GB}\n",
                     "a.service/memory.current": f"{2 * GB}\n", "a.service/memory.stat": "inactive_file 0\n"})
     assert resources.available_memory() == 4 * GB
+    assert resources.available_memory(hard=True) == 8 * GB              # above memory.high only throttling
 
 
 def test_container_sees_only_its_own_cgroup_root(fake_host):

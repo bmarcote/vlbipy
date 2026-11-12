@@ -623,6 +623,44 @@ def test_scalar_bandpass_is_normalised_per_antenna(tmp_path, monkeypatch):
     assert dropped == ["BB spw 3 pol 0", "BB spw 3 pol 1"] and filled == []
 
 
+
+def test_scalar_bandpass_flags_by_signal_not_by_gain(tmp_path, monkeypatch):
+    """A subband well below its antenna's level but with the SNR of the others is corrected (a wrong Tsys); one
+    whose SNR collapsed is flagged (no signal), whatever its gain."""
+    import numpy as np
+    from vlbipy.backends.casa import CasaCalibrationOps
+
+    class FakeTable:
+        store: dict = {}
+
+        def open(self, path, nomodify=True):
+            return True
+
+        def getcol(self, name):
+            return FakeTable.store[name].copy()
+
+        def putcol(self, name, value):
+            FakeTable.store[name] = np.array(value)
+
+        def close(self):
+            pass
+
+    #   AA: subbands 1-2 at 0.44 of the level with full SNR (RM015 T6); BB: subband 0 at 0.6 with SNR 13 (RM015 Mc)
+    amplitude = np.array([1.0, 0.44, 0.44, 1.0, 0.6, 1.0, 1.05, 0.95])
+    snr = np.array([150.0, 140, 160, 150, 13, 150, 160, 155])
+    FakeTable.store.update(CPARAM=np.tile(amplitude.astype(complex), (2, 1, 1)), FLAG=np.zeros((2, 1, 8), bool),
+                           SNR=np.tile(snr, (2, 1, 1)), FIELD_ID=np.zeros(8, int),
+                           ANTENNA1=np.repeat([0, 1], 4), SPECTRAL_WINDOW_ID=np.tile(np.arange(4), 2))
+    ops = CasaCalibrationOps.__new__(CasaCalibrationOps)
+    ops._backend = type("B", (), {"tools": type("T", (), {"table": staticmethod(FakeTable)})()})()
+    monkeypatch.setattr(ops, "_table_antenna_names", lambda path: ["AA", "BB"])
+    dropped, _ = ops._normalise_per_antenna(tmp_path)
+    flags = FakeTable.store["FLAG"][0, 0]
+    assert not flags[:4].any()                                         # T6-like: levelled, not flagged
+    assert flags[4] and not flags[5:].any()                            # Mc-like: flagged on its SNR
+    assert dropped == ["BB spw 0 pol 0", "BB spw 0 pol 1"]
+
+
 def test_scalar_bandpass_leaves_unsolved_solutions_at_one(tmp_path, monkeypatch):
     """An antenna/subband the solver flagged gets gain 1, unflagged; a wholly unsolved antenna too."""
     import numpy as np

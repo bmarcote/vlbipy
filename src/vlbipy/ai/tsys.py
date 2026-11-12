@@ -489,6 +489,10 @@ def repair_table(caltable, decisions: dict, *, despike_sigma: float = 6.0) -> di
                         ok = np.isfinite(smoothed)
                         fparam[g[ok], 0, p] = smoothed[ok]
                         counts["smoothed"] += int(changed.sum())
+                    # 5. fill short gaps from the good neighbours (as AIPS TYSMO does): a flagged Tsys sample flags
+                    # every visibility it calibrates, so a few unphysical samples on the one bandpass scan threw
+                    # away a whole subband of an antenna (RM015 WB spw1: 8 samples at 0.7 K on 12:01-12:03).
+                    counts["filled"] = counts.get("filled", 0) + _fill_gaps(fparam, flags, rows, times, p)
                     exponent = float(d.get("exponent", 1.0))
                     if exponent != 1.0:
                         # The raw amplitudes follow Tsys^(-exponent/2): an absorbing atmosphere attenuates the
@@ -509,6 +513,45 @@ def repair_table(caltable, decisions: dict, *, despike_sigma: float = 6.0) -> di
     finally:
         handle.close()
     counts.setdefault("opacity", 0)
+    counts.setdefault("filled", 0)
     logger.info("tsys repair: {substituted} substituted, {rescaled} rescaled, {flagged} flagged, {smoothed} smoothed, "
-                "{opacity} opacity-corrected value(s)", **counts)
+                "{filled} filled from neighbours, {opacity} opacity-corrected value(s)", **counts)
     return counts
+
+
+#: Longest distance (s) to a good Tsys sample over which a flagged one is filled in (:func:`_fill_gaps`).
+FILL_MAX_GAP = 600.0
+
+
+def _fill_gaps(fparam: np.ndarray, flags: np.ndarray, rows: np.ndarray, times: np.ndarray, p: int,
+               max_gap: float = FILL_MAX_GAP) -> int:
+    """Fill the flagged (or non-positive) samples of one time-ordered Tsys series in place; returns the count.
+
+    A sample with good samples within ``max_gap`` seconds on both sides takes their linear interpolation in time;
+    with one only, that sample's value (the start or end of the run, or of a station's schedule). Samples further
+    than ``max_gap`` from any good one stay flagged.
+    """
+    v = fparam[rows, 0, p]
+    good = ~flags[rows, 0, p] & (v > 0) & np.isfinite(v)
+    bad = ~good
+    if not bad.any() or not good.any():
+        return 0
+    t, tg, vg = times[rows], times[rows][good], v[good]
+    tb = t[bad]
+    after = np.searchsorted(tg, tb, side="left")                 # first good sample at or after
+    before = after - 1
+    dt_b = np.where(before >= 0, tb - tg[np.clip(before, 0, tg.size - 1)], np.inf)
+    dt_a = np.where(after < tg.size, tg[np.clip(after, 0, tg.size - 1)] - tb, np.inf)
+    near_b, near_a = dt_b <= max_gap, dt_a <= max_gap
+    new = np.full(tb.size, np.nan)
+    both = near_b & near_a
+    new[both] = np.interp(tb[both], tg, vg)
+    only_b = near_b & ~near_a
+    new[only_b] = vg[before[only_b]]
+    only_a = near_a & ~near_b
+    new[only_a] = vg[after[only_a]]
+    fill = np.isfinite(new)
+    idx = rows[np.flatnonzero(bad)[fill]]
+    fparam[idx, 0, p] = new[fill]
+    flags[idx, 0, p] = False
+    return int(fill.sum())

@@ -41,7 +41,6 @@ import datetime as _dt
 import os
 import re
 import time as _time
-import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -57,6 +56,9 @@ logger = get_logger()
 FLAG_ROWS = 200_000
 #: Name of the per-part cache of the rows whose DATA is exactly zero.
 OBSERVABLE_CACHE = ".vlbipy_observable.npz"
+#: Flag version holding the a-priori flags (the import's and the observatory's flag file), saved by
+#: ``flag.apriori``; the flag statistics leave those cells out (:func:`count_flags`).
+APRIORI_FLAG_VERSION = "apriori"
 #: Keys a command may carry that do not change what is flagged.
 _IGNORED_KEYS = {"vis", "flagbackup", "reason", "savepars", "cmdreason", "datacolumn", "display", "action",
                  "quackmode", "quackincrement", "inpfile", "mode", "outfile", "tbuff"}
@@ -607,15 +609,24 @@ def _observable_cache(path: str, handle, nrows: int, chunk_rows: int) -> dict:
     return result
 
 
-def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows: int = FLAG_ROWS) -> dict:
-    """Worker job: flagged and observable cross-correlation cells of one part per (antenna1, antenna2, ddid)."""
-    flagged = np.zeros(nant * nant * nddid, dtype=np.int64)
-    observable = np.zeros(nant * nant * nddid, dtype=np.int64)
+def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows: int = FLAG_ROWS,
+                   reference: str = "", offset: int = 0) -> dict:
+    """Worker job: flagged and observable cross-correlation cells of one part per (antenna1, antenna2, ddid).
+
+    With ``reference`` (a flag version table of the whole measurement set, whose rows ``offset`` on are this
+    part's), the cells flagged there are taken out of both counts and counted as ``apriori`` instead.
+    """
+    size = nant * nant * nddid
+    flagged = np.zeros(size, dtype=np.int64)
+    observable = np.zeros(size, dtype=np.int64)
+    apriori = np.zeros(size, dtype=np.int64)
+    out = {"flagged": flagged, "observable": observable, "apriori": apriori}
     handle = open_table(path, engine=engine)
+    ref = open_table(reference, engine=engine) if reference else None
     try:
         nrows = handle.nrows()
         if nrows == 0:
-            return {"flagged": flagged, "observable": observable}
+            return out
         ant1 = np.asarray(handle.getcol("ANTENNA1"), dtype=np.int64)
         ant2 = np.asarray(handle.getcol("ANTENNA2"), dtype=np.int64)
         ddid = np.asarray(handle.getcol("DATA_DESC_ID"), dtype=np.int64)
@@ -631,41 +642,91 @@ def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows:
             flag = np.asarray(handle.getcol("FLAG", start, stop - start), dtype=bool)
             ncell = flag[0].size
             full = weight[start:stop]
-            per_row = flag.reshape(flag.shape[0], -1).sum(axis=1)
-            flagged += np.bincount(key[start:stop][full], weights=per_row[full],
-                                   minlength=flagged.size).astype(np.int64)
-            observable += np.bincount(key[start:stop][full], minlength=observable.size) * ncell
+            keys = key[start:stop][full]
+            if ref is None:
+                excluded = None
+                per_row = flag.reshape(flag.shape[0], -1).sum(axis=1)
+                observable += np.bincount(keys, minlength=size) * ncell
+            else:
+                excluded = np.asarray(ref.getcol("FLAG", offset + start, stop - start), dtype=bool)
+                per_row = (flag & ~excluded).reshape(flag.shape[0], -1).sum(axis=1)
+                gone = excluded.reshape(flag.shape[0], -1).sum(axis=1)
+                observable += np.bincount(keys, weights=ncell - gone[full], minlength=size).astype(np.int64)
+                apriori += np.bincount(keys, weights=gone[full], minlength=size).astype(np.int64)
+            flagged += np.bincount(keys, weights=per_row[full], minlength=size).astype(np.int64)
             partial = cache["partial_rows"]
             for row in partial[np.searchsorted(partial, start):np.searchsorted(partial, stop)]:
                 if ant1[row] == ant2[row]:
                     continue
                 cells = cache["partial_mask"][partial_of[int(row)]]
+                if excluded is not None:
+                    apriori[key[row]] += int(np.count_nonzero(cells & excluded[row - start]))
+                    cells = cells & ~excluded[row - start]
                 flagged[key[row]] += int(np.count_nonzero(flag[row - start] & cells))
                 observable[key[row]] += int(np.count_nonzero(cells))
     finally:
         handle.close()
-    return {"flagged": flagged, "observable": observable}
+        if ref is not None:
+            ref.close()
+    return out
 
 
-def count_flags(ms, *, workers: Optional[int] = None) -> dict:
+def apriori_reference(ms) -> Optional[Path]:
+    """The flag version holding the a-priori flags of ``ms`` (:data:`APRIORI_FLAG_VERSION`), or None."""
+    from .flagmanager import versions_dir
+    table = versions_dir(ms) / f"flags.{APRIORI_FLAG_VERSION}"
+    return table if (table / "table.dat").is_file() else None
+
+
+def count_flags(ms, *, workers: Optional[int] = None, exclude_apriori: bool = True) -> dict:
     """Flagged and observable cross-correlation cells per (antenna1, antenna2, data description).
+
+    Observable cells are the recorded (not exactly zero) cross-correlations. With ``exclude_apriori`` and an
+    a-priori flag version (:func:`apriori_reference`), the cells flagged a priori (off source, slewing, known
+    station problems, correlator flags) are not observable either: they are counted apart, as ``apriori``, so
+    the fractions describe what the reduction flagged.
 
     Returns
     -------
     dict
-        ``flagged`` and ``observable`` arrays of shape ``(nant, nant, nddid)``, ``antenna_names`` and
+        ``flagged``, ``observable`` and ``apriori`` arrays of shape ``(nant, nant, nddid)`` (``apriori`` all
+        zero without a reference), ``antenna_names``, ``reference`` (the version table, or None) and
         ``seconds``.
     """
+    from .flagmanager import _parts
     started = _time.perf_counter()
     engine = table_engine()
     setup = read_setup(ms, engine=engine)
     nant, nddid = len(setup["antenna_names"]), len(setup["ddid_to_spw"])
-    results = run_jobs("vlbipy.solvers.flagdata:count_part_job",
-                       [{"path": p, "engine": engine, "nant": nant, "nddid": nddid} for p in ms_parts(ms)], workers)
+    reference = apriori_reference(ms) if exclude_apriori else None
+    offsets: dict[str, int] = {}
+    if reference is not None:
+        row = 0
+        for part in _parts(ms):                      # the order the flag version stores the rows in
+            offsets[str(Path(part).resolve())] = row
+            handle = open_table(part, engine=engine)
+            try:
+                row += handle.nrows()
+            finally:
+                handle.close()
+        ref_handle = open_table(reference, engine=engine)
+        try:
+            if ref_handle.nrows() != row:
+                logger.warning("flag statistics: the a-priori flag version of {} has {} rows, the data {}; "
+                               "counting without it", Path(ms).name, ref_handle.nrows(), row)
+                reference = None
+        finally:
+            ref_handle.close()
+    jobs = [{"path": p, "engine": engine, "nant": nant, "nddid": nddid,
+             "reference": str(reference) if reference is not None else "",
+             "offset": offsets.get(str(Path(p).resolve()), 0)} for p in ms_parts(ms)]
+    results = run_jobs("vlbipy.solvers.flagdata:count_part_job", jobs, workers)
     shape = (nant, nant, nddid)
     return {"flagged": sum(r["flagged"] for r in results).reshape(shape),
             "observable": sum(r["observable"] for r in results).reshape(shape),
-            "antenna_names": setup["antenna_names"], "seconds": _time.perf_counter() - started}
+            "apriori": sum(r["apriori"] for r in results).reshape(shape),
+            "antenna_names": setup["antenna_names"], "reference": reference,
+            "seconds": _time.perf_counter() - started}
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +734,8 @@ def count_flags(ms, *, workers: Optional[int] = None) -> dict:
 # ---------------------------------------------------------------------------
 #: Rows per amplitude job: bounds a worker's memory (64 channels x 2 hands of complex64: ~200 MB).
 AMPLITUDE_ROWS = 200_000
+#: Rows turned into amplitudes at a time inside an amplitude job (bounds the temporaries).
+AMPLITUDE_SLICE_ROWS = 16_384
 
 
 def row_amplitude_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int,
@@ -684,14 +747,22 @@ def row_amplitude_job(*, specs: list[dict], column: str, corrs: Optional[list[in
     if not block:
         return {}
     values = block.pop(column)
-    # In double precision and over the (correlation, channel, row) view: what casatools hands the CASA reader
-    # (complex128, Fortran order), so the sums run in the same order and agree with it to the last bit.
-    amplitude = np.hypot(values.real.astype(np.float64), values.imag.astype(np.float64))
-    del values
-    amplitude[np.asarray(block.pop("FLAG"), dtype=bool)] = np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)          # rows with every sample flagged
-        amplitude = np.nanmean(amplitude.T, axis=(0, 1))
+    flags = np.asarray(block.pop("FLAG"), dtype=bool)
+    # Amplitudes in the precision of the stored visibilities (single, as is the result), summed with a
+    # double-precision accumulator: within one float32 ulp of a full double-precision computation and ~4x
+    # faster. In row slices so the temporaries stay small: whole-block float64 temporaries once took ~1.7 GB
+    # per worker on full-polarisation 64-channel data and a full pool of them exhausted a 32 GB machine
+    # (RM015, flag_quack OOM). Each row's mean only involves that row.
+    amplitude = np.empty(values.shape[0], dtype=np.float64)
+    axes = tuple(range(1, values.ndim))
+    with np.errstate(invalid="ignore", divide="ignore"):         # rows with every sample flagged -> NaN
+        for start in range(0, values.shape[0], AMPLITUDE_SLICE_ROWS):
+            stop = start + AMPLITUDE_SLICE_ROWS
+            part = np.abs(values[start:stop])
+            bad = flags[start:stop]
+            part[bad] = 0.0
+            amplitude[start:stop] = part.sum(axis=axes, dtype=np.float64) / (~bad).sum(axis=axes)
+    del values, flags
     ant1 = np.asarray(block["ANTENNA1"], dtype=np.int32)
     ant2 = np.asarray(block["ANTENNA2"], dtype=np.int32)
     keep = np.isfinite(amplitude) & (ant1 != ant2)

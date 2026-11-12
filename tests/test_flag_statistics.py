@@ -34,7 +34,7 @@ def test_summary_counts_surviving_baselines_directly_and_preserves_where(monkeyp
     monkeypatch.setattr(ops, "_antenna_names", lambda project: ["EF", "WB", "TR"])
     calls = []
 
-    def count(project, *, where="", groupby=""):
+    def count(project, *, where="", groupby="", exclude_apriori=True):
         calls.append((where, groupby))
         if groupby == "DATA_DESC_ID":
             return [{"DATA_DESC_ID": 0, "flagged": 5, "observable": 20}]
@@ -49,8 +49,8 @@ def test_summary_counts_surviving_baselines_directly_and_preserves_where(monkeyp
 
     monkeypatch.setattr(ops, "_count_query", count)
     report = ops.summary("P", where="FIELD_ID == 7 OR FIELD_ID == 9")
-    assert report["excluding_dead"] == {"flagged": 4, "observable": 20, "fraction": 0.2,
-                                         "excluded_antennas": ["TR"]}
+    assert report["excluding_dead"] == {"flagged": 4, "observable": 20, "fraction": 0.2, "apriori": 0,
+                                         "apriori_fraction": 0.0, "excluded_antennas": ["TR"]}
     surviving_where = [where for where, groupby in calls if "NOT IN" in where and not groupby][0]
     assert "(FIELD_ID == 7 OR FIELD_ID == 9)" in surviving_where
     assert "ANTENNA1 NOT IN [2]" in surviving_where

@@ -45,7 +45,7 @@ PROJECT_FILENAME = ".project.json"
 #: in and use the same names the steps record themselves under.
 STEP_ORDER = [
     "import_data", "ai_prediagnostic", "a_priori", "flag_apriori", "flag_from_file", "flag_autocorr",
-    "plot_raw", "flag_quack", "flag_tfcrop", "flag_smart_precal",
+    "plot_raw", "flag_quack", "flag_tfcrop", "flag_smart_precal", "flag_weak_polarization",
     "scan_snr", "initial_calibration", "fringefit", "bandpass",
     "initial_calibration_sbd2", "fringefit_mbd2", "flag_edges",
     "apply", "flag_aoflagger", "flag_outliers", "flag_smart_phasecal",
@@ -97,6 +97,7 @@ class Observation:
         # picking up artifacts a previous process wrote, and the dummy backend has none.
         self._state = StepState(project_code,
                                 work_dir=self.work_dir if self._backend.requires_data_files else None)
+        self._state.on_start = self._snapshot_flags
         if self._backend.requires_data_files:
             add_file_log(Path(self.work_dir) / "logs", project_code)
         self._metadata: Optional[ObsMetadata] = None
@@ -593,19 +594,33 @@ class Observation:
                 return t
         return None
 
-    def prepare_run(self, *, scratch: bool = False, from_step: str = "") -> None:
+    def prepare_run(self, *, scratch: bool = False, from_step: str = "", restore_flags: bool = False) -> None:
         """Decide what this run redoes: everything, from a step, or only what is missing.
 
         Parameters
         ----------
         scratch : bool
             Forget all recorded progress so the whole pipeline runs again. The
-            data itself is reset by the import step, which checks this flag.
+            data itself is reset by the import step, which checks this flag (its flags go back to the
+            as-imported ones: ``--scratch`` implies ``restore_flags``).
         from_step : str
             Invalidate this step and everything after it, then resume there.
+        restore_flags : bool
+            Put back the flags the measurement set had when the step the run starts at (``from_step``, else
+            the first step not done yet) ran before (:mod:`vlbipy.flag_snapshots`). Without it a re-run
+            flags on top of what the previous run's later steps flagged.
         """
         if scratch:
             logger.info("[{}] --scratch: discarding all recorded progress", self.project_code)
+            ms = self._ms_for_snapshots()
+            if ms is not None:
+                from . import flag_snapshots
+                dropped = flag_snapshots.forget_all(ms)
+                if dropped:
+                    logger.info("[{}] dropped {} flag snapshot(s) of the previous run", self.project_code,
+                                len(dropped))
+            if self._ms_on_disk() is not None:
+                self._drop_stale_step_versions(self._ms_on_disk(), 0)
             self._state.reset()
             self.set_gaintables([])
             self._snr_surveys.clear()
@@ -638,6 +653,106 @@ class Observation:
             if stale:
                 logger.info("[{}] dropped from the calibration chain: {}",
                             self.project_code, ", ".join(stale))
+        if from_step:
+            ms = self._ms_on_disk()
+            if ms is not None:
+                self._drop_stale_step_versions(ms, STEP_ORDER.index(from_step))
+        if restore_flags:
+            self.restore_step_flags(from_step or next((name for name in STEP_ORDER
+                                                       if self._state.status(name) != "done"), ""))
+        elif from_step:
+            self._warn_flags_kept(from_step)
+
+    def _ms_for_snapshots(self) -> Optional[Path]:
+        """The measurement set whose flags are snapshotted, or None (no on-disk data, snapshots disabled)."""
+        if not self.config.get("flagging", {}).get("snapshots", True):
+            return None
+        return self._ms_on_disk()
+
+    def _ms_on_disk(self) -> Optional[Path]:
+        """The measurement set of this observation when it is on disk, else None."""
+        if not self._backend.requires_data_files or not hasattr(self._backend, "ms_path"):
+            return None
+        try:
+            ms = Path(self._backend.ms_path(self.project_code))
+        except Exception:  # noqa: BLE001 - a backend without a measurement set yet
+            return None
+        return ms if ms.is_dir() else None
+
+    def _drop_stale_step_versions(self, ms: Path, first: int) -> None:
+        """Delete the ``before_<step>`` flag versions of the steps from ``STEP_ORDER[first]`` on.
+
+        A step that undoes its own previous flags when it runs again (the AI distribution flagging, and the
+        model pass after it, restore ``before_ai_flag_distribution``) is right on a plain resume, but once an
+        earlier step has run again that version holds the *previous run's* flags: restoring it threw away every
+        flag of the new run up to that step (RM015, 2026-11-12).
+        """
+        from .solvers import flagmanager
+        stale = {f"before_{name}" for name in STEP_ORDER[first:]}
+        for name, _ in flagmanager.list_versions(ms):
+            if name in stale:
+                flagmanager.delete_version(ms, name)
+                logger.info("[{}] dropped flag version {!r}: it holds the previous run's flags", self.project_code,
+                            name)
+
+    def _snapshot_flags(self, step: str) -> None:
+        """Keep the flags as ``step`` finds them (:attr:`StepState.on_start`): only the steps of
+        :data:`STEP_ORDER` after the import, whose flags a ``--from-step`` re-run may want back."""
+        if step not in STEP_ORDER or step == "import_data":
+            return
+        ms = self._ms_for_snapshots()
+        if ms is not None:
+            from . import flag_snapshots
+            flag_snapshots.snapshot(ms, step)
+
+    def restore_step_flags(self, step: str) -> Optional[str]:
+        """Put back the flags the measurement set had at the start of ``step``; returns the version restored.
+
+        Later snapshots are forgotten (that part of the run is redone). Raises :class:`StepError` when nothing
+        can be restored, rather than re-running on flags that are not what was asked for.
+        """
+        if not step:
+            logger.info("[{}] --restore-flags: every step is done; nothing to restore", self.project_code)
+            return None
+        if step == "import_data":
+            # The import step resets the data itself (as-imported flags) when it re-runs.
+            return None
+        ms = self._ms_for_snapshots()
+        if ms is None:
+            logger.info("[{}] --restore-flags: no measurement set on disk; nothing to restore", self.project_code)
+            return None
+        from . import flag_snapshots
+        from .backends.casa import IMPORT_FLAG_VERSION
+        version, taken_at = flag_snapshots.version_for(ms, step, STEP_ORDER)
+        if version is None:
+            raise StepError(step, f"--restore-flags: {ms.name} has no flag snapshot before {step} nor as-imported "
+                                  "flags; re-run with --scratch, or without --restore-flags to keep the current flags")
+        if version == IMPORT_FLAG_VERSION and STEP_ORDER.index(step) > STEP_ORDER.index("flag_apriori"):
+            raise StepError(step, f"--restore-flags: no flag snapshot at or before {step} (the run that made "
+                                  "them predates the snapshots); only the as-imported flags exist. Use --from-step "
+                                  "flag_apriori --restore-flags, or restore a version by hand (CASA flagmanager)")
+        if taken_at != step:
+            logger.warning("[{}] --restore-flags: no snapshot at {}; restoring the one of {}, the closest step "
+                           "before it", self.project_code, step, taken_at)
+        from .solvers import flagmanager
+        before = flagmanager.list_versions(ms)
+        flagmanager.restore_version(ms, version)
+        dropped = flag_snapshots.forget_after(ms, step, STEP_ORDER)
+        logger.info("[{}] --restore-flags: flags of {} restored from version {!r} ({} later snapshot(s) "
+                    "dropped of {})", self.project_code, step, version, len(dropped), len(before))
+        return version
+
+    def _warn_flags_kept(self, from_step: str) -> None:
+        """Say that a ``--from-step`` re-run keeps the flags later steps added, when they differ."""
+        ms = self._ms_for_snapshots()
+        if ms is None or from_step == "import_data":
+            return
+        from . import flag_snapshots
+        version, taken_at = flag_snapshots.version_for(ms, from_step, STEP_ORDER)
+        if version and version.startswith(flag_snapshots.PREFIX) and taken_at == from_step:
+            logger.warning("[{}] --from-step {} keeps the flags of the previous run's later steps; add "
+                           "--restore-flags to start from the flags {} had (version {!r})",
+                           self.project_code, from_step, from_step, version)
 
     @property
     def scratch(self) -> bool:

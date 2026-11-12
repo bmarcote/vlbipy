@@ -117,6 +117,10 @@ def _common_parser(*, project_required: bool = True) -> argparse.ArgumentParser:
                         "resumes where it stopped.")
     p.add_argument("--from-step", dest="from_step", metavar="STEP",
                    help="Re-run from this step onward, invalidating it and everything after")
+    p.add_argument("--restore-flags", dest="restore_flags", action="store_true",
+                   help="Start from the flags the data had when the first step to run (--from-step, else the "
+                        "first one not done yet) ran before, instead of the flags the previous run left; "
+                        "implied by --scratch (as-imported flags)")
     # Any subcommand may have to download (the pipeline imports when no data is on disk), so the
     # archive options are common; the password is never written to .project.json.
     p.add_argument("--obsdate", help="Observing date (YYMMDD) for the archive download; "
@@ -496,7 +500,8 @@ def _cmd_pipeline(obs: VLBIObs, args: argparse.Namespace) -> int:
         print(obs.summary())
         return 0
     obs.run(force=args.force, scratch=args.scratch,
-            from_step=getattr(args, 'from_step', '') or '')
+            from_step=getattr(args, 'from_step', '') or '',
+            restore_flags=bool(getattr(args, "restore_flags", False) or args.scratch))
     return 0
 
 

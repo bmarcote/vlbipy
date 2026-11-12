@@ -310,6 +310,12 @@ class DaskMsPlotReads:
     """Parallel replacements of the CASA readers behind the slow diagnostic plots (see
     :mod:`vlbipy.solvers.plot_read`); mixed into :class:`DaskMsDataOps`."""
 
+    def shared_reads(self, project_code: str):
+        """Start recording the reads of a set of plots, to make them in one pass
+        (:class:`vlbipy.solvers.plot_read.SharedReads`; :func:`vlbipy.plot_jobs.run_plot_jobs` drives it)."""
+        from ..solvers.plot_read import shared_reads
+        return shared_reads(self.backend.ms_path(project_code))
+
     def read_dynamic_spectra(self, project_code: str, *, field: str = "", column: str = "corrected",
                              max_time_bins: int = 200, stokes_i: bool = True,
                              metadata: Optional[ObsMetadata] = None) -> dict:
@@ -504,8 +510,8 @@ class DaskMsPlotReads:
                 "polarizations": pol_labels, "refant": refant, "field": field, "column": column,
                 "model_baselines": model_baselines}
 
-    # The CASA readers below read the corrected column through the ``ms`` tool: a deferred calibration
-    # (vlbipy.solvers.corrected) is written first.
+    # For readers that go through the ``ms`` tool (CASA) rather than the native ones, which correct DATA as
+    # they read it: a deferred calibration (vlbipy.solvers.corrected) is written first.
     def _corrected_written(self, project_code: str, column: str) -> None:
         if column == "corrected":
             self.backend.calibrate.ensure_corrected(project_code)
@@ -522,7 +528,6 @@ class DaskMsPlotReads:
         """Time-averaged spectra of the baselines to ``refant``, read in parallel (same output as
         :meth:`CasaDataOps.read_spectrum`, which reads through the ``ms`` tool). With ``model`` (components)
         the model averaged the same way is returned under ``model_spectra``."""
-        self._corrected_written(project_code, column)
         from ..solvers.plot_read import read_spectrum
         from .casa import parallel_hand_indices
         meta = metadata or self.get_metadata(project_code, [], "")
@@ -555,7 +560,6 @@ class DaskMsPlotReads:
                                column: str = "data", metadata: Optional[ObsMetadata] = None) -> dict:
         """Time-averaged autocorrelation amplitude spectra, read in parallel (same output as
         :meth:`CasaDataOps.read_autocorr_spectrum`)."""
-        self._corrected_written(project_code, column)
         from ..solvers.plot_read import read_autocorr_spectrum
         from .casa import parallel_hand_indices
         meta = metadata or self.get_metadata(project_code, [], "")
@@ -581,7 +585,6 @@ class DaskMsPlotReads:
                             metadata: Optional[ObsMetadata] = None) -> dict:
         """Per scan and baseline to ``refant`` the mean phase of every subband, read in parallel (same output as
         :meth:`CasaDataOps.read_subband_phases`)."""
-        self._corrected_written(project_code, column)
         from ..solvers.plot_read import read_subband_phases
         from .casa import parallel_hand_indices
         meta = metadata or self.get_metadata(project_code, [], "")
@@ -1021,7 +1024,10 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
         from ..solvers.corrected import write_pending
         return write_pending(self.backend.ms_path(project_code))
 
-    #: :meth:`reweight` writes a deferred calibration to CORRECTED_DATA itself, in its own pass over the data.
+    #: :meth:`reweight` reads a deferred calibration itself (DATA corrected as it is read): CORRECTED_DATA need
+    #: not be written first. It does not write the column either: the next deferred apply would make it stale
+    #: before anything read it, and every native reader corrects DATA as it reads it. Writing it cost an EVN
+    #: experiment (70 GB) 23 GB of writes per reweighting.
     reweight_writes_corrected = True
 
     def reweight(self, project_code: str, *, column: str = "corrected", timebin: str = "",
@@ -1050,7 +1056,7 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
             backup = f"statwt_{number}"
         try:
             report = statwt(ms, column={"corrected": "CORRECTED_DATA", "data": "DATA"}[column],
-                               minsamp=int(minsamp), write_corrected=True, flagbackup=backup)
+                               minsamp=int(minsamp), write_corrected=False, flagbackup=backup)
         except RuntimeError as exc:
             raise BackendError(f"{project_code}: statwt failed: {exc}") from exc
         logger.info("statwt: new weights mean={} variance={}", report.get("mean"), report.get("variance"))
@@ -1305,42 +1311,49 @@ class DaskMsFlagOps(CasaFlagOps):
             raise BackendError(f"{project_code}: applying the smart-outlier flags failed: {exc}") from exc
         after = self.flagged_fraction(project_code)
         report["flagged_fraction_of_data"] = max(0.0, after - before)
-        logger.info("smart outliers: {} command(s) applied, {:.2%} of the data newly flagged ({:.1%} -> {:.1%})",
-                    len(report["commands"]), report["flagged_fraction_of_data"], before, after)
+        logger.info("smart outliers: {} command(s) applied, {:.2%} newly flagged ({:.1%} -> {:.1%} {})",
+                    len(report["commands"]), report["flagged_fraction_of_data"], before, after,
+                    self.statistics_basis(project_code))
         return report
 
-    def flagged_fraction(self, project_code: str, *, where: str = "") -> float:
+    def flagged_fraction(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> float:
         if where:
-            return super().flagged_fraction(project_code, where=where)
+            return super().flagged_fraction(project_code, where=where, exclude_apriori=exclude_apriori)
         from ..solvers.flagdata import count_flags
-        counts = count_flags(self.backend.ms_path(project_code))
+        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori)
         observable = int(counts["observable"].sum())
         return int(counts["flagged"].sum()) / observable if observable else 0.0
 
-    def summary(self, project_code: str, *, where: str = "") -> dict:
+    def summary(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> dict:
         if where:
-            return super().summary(project_code, where=where)
+            return super().summary(project_code, where=where, exclude_apriori=exclude_apriori)
         from ..solvers.flagdata import count_flags
-        counts = count_flags(self.backend.ms_path(project_code))
-        flagged, observable, names = counts["flagged"], counts["observable"], counts["antenna_names"]
+        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori)
+        flagged, observable, apriori = counts["flagged"], counts["observable"], counts["apriori"]
+        names = counts["antenna_names"]
 
-        def entry(f: int, o: int) -> dict:
-            return {"flagged": int(f), "observable": int(o), "fraction": f / o if o else 0.0}
+        def entry(f: int, o: int, a: int = 0) -> dict:
+            return {"flagged": int(f), "observable": int(o), "fraction": f / o if o else 0.0,
+                    "apriori": int(a), "apriori_fraction": a / (o + a) if o + a else 0.0}
 
-        report = entry(flagged.sum(), observable.sum())
-        report["spw"] = {ddid: entry(flagged[:, :, ddid].sum(), observable[:, :, ddid].sum())
-                         for ddid in range(flagged.shape[2]) if observable[:, :, ddid].sum()}
+        report = entry(flagged.sum(), observable.sum(), apriori.sum())
+        report["spw"] = {ddid: entry(flagged[:, :, ddid].sum(), observable[:, :, ddid].sum(),
+                                     apriori[:, :, ddid].sum())
+                         for ddid in range(flagged.shape[2])
+                         if observable[:, :, ddid].sum() + apriori[:, :, ddid].sum()}
         # Each baseline is stored once: an antenna's data is its row plus its column.
-        per_flag = flagged.sum(axis=2)
-        per_obs = observable.sum(axis=2)
-        antenna_f = per_flag.sum(axis=1) + per_flag.sum(axis=0) - np.diag(per_flag)
-        antenna_o = per_obs.sum(axis=1) + per_obs.sum(axis=0) - np.diag(per_obs)
-        report["antenna"] = {name: entry(antenna_f[i], antenna_o[i]) for i, name in enumerate(names)}
+        per_flag, per_obs, per_apriori = flagged.sum(axis=2), observable.sum(axis=2), apriori.sum(axis=2)
+
+        def per_antenna(cells: np.ndarray) -> np.ndarray:
+            return cells.sum(axis=1) + cells.sum(axis=0) - np.diag(cells)
+
+        antenna_f, antenna_o, antenna_a = per_antenna(per_flag), per_antenna(per_obs), per_antenna(per_apriori)
+        report["antenna"] = {name: entry(antenna_f[i], antenna_o[i], antenna_a[i]) for i, name in enumerate(names)}
         dead = [i for i, name in enumerate(names) if antenna_o[i] > 0 and antenna_f[i] == antenna_o[i]]
         alive = np.ones(len(names), dtype=bool)
         alive[dead] = False
         keep = alive[:, None] & alive[None, :]
-        report["excluding_dead"] = entry(per_flag[keep].sum(), per_obs[keep].sum())
+        report["excluding_dead"] = entry(per_flag[keep].sum(), per_obs[keep].sum(), per_apriori[keep].sum())
         report["excluding_dead"]["excluded_antennas"] = [names[i] for i in dead]
         return report
 

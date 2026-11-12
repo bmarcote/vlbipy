@@ -43,6 +43,11 @@ WORKER_FUNCTION = "vlbipy.plot_jobs:plot_in_worker"
 #: Backends rebuilt in this (worker) process, keyed by their spec, so later jobs skip importing CASA again.
 _BACKENDS: dict = {}
 
+#: Backend plot methods that read their data through one shared read (:func:`_draw_shared`): each makes one
+#: read of the measurement set and then draws.
+SHARED_METHODS = frozenset({"spectrum", "autocorr", "radplot", "radplot_data", "lightcurve", "subband_phases",
+                            "timeseries", "baseline_corner", "baseline_corners"})
+
 
 @dataclass
 class PlotJob:
@@ -287,6 +292,52 @@ def _collect(backend, project_code: str, job: PlotJob, future, label: str, estim
     return outcome["paths"], outcome["peak_bytes"]
 
 
+def _draw_shared(backend, project_code: str, jobs: list[PlotJob], label: str) -> dict:
+    """Draw the plots of ``jobs`` that can share one read of the data (:data:`SHARED_METHODS`), here.
+
+    With a backend whose readers support it (``backend.data.shared_reads``, :class:`vlbipy.solvers.plot_read.
+    SharedReads`) every such plot is first run up to its read, which is only noted; the noted reads are then
+    made in one parallel pass per data column, and the plots drawn from them one after the other (drawing
+    takes seconds; reading took minutes per plot). Returns ``{job index: paths}`` of the jobs it drew (none
+    when fewer than two plots can share).
+    """
+    start = getattr(getattr(backend, "data", None), "shared_reads", None)
+    indices = [index for index, job in enumerate(jobs) if job.call is None and job.method in SHARED_METHODS]
+    if start is None or len(indices) < 2:
+        return {}
+    from .solvers.plot_read import Recorded, end_shared
+    try:
+        shared = start(project_code)
+    except Exception as exc:  # noqa: BLE001 - the plots still read for themselves
+        logger.debug("plot set {}: no shared read ({})", label, exc)
+        return {}
+    if shared is None:
+        return {}
+    done: dict[int, list] = {}
+    recorded = []
+    try:
+        for index in indices:
+            try:
+                done[index] = as_paths(draw(backend, project_code, jobs[index]))     # it read nothing shareable
+            except Recorded:
+                recorded.append(index)
+            except Exception as exc:  # noqa: BLE001 - drawn on its own later, where its failure is reported
+                logger.debug("plot set {}: {} did not record its read ({})", label, jobs[index].name, exc)
+        if not recorded:
+            return done
+        shared.run()
+        logger.info("plot set {}: the reads of {} plot(s) made in {} pass(es) over {:,} rows in {:.0f} s; drawing "
+                    "them", label, len(recorded), shared.passes, shared.rows, shared.seconds)
+        started = time.monotonic()
+        for index in recorded:
+            done[index] = _draw_here(backend, project_code, jobs[index], label)
+        logger.info("plot set {}: {} plot(s) drawn from the shared read in {:.0f} s", label, len(recorded),
+                    time.monotonic() - started)
+    finally:
+        end_shared()
+    return done
+
+
 def run_plot_jobs(backend, project_code: str, jobs: list[PlotJob], *, max_workers: int, memory_fraction: float,
                   label: str) -> list:
     """Draw every job of a plot set, several at a time; failures warn and the set carries on.
@@ -318,11 +369,18 @@ def run_plot_jobs(backend, project_code: str, jobs: list[PlotJob], *, max_worker
         Paths written, in job order.
     """
     started = time.monotonic()
-    futures, estimates, workers = _submit(backend, project_code, jobs, max_workers, memory_fraction, label)
+    shared = _draw_shared(backend, project_code, jobs, label)
+    rest = [index for index in range(len(jobs)) if index not in shared]
+    futures, estimates, workers = _submit(backend, project_code, [jobs[index] for index in rest], max_workers,
+                                          memory_fraction, label)
+    # _submit numbers the jobs it was given: back to indices of ``jobs``.
+    futures = {rest[index]: future for index, future in futures.items()}
+    estimates = {rest[index]: estimate for index, estimate in estimates.items()}
     measured: dict[int, Optional[int]] = {}
     try:
-        results = {index: _draw_here(backend, project_code, job, label)
-                   for index, job in enumerate(jobs) if index not in futures}
+        results = dict(shared)
+        results.update({index: _draw_here(backend, project_code, jobs[index], label)
+                        for index in rest if index not in futures})
         for index, future in futures.items():
             results[index], measured[index] = _collect(backend, project_code, jobs[index], future, label,
                                                        estimates.get(index))

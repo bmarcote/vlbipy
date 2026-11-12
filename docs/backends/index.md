@@ -125,8 +125,9 @@ calibration in CL tables and applies it while a task reads (`DOCAL`):
   they read it, with the code that writes CORRECTED_DATA: they see the same
   visibilities, flags and weights an `applycal` would have left, bit for bit;
 - CORRECTED_DATA is written by `calibrate.write_corrected()`, which the
-  pipeline calls once, at the end of the calibration, and before anything
-  reads the column itself: a CASA task, the `ms` tool, jplotter.
+  pipeline calls only before anything reads the column itself (a CASA task,
+  the `ms` tool, jplotter), and at the end of the run when
+  `[calibration].write_corrected = true`; `statwt` does not write it either.
 
 A `statwt` between two applications is kept: its weights stay those of the
 corrected data until the next application rebuilds them, as on disk.

@@ -83,12 +83,201 @@ def _masked(block: dict, column: str, corrs: Optional[list[int]]) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Shared reads: one pass over the data for every plot of a set
+# ---------------------------------------------------------------------------
+#: Columns each job reads besides those every run brings (FIELD_ID, SCAN_NUMBER, DATA_DESC_ID), and whether it
+#: reads only its correlations (``corrs``) itself (True) or reads them all and selects them afterwards (False).
+_JOB_COLUMNS = {
+    "dynamic_spectra_job": (lambda column, **kw: [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"], False),
+    "uvdistance_job": (lambda column, with_model=False, **kw: [column, "FLAG", "UVW", "TIME", "ANTENNA1", "ANTENNA2"]
+                       + (["MODEL_DATA"] if with_model else []), False),
+    "total_visibility_job": (lambda column, **kw: [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"], True),
+    "timeseries_job": (lambda column, model=None, **kw: [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"]
+                       + (["UVW"] if model else []), True),
+    "spectrum_job": (lambda column, model=None, **kw: [column, "FLAG", "ANTENNA1", "ANTENNA2"]
+                     + (["UVW"] if model else []), True),
+    "autocorr_job": (lambda column, **kw: [column, "ANTENNA1", "ANTENNA2"], True),
+    "subband_phase_job": (lambda column, **kw: [column, "FLAG", "ANTENNA1", "ANTENNA2"], True),
+}
+#: Job arguments that describe how the rows are read rather than what is computed from them.
+_READ_ARGUMENTS = ("specs", "view", "engine", "ncorr", "column")
+
+
+def _columns(function: str, column: str, **kwargs) -> list[str]:
+    return _JOB_COLUMNS[function][0](column, **kwargs)
+
+
+class Recorded(BaseException):
+    """Raised by a reader while a :class:`SharedReads` records: the read is noted, the plot goes no further.
+
+    A ``BaseException``, so the ``except Exception`` of a reader or a plot method does not take it for a failure.
+    """
+
+
+class SharedReads:
+    """Read the data of several plots in one pass (one set of diagnostic plots of one measurement set).
+
+    Every plot reads (and calibrates on the fly) every row of its field(s) once: a set of a dozen plots on two
+    or three sources read each source a dozen times (RM015: 27 field reads, 33 min, the disk the limit). Here
+    the plots are first run in *record* mode: a reader that would start its worker jobs notes them and raises
+    :class:`Recorded` instead. :meth:`run` then reads the union of the rows of all the noted reads once per data
+    column, in parallel row blocks, and hands every block to each noted job (:func:`shared_job`), restricted to
+    that job's rows. Drawing the plots again (*replay*) gives every reader the results of its own jobs: the same
+    partial sums its own pass would have produced, block boundaries aside (only the order of floating-point
+    sums differs).
+    """
+
+    def __init__(self, ms):
+        self.ms = str(ms)
+        self.mode = "record"
+        self.requests: dict[str, tuple[str, list[dict]]] = {}
+        self.results: dict[str, list[dict]] = {}
+        self.seconds = 0.0
+        self.passes = 0
+        self.rows = 0
+
+    def key(self, function: str, jobs: list[dict]) -> str:
+        import hashlib
+        import pickle
+        described = [{k: v for k, v in job.items() if k != "view"} for job in jobs]
+        return hashlib.blake2b(pickle.dumps((function, described), protocol=4), digest_size=16).hexdigest()
+
+    def run(self, workers: Optional[int] = None) -> None:
+        """Read the noted requests: one pass per data column over the union of their rows."""
+        started = _time.perf_counter()
+        self.mode = "replay"
+        engine = table_engine()
+        layout = read_layout(self.ms, engine=engine)
+        parts = set(layout["parts"])
+        groups: dict[tuple, list[str]] = {}
+        for key, (function, jobs) in self.requests.items():
+            if not jobs:
+                self.results[key] = []
+                continue
+            if any(spec["path"] not in parts for job in jobs for spec in job["specs"]):
+                continue                                  # another measurement set: read on its own at replay
+            first = jobs[0]
+            groups.setdefault((first["column"], first["engine"], int(first["ncorr"])), []).append(key)
+        code = _run_code(layout["field"], layout["scan"], layout["ddid"])
+        for (column, job_engine, ncorr), keys in groups.items():
+            wanted = []
+            for key in keys:
+                _, jobs = self.requests[key]
+                wanted.append(np.unique([_run_code(s["field"], s["scan"], s["ddid"])
+                                         for job in jobs for s in job["specs"]]))
+            selected = np.flatnonzero(np.isin(code, np.unique(np.concatenate(wanted))))
+            view = _merge_views([self.requests[key][1][0].get("view") for key in keys])
+            requests = [{"function": self.requests[key][0], "codes": codes,
+                         "kwargs": {k: v for k, v in self.requests[key][1][0].items() if k not in _READ_ARGUMENTS}}
+                        for key, codes in zip(keys, wanted)]
+            jobs = [{"specs": chunk, "engine": job_engine, "ncorr": ncorr, "view": view, "column": column,
+                     "requests": requests} for chunk in split_rows(run_specs(layout, selected), PLOT_ROWS)]
+            outcome = run_jobs("vlbipy.solvers.plot_read:shared_job", jobs, workers)
+            for index, key in enumerate(keys):
+                self.results[key] = [result[index] for result in outcome if result and result[index]]
+            self.passes += 1
+            self.rows += int(layout["nrow"][selected].sum())
+        self.seconds = _time.perf_counter() - started
+
+
+#: The shared read being recorded or replayed in this process (None: every reader reads for itself).
+_SHARED: Optional[SharedReads] = None
+
+
+def shared_reads(ms) -> SharedReads:
+    """Start recording the reads of a set of plots of ``ms`` (see :class:`SharedReads`); end with :func:`end_shared`."""
+    global _SHARED
+    _SHARED = SharedReads(ms)
+    return _SHARED
+
+
+def end_shared() -> None:
+    global _SHARED
+    _SHARED = None
+
+
+def _run_code(field, scan, ddid):
+    """One integer per (field, scan, data description)."""
+    return (np.asarray(field, dtype=np.int64) * 1_000_000 + np.asarray(scan, dtype=np.int64)) * 10_000 \
+        + np.asarray(ddid, dtype=np.int64)
+
+
+def _merge_views(views: list) -> Optional[dict]:
+    """One deferred-calibration view for the fields of all ``views`` (each field's entries are its own)."""
+    present = [view for view in views if view]
+    if not present:
+        return None
+    merged = dict(present[0])
+    for name in ("entries_by_field", "parang", "write_flags", "weights"):
+        merged[name] = {}
+        for view in present:
+            merged[name].update(view.get(name) or {})
+    return merged
+
+
+def _execute(function: str, jobs: list[dict], workers: Optional[int]) -> list:
+    """``run_jobs`` of a plot reader, unless a shared read is recording (note the jobs, raise
+    :class:`Recorded`) or replaying (return the results of the shared pass)."""
+    shared = _SHARED
+    if shared is not None and function in _JOB_COLUMNS:
+        key = shared.key(function, jobs)
+        if shared.mode == "record":
+            shared.requests.setdefault(key, (function, jobs))
+            raise Recorded(key)
+        if key in shared.results:
+            return shared.results[key]
+        from ..logging_utils import get_logger
+        get_logger().debug("shared read: no result for a {} read; reading it on its own", function)
+    return run_jobs(f"vlbipy.solvers.plot_read:{function}", jobs, workers)
+
+
+def shared_job(*, specs: list[dict], engine: str, ncorr: int, view: Optional[dict], column: str,
+               requests: list[dict]) -> list[dict]:
+    """Worker job: read one row block (every correlation) and run each request's job on its own rows of it.
+
+    Returns one result per request, in order (``{}`` where the block has none of its rows).
+    """
+    import sys
+    wanted: list[str] = []
+    for request in requests:
+        for name in _columns(request["function"], column, **request["kwargs"]):
+            if name not in wanted:
+                wanted.append(name)
+    block = read_view_runs(specs, wanted, engine=engine, view=view)
+    if not block:
+        return [{} for _ in requests]
+    from .msio import CUBE_COLUMNS
+    code = _run_code(block["FIELD_ID"], block["SCAN_NUMBER"], block["DATA_DESC_ID"])
+    module = sys.modules[__name__]
+    out = []
+    for request in requests:
+        rows = np.isin(code, request["codes"])
+        if not rows.any():
+            out.append({})
+            continue
+        every = bool(rows.all())
+        sub = {name: values if every else values[rows] for name, values in block.items()}
+        kwargs = dict(request["kwargs"])
+        corrs = kwargs.get("corrs")
+        if corrs is not None and _JOB_COLUMNS[request["function"]][1]:
+            index = np.asarray(corrs, dtype=np.int64)
+            sub = {name: values[:, :, index] if name in CUBE_COLUMNS and np.ndim(values) == 3 else values
+                   for name, values in sub.items()}
+        out.append(getattr(module, request["function"])(specs=[], column=column, engine=engine, ncorr=ncorr,
+                                                        view=None, block=sub, **kwargs))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Dynamic spectra (corner plots)
 # ---------------------------------------------------------------------------
 def dynamic_spectra_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
-                        edges: list[float], nant: int, nddid: int, stokes_i: bool, view: Optional[dict] = None) -> dict:
-    """Worker job: per (baseline, subband, time bin), the sum and count of the unflagged samples per channel."""
-    block = read_view_runs(specs, [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"], engine=engine, view=view)
+                        edges: list[float], nant: int, nddid: int, stokes_i: bool, view: Optional[dict] = None,
+                        block: Optional[dict] = None) -> dict:
+    """Worker job: per (baseline, subband, time bin), the sum and count of the unflagged samples per channel.
+    ``block``: the rows already read (a shared read, :func:`shared_job`), instead of ``specs``."""
+    if block is None:
+        block = read_view_runs(specs, _columns("dynamic_spectra_job", column), engine=engine, view=view)
     if not block:
         return {}
     values = _masked(block, column, corrs)
@@ -127,7 +316,7 @@ def read_dynamic_spectra(ms, *, fields: Optional[list[str]], column: str, corrs:
                     nddid=nddid, stokes_i=stokes_i)
     sums: dict[tuple, np.ndarray] = {}
     counts: dict[tuple, np.ndarray] = {}
-    for part in run_jobs("vlbipy.solvers.plot_read:dynamic_spectra_job", jobs, workers):
+    for part in _execute("dynamic_spectra_job", jobs, workers):
         if not part:
             continue
         rest, bins = np.divmod(part["keys"], n_time)
@@ -155,13 +344,14 @@ def read_dynamic_spectra(ms, *, fields: Optional[list[str]], column: str, corrs:
 def uvdistance_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
                    time_bin: float, scan_starts: dict, nant: int, nddid: int, with_model: bool,
                    view: Optional[dict] = None, model: Optional[list[dict]] = None, chan_freq=None,
-                   ddid_to_spw=None) -> dict:
+                   ddid_to_spw=None, block: Optional[dict] = None) -> dict:
     """Worker job: per (scan, baseline, subband, time bin), mean u, v and the summed channel-averaged values.
 
     The model averaged alongside is the MODEL_DATA column (``with_model``) or the component ``model``.
     """
-    columns = [column, "FLAG", "UVW", "TIME", "ANTENNA1", "ANTENNA2"] + (["MODEL_DATA"] if with_model else [])
-    block = read_view_runs(specs, columns, engine=engine, view=view)
+    if block is None:
+        block = read_view_runs(specs, _columns("uvdistance_job", column, with_model=with_model), engine=engine,
+                               view=view)
     if not block:
         return {}
     model_column = block.pop("MODEL_DATA", None)
@@ -217,7 +407,7 @@ def read_uvdistance(ms, *, fields: Optional[list[str]], column: str, corrs: Opti
     _, jobs = _jobs(ms, fields, engine, column=column, corrs=corrs, time_bin=float(time_bin),
                     scan_starts={int(k): float(v) for k, v in scan_starts.items()}, nant=nant, nddid=nddid,
                     with_model=with_model and not overlay, **overlay)
-    parts = [p for p in run_jobs("vlbipy.solvers.plot_read:uvdistance_job", jobs, workers) if p]
+    parts = [p for p in _execute("uvdistance_job", jobs, workers) if p]
     if not parts:
         npol = len(corrs) if corrs is not None else int(setup["ncorr"])
         return {"uvdist_mlambda": np.zeros(0), "values": np.zeros((0, npol), complex), "model": None,
@@ -306,10 +496,11 @@ def read_time_evolution_rows(ms, *, column: str, corrs: Optional[list[int]], ref
 # Coherent sum of every baseline per integration (light curve)
 # ---------------------------------------------------------------------------
 def total_visibility_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int,
-                         engine: str, view: Optional[dict] = None) -> dict:
+                         engine: str, view: Optional[dict] = None, block: Optional[dict] = None) -> dict:
     """Worker job: per (field, scan, time), the sum and count of the unflagged cross-correlation samples."""
-    block = read_view_runs(specs, [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"], engine=engine, view=view,
-                           corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
+    if block is None:
+        block = read_view_runs(specs, _columns("total_visibility_job", column), engine=engine, view=view,
+                               corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
     if not block:
         return {}
     cross = np.asarray(block["ANTENNA1"]) != np.asarray(block["ANTENNA2"])
@@ -347,7 +538,7 @@ def read_total_visibility(ms, *, fields: Optional[list[str]], column: str, corrs
     started = _time.perf_counter()
     engine = table_engine()
     setup, jobs = _jobs(ms, fields, engine, column=column, corrs=corrs)
-    parts = [p for p in run_jobs("vlbipy.solvers.plot_read:total_visibility_job", jobs, workers) if p]
+    parts = [p for p in _execute("total_visibility_job", jobs, workers) if p]
     out = {"field_names": setup["field_names"], "seconds": 0.0}
     if parts:
         merged = _reduce_by_stamp(*(np.concatenate([p[name] for p in parts])
@@ -431,12 +622,13 @@ def read_baseline_timeline(ms, *, field: str, column: str, corrs: Optional[list[
 # ---------------------------------------------------------------------------
 def timeseries_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
                    edges: list[float], refant: int, nant: int, view: Optional[dict] = None,
-                   model: Optional[list[dict]] = None, chan_freq=None, ddid_to_spw=None) -> dict:
+                   model: Optional[list[dict]] = None, chan_freq=None, ddid_to_spw=None,
+                   block: Optional[dict] = None) -> dict:
     """Worker job: per (other antenna, time bin), the sum and count of the unflagged samples of ``refant``'s
     baselines over channels and rows, per hand (and of the component ``model`` under the same flags)."""
-    columns = [column, "FLAG", "TIME", "ANTENNA1", "ANTENNA2"] + (["UVW"] if model else [])
-    block = read_view_runs(specs, columns, engine=engine, view=view,
-                           corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
+    if block is None:
+        block = read_view_runs(specs, _columns("timeseries_job", column, model=model), engine=engine, view=view,
+                               corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
     if not block:
         return {}
     ant1 = np.asarray(block["ANTENNA1"], dtype=np.int64)
@@ -495,7 +687,7 @@ def read_timeseries(ms, *, fields: Optional[list[str]], scans: Optional[list[int
              **_model_kwargs(setup, model)}
             for chunk in split_rows(run_specs(layout, selected), PLOT_ROWS)]
     accumulated = {"": ({}, {}), "model_": ({}, {})}
-    for part in run_jobs("vlbipy.solvers.plot_read:timeseries_job", jobs, workers):
+    for part in _execute("timeseries_job", jobs, workers):
         if not part:
             continue
         others, bins = np.divmod(part["keys"], n_time)
@@ -523,12 +715,13 @@ def read_timeseries(ms, *, fields: Optional[list[str]], scans: Optional[list[int
 # ---------------------------------------------------------------------------
 def spectrum_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
                  refant: int, nant: int, nddid: int, view: Optional[dict] = None,
-                 model: Optional[list[dict]] = None, chan_freq=None, ddid_to_spw=None) -> dict:
+                 model: Optional[list[dict]] = None, chan_freq=None, ddid_to_spw=None,
+                 block: Optional[dict] = None) -> dict:
     """Worker job: per (other antenna, subband), the sum and count over rows of the unflagged samples of
     ``refant``'s cross-correlations, per channel and hand (and of the component ``model`` under the same flags)."""
-    columns = [column, "FLAG", "ANTENNA1", "ANTENNA2"] + (["UVW"] if model else [])
-    block = read_view_runs(specs, columns, engine=engine, view=view,
-                           corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
+    if block is None:
+        block = read_view_runs(specs, _columns("spectrum_job", column, model=model), engine=engine, view=view,
+                               corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
     if not block:
         return {}
     ant1 = np.asarray(block["ANTENNA1"], dtype=np.int64)
@@ -549,12 +742,13 @@ def spectrum_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], 
 
 
 def autocorr_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
-                 nant: int, nddid: int, view: Optional[dict] = None) -> dict:
+                 nant: int, nddid: int, view: Optional[dict] = None, block: Optional[dict] = None) -> dict:
     """Worker job: per (antenna, subband), the sum and count over rows of the autocorrelation amplitudes per
     channel and hand. The flags are ignored (the autocorrelations are all flagged by then); exact zeros (a
     subband the station never recorded) are left out."""
-    block = read_view_runs(specs, [column, "ANTENNA1", "ANTENNA2"], engine=engine, view=view,
-                           corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
+    if block is None:
+        block = read_view_runs(specs, _columns("autocorr_job", column), engine=engine, view=view,
+                               corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
     if not block:
         return {}
     ant1 = np.asarray(block["ANTENNA1"], dtype=np.int64)
@@ -569,11 +763,13 @@ def autocorr_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], 
 
 
 def subband_phase_job(*, specs: list[dict], column: str, corrs: Optional[list[int]], ncorr: int, engine: str,
-                      refant: int, nant: int, nddid: int, first: int, last: int, view: Optional[dict] = None) -> dict:
+                      refant: int, nant: int, nddid: int, first: int, last: int, view: Optional[dict] = None,
+                      block: Optional[dict] = None) -> dict:
     """Worker job: per (other antenna, scan, subband), the sum and count of the unflagged samples of channels
     ``first..last`` of ``refant``'s cross-correlations over rows and channels, per hand."""
-    block = read_view_runs(specs, [column, "FLAG", "ANTENNA1", "ANTENNA2"], engine=engine, view=view,
-                           corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
+    if block is None:
+        block = read_view_runs(specs, _columns("subband_phase_job", column), engine=engine, view=view,
+                               corrs=None if corrs is None else np.asarray(corrs), ncorr=ncorr)
     if not block:
         return {}
     ant1 = np.asarray(block["ANTENNA1"], dtype=np.int64)
@@ -608,7 +804,7 @@ def _run_keyed(ms, function: str, *, fields: Optional[list[str]], scans: Optiona
     jobs = [dict(extra, specs=chunk, column=column, corrs=corrs, ncorr=int(setup["ncorr"]), engine=engine,
                  nant=len(setup["antenna_names"]), nddid=len(setup["ddid_to_spw"]), view=view)
             for chunk in split_rows(run_specs(layout, selected), PLOT_ROWS)]
-    return setup, [part for part in run_jobs(f"vlbipy.solvers.plot_read:{function}", jobs, workers) if part]
+    return setup, [part for part in _execute(function, jobs, workers) if part]
 
 
 def _per_key(parts: list[dict], prefix: str = "") -> tuple[dict, dict]:

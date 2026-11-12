@@ -339,7 +339,7 @@ def auto_outlier_floor(residuals: list[np.ndarray], *, n_sigma: float = 5.0) -> 
 
 
 def find_flat_range(profile: np.ndarray, *, threshold: float = 6.0,
-                    max_edge_fraction: float = 0.25) -> tuple[int, int]:
+                    max_edge_fraction: float = 0.25, min_relative_drop: float = 0.0) -> tuple[int, int]:
     """Return the ``(first, last)`` indices of the flat interior of a bandpass-like profile.
 
     Subband edges roll off, so the first and last channels deviate from the flat
@@ -357,6 +357,11 @@ def find_flat_range(profile: np.ndarray, *, threshold: float = 6.0,
     max_edge_fraction : float
         Never trim more than this fraction of the band from either edge; a
         profile that is bad throughout is a calibration problem, not an edge one.
+    min_relative_drop : float
+        A channel must also lie at least this fraction of the interior level below it (or above it) to be
+        trimmed. 0 keeps the pure sigma test. The MAD of a median profile over many solutions is tiny, so on
+        its own the sigma test trims a gentle roll-off that the bandpass corrects (RM015: 6 sigma was a 6% drop,
+        and 15 of 64 channels went from each edge of TR).
 
     Returns
     -------
@@ -379,7 +384,8 @@ def find_flat_range(profile: np.ndarray, *, threshold: float = 6.0,
 
     def deviates(index: int) -> bool:
         value = profile[index]
-        return not np.isfinite(value) or abs(value - centre) > threshold * sigma
+        return not np.isfinite(value) or abs(value - centre) > max(threshold * sigma,
+                                                                    min_relative_drop * abs(centre))
 
     first = 0
     while first < max_trim and deviates(first):

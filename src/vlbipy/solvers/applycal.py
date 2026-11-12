@@ -207,8 +207,11 @@ def correct_rows(vis, flag, weight, time, antenna1, antenna2, field, ddid, grid,
 
 def corrected_chunks(handle, segments: list[dict], *, entries_by_field: dict, setup: dict, columns: list[str],
                      parang, chunk_rows: int, source: str = "DATA", weights: Optional[str] = "sigma",
-                     calflags=True):
+                     calflags=True, keep_sigma: bool = False):
     """Read the row ranges ``segments`` of an open table part and correct them chunk by chunk, as applycal.
+
+    ``keep_sigma``: also yield, last, the SIGMA_SPECTRUM (or SIGMA) values read to build the weights (None when
+    none were read), so a caller that rewrites them does not read the column again.
 
     Parameters
     ----------
@@ -247,16 +250,23 @@ def corrected_chunks(handle, segments: list[dict], *, entries_by_field: dict, se
             count = rows.stop - rows.start
             vis = handle.getcol(source, start + offset, count)
             flag = np.asarray(handle.getcol("FLAG", start + offset, count), dtype=bool)
-            weight, weighted = None, weighted_rows[rows]
+            weight, weighted, sigma = None, weighted_rows[rows], None
             if weighted.any():
-                weight = (sigma_to_weight(handle.getcol(sigma_column, start + offset, count)) if weights == "sigma"
-                          else np.array(handle.getcol(weight_column, start + offset, count), dtype=np.float32))
+                if weights == "sigma":
+                    sigma = handle.getcol(sigma_column, start + offset, count)
+                    weight = sigma_to_weight(sigma)
+                else:
+                    weight = np.array(handle.getcol(weight_column, start + offset, count), dtype=np.float32)
                 if weight.ndim == 2:
                     weight = np.array(np.broadcast_to(weight[:, None, :], vis.shape), dtype=np.float32)
             flagged_before = int(np.count_nonzero(flag))
             vis = correct_rows(vis, flag, weight, time[rows], antenna1[rows], antenna2[rows], piece["field"][rows],
                                piece["ddid"][rows], rows_of(grid, rows), angles, calflags=calflags)
-            yield start + offset, count, vis, flag, weight, None if weighted.all() else weighted, flagged_before
+            if keep_sigma:
+                yield (start + offset, count, vis, flag, weight, None if weighted.all() else weighted, flagged_before,
+                       sigma)
+            else:
+                yield start + offset, count, vis, flag, weight, None if weighted.all() else weighted, flagged_before
 
 
 def _row_runs(mask: np.ndarray):

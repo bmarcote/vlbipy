@@ -39,8 +39,10 @@ from .workers import run_jobs
 
 logger = get_logger()
 
-#: Input rows per worker job (whole scans are never split between jobs).
-SPLIT_ROWS = 200_000
+#: Input rows per worker job (whole scans are never split between jobs). A job holds its rows at full
+#: resolution, corrected while read (with WEIGHT_SPECTRUM in float64): 168 000 rows of an EVN experiment at 64
+#: channels and 4 correlations peaked at 2.5 GB, so 100 000 keeps a job near 1.5 GB.
+SPLIT_ROWS = 100_000
 #: Input rows reduced at a time inside a job: the full-resolution float64/complex128 temporaries of the
 #: channel averaging exist for this many rows only, not for the whole job (16 jobs of 200 000 rows at
 #: 32 channels and 4 correlations held about 0.7 GB each).

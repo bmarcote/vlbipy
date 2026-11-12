@@ -103,14 +103,17 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
     live = set(view["entries_by_field"]) if view is not None else set()
 
     def reweight(start: int, nrow: int, values: np.ndarray, flags: np.ndarray, old: np.ndarray,
-                 on_disk: Optional[int] = None) -> None:
-        """``on_disk``: flagged samples of the chunk as stored, when ``flags`` may already differ from it."""
+                 on_disk: Optional[int] = None, sigma_spectrum: Optional[np.ndarray] = None) -> None:
+        """``on_disk``: flagged samples of the chunk as stored, when ``flags`` may already differ from it;
+        ``sigma_spectrum``: SIGMA_SPECTRUM of the chunk when the caller has already read it (the column is as
+        large as half of DATA: reading it again cost an EVN experiment 12 GB per reweighting)."""
         before = int(np.count_nonzero(flags)) if on_disk is None else int(on_disk)
         weight, starved = row_weights(values, flags, minsamp)
         handle.putcol("SIGMA", rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight), start)
         if has_sigma_spectrum:
-            handle.putcol("SIGMA_SPECTRUM",
-                          rescaled_sigma(handle.getcol("SIGMA_SPECTRUM", start, nrow), old, weight), start)
+            if sigma_spectrum is None:
+                sigma_spectrum = handle.getcol("SIGMA_SPECTRUM", start, nrow)
+            handle.putcol("SIGMA_SPECTRUM", rescaled_sigma(sigma_spectrum, old, weight), start)
         flags |= starved[:, None, :]
         after = int(np.count_nonzero(flags))
         flag_row = flags.all(axis=(1, 2))
@@ -155,20 +158,23 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
         corrected = [s for s in segments if int(s.get("field", -1)) in live]
         if corrected:
             sigma_column = "SIGMA_SPECTRUM" if has_sigma_spectrum else "SIGMA"
-            for start, nrow, vis, flag, cube, weighted, flagged_before in corrected_chunks(
+            for start, nrow, vis, flag, cube, weighted, flagged_before, sigma in corrected_chunks(
                     handle, corrected, entries_by_field=view["entries_by_field"], setup=view["setup"],
                     columns=view["columns"], parang=view["parang"], chunk_rows=chunk_rows, weights="sigma",
-                    calflags=view["write_flags"]):
+                    calflags=view["write_flags"], keep_sigma=True):
                 # The weights the deferred applycal would write: calibrated where its chain scales them,
                 # rebuilt from SIGMA elsewhere.
-                old = sigma_to_weight(handle.getcol(sigma_column, start, nrow))
+                if sigma is None:
+                    sigma = handle.getcol(sigma_column, start, nrow)
+                old = sigma_to_weight(sigma)
                 old = old.mean(axis=1) if old.ndim == 3 else old
                 if cube is not None:
                     rows = slice(None) if weighted is None else np.asarray(weighted, dtype=bool)
                     old[rows] = cube.mean(axis=1)[rows]
                 if write_corrected:
                     handle.putcol("CORRECTED_DATA", vis, start)
-                reweight(start, nrow, vis, flag, old, on_disk=flagged_before if write_corrected else None)
+                reweight(start, nrow, vis, flag, old, on_disk=flagged_before if write_corrected else None,
+                         sigma_spectrum=sigma if has_sigma_spectrum else None)
     finally:
         handle.close()
     return stats

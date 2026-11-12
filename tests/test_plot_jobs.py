@@ -331,3 +331,40 @@ def test_nested_plot_pool_starts_only_planned_workers(monkeypatch):
     futures, estimates, count = plot_jobs._submit(backend, "A", jobs, 8, 0.8, "final")
     assert started == [2]
     assert count == 2 and len(futures) == len(estimates) == 5
+
+
+def test_plots_that_read_the_data_share_one_read(monkeypatch):
+    """Plots of SHARED_METHODS are run to their read (recorded), read together once, then drawn here."""
+    from vlbipy.solvers import plot_read
+
+    class Shared:
+        def __init__(self):
+            self.mode, self.runs, self.passes, self.rows, self.seconds = "record", 0, 1, 10, 0.0
+
+        def run(self, workers=None):
+            self.mode, self.runs = "replay", self.runs + 1
+
+    shared = Shared()
+    ended = []
+    monkeypatch.setattr(plot_read, "end_shared", lambda: ended.append(True))
+
+    class Plots:
+        def spectrum(self, project_code, *, name):
+            if shared.mode == "record":
+                raise plot_read.Recorded(name)
+            return f"{project_code}.{name}.png"
+
+        timeseries = spectrum
+
+        def good(self, project_code, *, name):
+            return f"{project_code}.{name}.png"
+
+    backend = SimpleNamespace(plot=Plots(), data=SimpleNamespace(shared_reads=lambda code: shared),
+                              worker_spec=lambda code: None)
+    drawn = record_local_draws(monkeypatch)
+    jobs = [PlotJob("a", method="spectrum", kwargs={"name": "a"}), PlotJob("b", method="good", kwargs={"name": "b"}),
+            PlotJob("c", method="timeseries", kwargs={"name": "c"})]
+    paths = run_plot_jobs(backend, "p", jobs, max_workers=4, memory_fraction=0.5, label="final")
+    assert paths == ["p.a.png", "p.b.png", "p.c.png"]
+    assert shared.runs == 1 and ended == [True]
+    assert drawn == ["a", "c", "b"]                  # the shared ones first, from the shared read

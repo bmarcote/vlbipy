@@ -523,7 +523,8 @@ class VLBIObs:
         from .campaign import combine_epochs
         return combine_epochs(self, force=force)
 
-    def run(self, *, force: bool = False, scratch: bool = False, from_step: str = "") -> dict:
+    def run(self, *, force: bool = False, scratch: bool = False, from_step: str = "",
+            restore_flags: bool = False) -> dict:
         """Run the full default pipeline end to end.
 
         Resumes from the last completed step by default: progress is recorded in
@@ -542,6 +543,9 @@ class VLBIObs:
             Start over — forget all progress and reset the data itself.
         from_step : str
             Re-run from this step onward (see ``observation.STEP_ORDER``).
+        restore_flags : bool
+            Start from the flags the data had when that step (``from_step``, else the first one not done) ran
+            before, not from those the previous run left (:mod:`vlbipy.flag_snapshots`). ``scratch`` implies it.
 
         Returns
         -------
@@ -550,7 +554,8 @@ class VLBIObs:
         """
         self._isolating, self._failed = True, {}
         try:
-            images = self._run_steps(force=force, scratch=scratch, from_step=from_step)
+            images = self._run_steps(force=force, scratch=scratch, from_step=from_step,
+                                     restore_flags=restore_flags)
         finally:
             self._isolating = False
             self._observations = self._observations + [obs for obs, _ in self._failed.values()]
@@ -573,13 +578,13 @@ class VLBIObs:
             raise CampaignError({code: exc for code, (_, exc) in self._failed.items()})
         return images
 
-    def _run_steps(self, *, force: bool, scratch: bool, from_step: str) -> dict:
+    def _run_steps(self, *, force: bool, scratch: bool, from_step: str, restore_flags: bool = False) -> dict:
         """The steps of :meth:`run`, over the projects still running."""
         if not scratch:
             for observation in self._observations:
                 self._require_imaging_policy(observation)
         for observation in self._observations:
-            observation.prepare_run(scratch=scratch, from_step=from_step)
+            observation.prepare_run(scratch=scratch, from_step=from_step, restore_flags=restore_flags)
 
         # The sequence follows the reduce-vlbi-data procedure step by step.
         self.import_data(force=force)                                  # steps 1-3
@@ -657,6 +662,8 @@ class VLBIObs:
             # derived again (and self-calibrated against that model).
             images = self._model_calibration(force=force) or images
         for obs in self._observations:
+            self._final_corrected(obs)
+        for obs in self._observations:
             if obs.ai.enabled:
                 try:
                     obs.ai.postdiagnose()                              # residual antenna gains of the result
@@ -664,6 +671,27 @@ class VLBIObs:
                     warnings.warn(f"{obs.project_code}: AI post-diagnostic failed: {exc}")
         self.report()
         return images
+
+    @staticmethod
+    def _final_corrected(obs: Observation) -> None:
+        """CORRECTED_DATA at the end of the run: written when ``[calibration].write_corrected`` asks for it, else
+        left deferred (the pipeline's own readers correct DATA as they read it; CASA tasks run through vlbipy
+        write it first), and said so."""
+        calibrate = getattr(obs._backend, "calibrate", None)
+        if not getattr(calibrate, "defers_apply", False) or not obs._backend.requires_data_files:
+            return
+        if obs.config.get("calibration", {}).get("write_corrected", False):
+            obs.calibrate.write_corrected()
+            return
+        try:
+            from .solvers.corrected import pending
+            waiting = pending(obs._backend.ms_path(obs.project_code))
+        except Exception:  # noqa: BLE001 - only a note
+            return
+        if waiting:
+            logger.info("[{}] CORRECTED_DATA is not written (the final calibration is applied as the data are read, "
+                        "and each source is split calibrated); set [calibration].write_corrected = true, or run "
+                        "obs.calibrate.write_corrected(), to write it for work in CASA", obs.project_code)
 
     def _model_calibration(self, obs: Optional[Observation] = None, *, force: bool = False) -> dict:
         """The model pass: re-derive the calibration with the calibrators' structure models in the solves.
@@ -846,14 +874,13 @@ class VLBIObs:
         return images
 
     def _calibrated_diagnostics(self, obs: Optional[Observation] = None) -> None:
-        """Step 15, the diagnostic plots of the calibrated data, on CORRECTED_DATA written with the final chain.
+        """Step 15, the diagnostic plots of the calibrated data, with the final chain (after self-calibration).
 
-        They come after self-calibration: the corrected column is written once, at the end of the
-        calibration (a backend that defers its applications writes it here), and the jplotter figures read
-        it from disk.
+        The native readers correct DATA as they read it (a deferred calibration), so CORRECTED_DATA is not
+        written for them: only the jplotter figures read the column from disk, and they write it first
+        (:meth:`PlotNamespace` jplotter path).
         """
         def diagnostics(each: Observation) -> None:
-            each.calibrate.write_corrected()
             each.plot.diagnostics(column="corrected", label="calibrated")
 
         if obs is not None:

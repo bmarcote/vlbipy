@@ -49,6 +49,9 @@ backup_flags = true          # save a restorable flag version before unflagging
 zarr_store = false           # dask-ms backend: also write <code>.zarr (lazy access; report without the MS)
 
 [flagging]
+# Keep the flags as every pipeline step finds them (a CASA flag version per step that changed them,
+# <ms>.flagversions/flags.pipeline_<step>), so `--from-step STEP --restore-flags` re-runs on the flags STEP had.
+snapshots = true
 # Quack (slewing time at scan start), applied before any solve. Per-antenna values in
 # [flagging.quack_antennas] win; otherwise quack_interval applies to every antenna; when
 # neither is set the ramp is measured from the raw data per antenna.
@@ -60,6 +63,8 @@ flag_autocorrelations = true
 # otherwise edge_channels_fraction of each subband is flagged blindly on each edge.
 edge_channels_fraction = 0.05
 edge_outlier_sigma = 6.0     # MAD sigmas defining the flat interior of a subband
+edge_min_drop = 0.3          # ...and a channel must be at least this far below the interior (0.3 = -3 dB in power)
+                             # for the amplitude roll-off to trim it; 0 = pure sigma test (trimmed 47% of TR on RM015)
 max_edge_fraction = 0.25     # never trim more than this fraction from either subband edge
 aoflagger_strategy = "default"
 flag_outliers = true         # post-calibration per-baseline spike/drop flagging (see
@@ -107,6 +112,10 @@ timecutoff = 4.0
 freqcutoff = 3.0
 
 [calibration]
+# Write CORRECTED_DATA at the end of the run (dask-ms backend). The pipeline applies the calibration as it
+# reads DATA (deferred), so the column is only needed for work by hand in CASA: writing it reads and writes
+# the whole data set once more.
+write_corrected = false
 parang = true                # parallactic-angle correction in all cal steps
 refant_snr_select = true     # data-driven SNR-based reference-antenna selection
 eop_file = ""                # usno_finals.erp path for EOP corrections (VLBA/LBA); empty = auto-download
@@ -152,6 +161,9 @@ minsnr = 3.0
 solnorm = true               # keep the a-priori flux scale; level the subbands only
 fill_unsolved = true         # an unsolved antenna/subband gets gain 1 instead of flagging its data
 level_hands = true           # normalise both hands together: also corrects each antenna's RCP/LCP amplitude ratio
+min_snr_fraction = 0.25      # a subband is flagged when its solution SNR is below this fraction of the antenna's
+                             # other subbands (no signal); a gain offset with good signal is corrected instead
+max_factor = 10.0            # ... unless its gain is more than this factor off the antenna's level (implausible)
 
 [calibration.mbd]
 solint = "inf"

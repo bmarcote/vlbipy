@@ -53,3 +53,39 @@ def test_job_threads_use_the_usable_cpu_count(monkeypatch):
     monkeypatch.setattr(workers, "_JOB_THREADS", None)
     monkeypatch.setattr(workers, "_CPUS", 3)
     assert workers.job_threads() == 3
+
+
+def test_memory_guard_holds_jobs_back_when_they_would_not_fit(monkeypatch):
+    """With room for one job only, the second waits for the first: the two sleeps run one after the other."""
+    monkeypatch.setattr(workers, "available_memory", lambda: 3 << 30)
+    monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "1G")
+    monkeypatch.setenv(workers.WORKER_MEMORY_ENV, "1G")              # unknown job: 2 GB expected
+    try:
+        pool = workers.get_pool(2)
+        started = time.perf_counter()
+        workers.run_jobs("subprocess:run", [{"args": ["sleep", "0.6"]}] * 2, workers=2)
+        assert time.perf_counter() - started > 1.1
+        assert "subprocess:run" in pool.guard.learnt                      # what a sleep takes is now known
+    finally:
+        workers.close_pool()
+
+
+def test_memory_guard_stops_a_job_when_the_machine_runs_out(monkeypatch):
+    monkeypatch.setattr(workers, "available_memory", lambda: 0)
+    monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "1G")
+    try:
+        with pytest.raises(workers.WorkerError, match="memory guard"):
+            workers.run_jobs("subprocess:run", [{"args": ["sleep", "30"]}] * 2, workers=2)
+    finally:
+        workers.close_pool()
+
+
+def test_workers_report_the_peak_of_each_job(monkeypatch):
+    """The guard learns a job's peak from the worker itself, not from samples that miss a short peak."""
+    monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "0")
+    try:
+        pool = workers.get_pool(2)
+        workers.run_jobs("numpy:ones", [{"shape": (16, 1 << 20)}] * 2, workers=2)     # 128 MB each
+        assert pool.guard.learnt["numpy:ones"] >= 100 << 20
+    finally:
+        workers.close_pool()

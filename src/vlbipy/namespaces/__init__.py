@@ -648,7 +648,9 @@ class CalibrateNamespace(Namespace):
         for stage in stages:
             scan = int(stage["scan"])
             try:
-                counts = self._backend.flag.summary(self._code, where=f"SCAN_NUMBER == {scan}").get("antenna", {})
+                # All flags count here, a-priori ones too: the question is what data the scan has left.
+                counts = self._backend.flag.summary(self._code, where=f"SCAN_NUMBER == {scan}",
+                                                    exclude_apriori=False).get("antenna", {})
             except BackendError as exc:
                 logger.warning("select_calibration_data: could not count the flags of scan {} ({}); keeping the "
                                "selection as it is", scan, exc)
@@ -1812,15 +1814,61 @@ class FlagNamespace(Namespace):
         (``flag_fitsidi``, :mod:`vlbipy.flag_cmd`), every row with its time range.
         """
         handler = self._obs._observatory_handler
+        kind = "fitsidi" if handler.flags_in_fitsidi else "from_file"
+        reference = self._apriori_reference_start(kind, force=force)
         if handler.flags_in_fitsidi:
             logger.info("flag.apriori: applying the FITS-IDI flags imported into FLAG_CMD")
             flagged = self._run("fitsidi", force=force)
         else:
             flagged = self._apriori_from_file(force=force)
+        if reference is not None:
+            self._apriori_reference_save(reference)
         if self._accor_pending():
             logger.info("flag.apriori: the autocorrelations are kept for accor; calibrate.a_priori flags them")
             return flagged
         return flagged + self.autocorr(force=force)
+
+    def _apriori_reference_start(self, kind: str, *, force: bool) -> Optional[Path]:
+        """Before the a-priori flags are applied: drop the previous a-priori version and keep the flags as they
+        are, to tell the a-priori ones apart afterwards (:func:`vlbipy.flag_snapshots.record_apriori`). Returns
+        the measurement set, or None when the step will not run or there is nothing on disk."""
+        from ..flag_snapshots import APRIORI_START
+        from ..solvers import flagmanager
+        from ..solvers.flagdata import APRIORI_FLAG_VERSION
+        if not self._backend.requires_data_files:
+            return None
+        if not force and self._obs._state.status(f"flag_{kind}") == "done":
+            return None
+        try:
+            ms = Path(self._backend.ms_path(self._code))
+            if not ms.is_dir():
+                return None
+            existing = {name for name, _ in flagmanager.list_versions(ms)}
+            for name in (APRIORI_FLAG_VERSION, APRIORI_START):
+                if name in existing:
+                    flagmanager.delete_version(ms, name)
+            flagmanager.save_version(ms, APRIORI_START, "flags before flag.apriori (temporary)")
+            return ms
+        except Exception as exc:  # noqa: BLE001 - statistics only; the flagging itself must run
+            logger.warning("flag.apriori: could not keep the flags before the a-priori flags ({}); the flag "
+                           "statistics will include them", exc)
+            return None
+
+    def _apriori_reference_save(self, ms: Path) -> None:
+        """Save the a-priori flag version and log how much of the recorded data it holds."""
+        from ..flag_snapshots import record_apriori
+        from ..solvers.flagdata import count_flags
+        if record_apriori(ms) is None:
+            return
+        try:
+            counts = count_flags(ms)
+            recorded = int(counts["observable"].sum() + counts["apriori"].sum())
+            if recorded:
+                logger.info("flag.apriori: {:.1%} of the recorded data flagged a priori (off source, slewing, "
+                            "known problems); the flag statistics from here on are over the remaining data",
+                            counts["apriori"].sum() / recorded)
+        except Exception as exc:  # noqa: BLE001 - a log line only
+            logger.debug("flag.apriori: could not count the a-priori flags ({})", exc)
 
     def _apriori_from_file(self, *, force: bool = False) -> float:
         """Apply the network's a-priori flag file (:meth:`_ensure_flag_file`); warn when there is none.
@@ -1926,7 +1974,8 @@ class FlagNamespace(Namespace):
         elif table is not None and self._backend.supports("flag", "measure_edge_channels"):
             measurement = self._backend.flag.measure_edge_channels(
                 self._code, table, threshold=cfg.get("edge_outlier_sigma", 6.0),
-                max_edge_fraction=cfg.get("max_edge_fraction", 0.25))
+                max_edge_fraction=cfg.get("max_edge_fraction", 0.25),
+                min_drop=float(cfg.get("edge_min_drop", 0.3)))
             # The backend may report its own verdict (e.g. "narrowband" when the subbands
             # are too narrow to have an edge); only label it "measured" when it did not.
             measurement.setdefault("method", "measured")
@@ -2033,10 +2082,13 @@ class FlagNamespace(Namespace):
     def statistics(self) -> dict:
         """Flagging statistics: total and per antenna / subband, over observable data only.
 
-        Excludes autocorrelations and never-recorded visibilities (a station
-        absent from a scan, or a subband it did not observe), so a per-antenna
-        fraction reports the data quality rather than the schedule. The result
-        is kept on ``obs.flag_statistics`` and included in :meth:`Observation.report`.
+        Excludes autocorrelations, never-recorded visibilities (a station
+        absent from a scan, or a subband it did not observe) and, once
+        :meth:`apriori` has recorded them, the a-priori flags (off source,
+        slewing, known station problems), so a fraction reports what the
+        reduction flagged rather than the schedule. The a-priori share is
+        reported apart (``apriori_fraction``). The result is kept on
+        ``obs.flag_statistics`` and included in :meth:`Observation.report`.
         """
         obs = self._obs
         if not self._backend.supports("flag", "summary"):
@@ -2051,9 +2103,15 @@ class FlagNamespace(Namespace):
             except Exception:  # noqa: BLE001 - a reporting cache; statistics already succeeded
                 logger.debug("flag.statistics: could not persist {}", path)
         worst = sorted(report.get("antenna", {}).items(), key=lambda kv: -kv[1]["fraction"])
-        logger.info("flag.statistics: {:.1%} of observable data flagged; per antenna: {}",
-                    report.get("fraction", 0.0),
-                    ", ".join(f"{a} {v['fraction']:.0%}" for a, v in worst))
+        if report.get("apriori"):
+            logger.info("flag.statistics: {:.1%} of the data flagged by the reduction (after the a-priori flags, "
+                        "which took {:.1%} of the recorded data); per antenna: {}",
+                        report.get("fraction", 0.0), report.get("apriori_fraction", 0.0),
+                        ", ".join(f"{a} {v['fraction']:.0%} (+{v.get('apriori_fraction', 0.0):.0%} a priori)"
+                                  for a, v in worst))
+        else:
+            logger.info("flag.statistics: {:.1%} of the recorded data flagged; per antenna: {}",
+                        report.get("fraction", 0.0), ", ".join(f"{a} {v['fraction']:.0%}" for a, v in worst))
         heavy = [(antenna, values["fraction"]) for antenna, values in worst
                  if values["observable"] and values["fraction"] >= 0.9]
         # Each antenna is its own item of the summary; on the console one line sums them up (EM178: 14).
@@ -2115,11 +2173,9 @@ class FlagNamespace(Namespace):
         # but one antenna pulling all of its baselines down. Found once, on the first pass: the typical
         # times given to the faint fields count from each antenna's first unflagged sample, so a second
         # application would move that sample and flag again.
-        # The outlier passes read the corrected column per field. On the first pass the chain is about to
-        # be re-solved, so a written column would be thrown away: read it through the deferred calibration
-        # (7.5 s against 12.8 s with the write on an LBA epoch). After reweighting it is already written.
-        if step != "flag_outliers":
-            obs.calibrate.write_corrected()
+        # The outlier passes read the corrected column per field, through the deferred calibration (DATA corrected
+        # as it is read): the chain is re-solved after every one of them, so a written column would be thrown
+        # away (7.5 s against 12.8 s with the write on an LBA epoch; 20 min of writing on a 70 GB EVN one).
         if step == "flag_outliers" and not field and cfg.get("flag_off_source", True):
             self.off_source(dry_run=dry_run)
         report = self._backend.flag.outliers(
@@ -3616,7 +3672,11 @@ class SelfcalNamespace(Namespace):
             warnings.warn(f"{self._code}: {name} could not be self-calibrated ({exc}); "
                           "the self-calibration went on without it")
         if results:
-            obs.calibrate.apply(force=True)
+            # Deferred where the backend can (dask-ms): the target outliers and the split below, and every plot
+            # after them, correct DATA as they read it, which costs the same reads as CORRECTED_DATA would.
+            # Writing the column cost an EVN experiment 20 min (35 GB read, 23 GB written) that nothing used;
+            # [calibration].write_corrected = true writes it at the end of the run, for work by hand in CASA.
+            obs.calibrate.apply(force=True, defer=True)
             # The targets carry their final calibration now: their own outliers go before the split.
             if obs.flag.smart_enabled():
                 obs.flag.smart_outliers(stage="target", force=force)

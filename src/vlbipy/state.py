@@ -46,6 +46,9 @@ class StepState:
         self.work_dir = Path(work_dir) if work_dir else None
         self._steps: dict[str, dict] = {}
         self._started: dict[str, float] = {}
+        #: Called with the step name whenever :meth:`should_run` lets a step run, before it does anything
+        #: (the observation keeps the flags of the step there, see :mod:`vlbipy.flag_snapshots`).
+        self.on_start = None
         if self.work_dir is not None:
             self.load()
 
@@ -104,6 +107,10 @@ class StepState:
             return False
         headline("[{}] {}{}", self.project_code, step, " (forced)" if force and done else "")
         self._started[step] = _time.perf_counter()
+        if self.on_start is not None and not done:
+            # Only the first run of a step in a pipeline run: a step forced again later (the applications after
+            # every self-calibration) must not replace the flags it had where it stands in the step order.
+            self.on_start(step)
         return True
 
     def _elapsed(self, step: str) -> Optional[float]:

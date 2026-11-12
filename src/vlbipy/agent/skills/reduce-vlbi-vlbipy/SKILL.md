@@ -87,6 +87,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 vlbipy -p exp -t TARGET --phasecal PHASECAL --fringe-finder 3C345   # whole pipeline (= vlbipy pipeline ...)
 vlbipy pipeline --list-steps -p exp                                  # steps in order, with their status
 vlbipy pipeline -p exp --from-step fringefit                         # redo from a step onward
+vlbipy pipeline -p exp --from-step fringefit --restore-flags         # ... on the flags that step had last time
 vlbipy pipeline -p exp --scratch                                     # start over (resets flags and CORRECTED_DATA)
 vlbipy import -p exp                                                 # import and print the summary
 vlbipy calibrate a_priori -p exp                                     # single stages: calibrate, flag, plot, export
@@ -117,6 +118,7 @@ obs.calibrate                               # a namespace lists its operations
 | `flag_apriori`, `flag_from_file`, `flag_autocorr` | S4 | observatory flags, user flag file, autocorrelations |
 | `plot_raw` | S7 | raw diagnostics: scan SNR, auto/cross spectra, time evolution |
 | `flag_quack`, `flag_tfcrop`, `flag_smart_precal` | S4, S8 | measured or configured quack; on the raw calibrators the smart (antenna-based) outlier pass on dask-ms, else per-baseline tfcrop |
+| `flag_weak_polarization` | S8 | a receptor much weaker than its pair is flagged before any solve averages it in |
 | `scan_snr` | S7 | fringe SNR per scan, antenna and hand |
 | `initial_calibration` | S9 | instrumental delay (SBD) on the selected scan(s) |
 | `fringefit` | S10 | global fringe fit (MBD), smoothed copy applied |
@@ -135,8 +137,11 @@ obs.calibrate                               # a namespace lists its operations
 
 After the split, per-source steps run (`selfcal_<source>`, `joint_<source>`, `clean_<source>`, `epoch_products`,
 `final_plots`). Resuming with `--from-step` forgets them and drops their tables. A re-run of the AI distribution
-flagging restores its previous flags first. On dask-ms every `apply` but the last is deferred (readers apply the
-chain on the fly), so CORRECTED_DATA is only complete at the end.
+flagging restores its previous flags first. Every step keeps the flags it starts from (flag versions
+`pipeline_<step>`, only when they changed): `--restore-flags` puts back those of the first step to run, so a re-run does
+not flag on top of what the previous run's later steps flagged (`--scratch` implies it). On dask-ms every `apply` is
+deferred (readers apply the chain on the fly while they read DATA): CORRECTED_DATA is written only when a CASA task
+needs it or with `[calibration].write_corrected = true`.
 
 ## AI mode
 

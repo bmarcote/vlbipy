@@ -1202,3 +1202,49 @@ def test_a_new_model_column_holds_the_unit_model_everywhere(sim):
     assert unit_model(ms, read_layout(ms), read_setup(ms), max_rows=7) == len(sim["ant1"])
     (model,) = _columns(ms, "MODEL_DATA")
     assert np.all(model[:, :, [0, NCORR - 1]] == 1) and not np.any(model[:, :, 1:NCORR - 1])
+
+
+def test_flag_snapshots_dedupe_and_restore(sim):
+    """A snapshot per step, written only when the flags changed; restoring a step brings its flags back and
+    forgets the later snapshots."""
+    from vlbipy import flag_snapshots
+    from vlbipy.solvers import flagmanager
+    order = ["a", "b", "c", "d"]
+
+    def set_flags(row):
+        tb = casatools.table()
+        tb.open(str(sim["ms"]), nomodify=False)
+        flag = np.zeros(sim["data"].shape, dtype=bool)
+        if row is not None:
+            flag[row] = True
+        tb.putcol("FLAG", np.asfortranarray(flag.T))
+        tb.close()
+
+    assert flag_snapshots.snapshot(sim["ms"], "a") == "pipeline_a"
+    assert flag_snapshots.snapshot(sim["ms"], "b") == "pipeline_a"           # unchanged: no new version
+    set_flags(5)
+    assert flag_snapshots.snapshot(sim["ms"], "c") == "pipeline_c"
+    set_flags(9)
+    assert flag_snapshots.snapshot(sim["ms"], "d") == "pipeline_d"
+    assert [n for n, _ in flagmanager.list_versions(sim["ms"])] == ["pipeline_a", "pipeline_c", "pipeline_d"]
+    assert flag_snapshots.version_for(sim["ms"], "c", order) == ("pipeline_c", "c")
+    assert flag_snapshots.version_for(sim["ms"], "x", order) == (None, "")
+    flagmanager.restore_version(sim["ms"], flag_snapshots.version_for(sim["ms"], "b", order)[0])
+    assert not _columns(sim["ms"], "FLAG")[0].any()
+    assert flag_snapshots.forget_after(sim["ms"], "b", order) == ["pipeline_c", "pipeline_d"]
+    assert set(flag_snapshots.load_index(sim["ms"])) == {"a", "b"}
+    assert flag_snapshots.forget_all(sim["ms"]) == ["pipeline_a"]
+
+
+def test_flag_snapshot_of_a_step_never_rewrites_a_version_another_step_uses(sim):
+    from vlbipy import flag_snapshots
+    assert flag_snapshots.snapshot(sim["ms"], "a") == "pipeline_a"
+    assert flag_snapshots.snapshot(sim["ms"], "b") == "pipeline_a"           # b shares a's flags
+    tb = casatools.table()
+    tb.open(str(sim["ms"]), nomodify=False)
+    flag = np.zeros(sim["data"].shape, dtype=bool)
+    flag[2] = True
+    tb.putcol("FLAG", np.asfortranarray(flag.T))
+    tb.close()
+    assert flag_snapshots.snapshot(sim["ms"], "a") == "pipeline_a.2"         # a again, with other flags
+    assert flag_snapshots.load_index(sim["ms"])["b"]["version"] == "pipeline_a"

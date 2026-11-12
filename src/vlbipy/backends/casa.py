@@ -309,7 +309,7 @@ def largest_read_rows(metadata: ObsMetadata, *, fields=(), scans=(), baselines: 
     return max((sum(counts[i:i + size]) for i in range(0, len(counts), size)), default=0)
 
 
-def count_query_text(ms: str, column: str, *, where: str = "", groupby: str = "") -> str:
+def count_query_text(ms: str, column: str, *, where: str = "", groupby: str = "", reference: str = "") -> str:
     """Build the TaQL that counts flagged and observable visibilities.
 
     Observable means a cross-correlation whose data is not exactly zero: zeros
@@ -329,15 +329,24 @@ def count_query_text(ms: str, column: str, *, where: str = "", groupby: str = ""
         otherwise re-admit the autocorrelations this statistic must exclude.
     groupby : str, optional
         Column to group by (e.g. ``DATA_DESC_ID``, ``ANTENNA1``).
+    reference : str, optional
+        A flag version table of ``ms`` (same rows) whose flagged cells are left out of both counts and
+        counted as ``NAPRIORI`` instead: the a-priori flags (:data:`vlbipy.solvers.flagdata.APRIORI_FLAG_VERSION`).
 
     Returns
     -------
     str
-        The query, selecting ``NFLAGGED`` and ``NOBSERVABLE`` (plus the grouping
-        column when grouped).
+        The query, selecting ``NFLAGGED`` and ``NOBSERVABLE`` (plus ``NAPRIORI`` with a reference, and the
+        grouping column when grouped).
     """
     condition = _OBSERVABLE_ROWS + (f" AND ({where})" if where else "")
     selected = f"{groupby}, " if groupby else ""
+    if reference:
+        # Unqualified columns are those of the first table; the version is read row by row alongside.
+        return (f"SELECT {selected}gntrue(FLAG && !REF.FLAG && {column} != 0) AS NFLAGGED, "
+                f"gntrue(!REF.FLAG && {column} != 0) AS NOBSERVABLE, "
+                f"gntrue(REF.FLAG && {column} != 0) AS NAPRIORI FROM {ms}, {reference} REF WHERE {condition}"
+                + (f" GROUPBY {groupby}" if groupby else ""))
     return (f"SELECT {selected}gntrue(FLAG && {column} != 0) AS NFLAGGED, "
             f"gntrue({column} != 0) AS NOBSERVABLE FROM {ms} WHERE {condition}"
             + (f" GROUPBY {groupby}" if groupby else ""))
@@ -4026,8 +4035,8 @@ class CasaCalibrationOps(CalibrationOps):
 
     def scalar_bandpass(self, project_code: str, field: str, refant: str, *,
                           gaintable: Optional[list] = None, solint: str = "inf",
-                          combine: str = "scan", minsnr: float = 3.0, max_factor: float = 2.0,
-                          fill_unsolved: bool = True, metadata: Optional[ObsMetadata] = None,
+                          combine: str = "scan", minsnr: float = 3.0, max_factor: float = 10.0,
+                          min_snr_fraction: float = 0.25, fill_unsolved: bool = True, metadata: Optional[ObsMetadata] = None,
                           callib: bool = False, level_hands: bool = True, **kwargs) -> CalTable:
         """Solve one amplitude gain per antenna and subband (a "scalar bandpass").
 
@@ -4058,11 +4067,16 @@ class CasaCalibrationOps(CalibrationOps):
         whenever the set of antennas observing them differs, which puts the same
         step into every antenna.
 
-        A subband whose gain is more than a factor ``max_factor`` above or below
-        the antenna's own level is not a step to level but a broken subband (band
-        edge, no signal): its solution is flagged, so ``applycal`` flags the data.
-        Anything closer is corrected, however large: EF's top subband is 40% down
-        in one polarization on EM163 and perfectly usable once levelled.
+        Whether a subband is broken (no signal: a dead IF, a band edge, RFI) is decided on its *signal*, not on
+        its gain: a solution whose SNR is below ``min_snr_fraction`` of the median SNR of the antenna's other
+        subbands (same hand, same calibrator) is flagged, so ``applycal`` flags the data. A gain offset alone
+        is a calibration error to correct, however large: the SNR of an amplitude solution does not change
+        when the data are scaled, so a subband with a wrong Tsys keeps the SNR of its neighbours. On RM015, T6's
+        subbands 1-2 sit at 0.44 of its level (nominal Tsys) with coherent signal (SNR as its other subbands;
+        AIPS: coherence 0.99) and are corrected; Mc's subband 0 sits at 0.29 with SNR 13-17 against ~155 in
+        its other subbands - decorrelated, hand-flagged in the manual reduction - and is flagged. EF's top
+        subband is 40% down in one polarization on EM163 and perfectly usable once levelled. ``max_factor``
+        only bounds what is physically plausible as an amplitude error (default 10).
 
         An antenna/subband the solver could not solve (too few baselines or too
         little SNR on the phase calibrator, typical of a weak antenna whose data
@@ -4075,7 +4089,10 @@ class CasaCalibrationOps(CalibrationOps):
         ----------
         max_factor : float
             Largest ratio between a subband's gain and its antenna's median gain
-            (either way) that is still corrected rather than flagged.
+            (either way) that is still corrected rather than flagged: a bound on plausibility only.
+        min_snr_fraction : float
+            A solution with an SNR below this fraction of the median SNR of its antenna's subbands (same hand and
+            calibrator) has lost its signal and is flagged.
         fill_unsolved : bool
             Set unsolved antenna/subband solutions to 1 instead of leaving them
             flagged (which would flag the data on apply).
@@ -4131,6 +4148,7 @@ class CasaCalibrationOps(CalibrationOps):
             # The normalisation removes each hand's level: compare the two hands first.
             hands = self._hand_levels(new_path)
             dropped, filled = self._normalise_per_antenna(new_path, max_factor=max_factor,
+                                                          min_snr_fraction=min_snr_fraction,
                                                           fill_unsolved=fill_unsolved, level_hands=level_hands)
         except Exception:
             shutil.rmtree(new_path, ignore_errors=True)
@@ -4145,13 +4163,14 @@ class CasaCalibrationOps(CalibrationOps):
         logger.info("scalar_bandpass: subband-to-subband amplitude spread was {:.1%} "
                     "(median over antennas), normalised per antenna", spread)
         if dropped:
-            logger.info("scalar_bandpass: {} antenna/subband solution(s) more than a factor {:g} off their antenna's "
-                        "level were flagged (the data will be flagged on apply): {}", len(dropped), max_factor,
+            logger.info("scalar_bandpass: {} antenna/subband solution(s) without signal (SNR below {:g} of the "
+                        "antenna's other subbands) or more than a factor {:g} off its level were flagged (the data "
+                        "will be flagged on apply): {}", len(dropped), min_snr_fraction, max_factor,
                         ", ".join(dropped[:12]) + (" ..." if len(dropped) > 12 else ""))
         return CalTable(cal_type="scalar_bp", path=str(table_path), field=field,
                         interp="nearest", snr=self._median_table_snr(table_path))
 
-    def _normalise_per_antenna(self, table_path: Path, *, max_factor: float = 2.0,
+    def _normalise_per_antenna(self, table_path: Path, *, max_factor: float = 10.0, min_snr_fraction: float = 0.25,
                                fill_unsolved: bool = False, level_hands: bool = True) -> tuple[list[str], list[str]]:
         """Level each antenna/polarization across its subbands and merge the calibrators into one solution.
 
@@ -4165,8 +4184,9 @@ class CasaCalibrationOps(CalibrationOps):
         time-independent level per antenna, subband and polarization and every
         time and field gets the same correction, whatever the interpolation.
 
-        A solution more than a factor ``max_factor`` above or below its field's
-        level is not merged; when no field has a usable solution for that
+        A solution with an SNR below ``min_snr_fraction`` of the median SNR of the
+        antenna's subbands in that field and hand (no signal), or more than a
+        factor ``max_factor`` above or below its field's level, is not merged; when no field has a usable solution for that
         antenna/subband/polarization it is flagged. Solutions the solver could
         not find in any field are left flagged, or with ``fill_unsolved`` set to
         gain 1 and unflagged. Returns the labels
@@ -4221,6 +4241,11 @@ class CasaCalibrationOps(CalibrationOps):
                         relative[in_field] = amplitude[in_field] / level
                         usable[in_field] = (relative[in_field] <= max_factor) & \
                                            (relative[in_field] >= 1.0 / max_factor)
+                        # The signal decides, not the level: an SNR far below the antenna's other subbands.
+                        field_snr = snr[pol, 0, rows][in_field]
+                        if min_snr_fraction > 0 and np.any(field_snr > 0):
+                            typical = float(np.median(field_snr))
+                            usable[in_field] &= field_snr >= min_snr_fraction * typical
                     for spw in np.unique(spws[rows]):
                         same = spws[rows] == spw
                         label = f"{name} spw {int(spw)} pol {pol}"
@@ -5159,8 +5184,8 @@ class CasaFlagOps(FlagOps):
             logger.info("flag[autocorr]: autocorrelations flagged (they are excluded from "
                         "the flagging statistics, so this reports 0% by construction)")
             return delta
-        logger.info("flag[{}]: {:.2%} newly flagged ({:.1%} -> {:.1%} of observable data)",
-                    kind, delta, before, after)
+        logger.info("flag[{}]: {:.2%} newly flagged ({:.1%} -> {:.1%} {})",
+                    kind, delta, before, after, self.statistics_basis(project_code))
         return delta
 
     def _run_flagdata(self, project_code: str, kind: str, *, field: str = "", **kwargs) -> None:
@@ -5700,9 +5725,9 @@ class CasaFlagOps(FlagOps):
             raise BackendError(f"{project_code}: flagging the off-source antennas failed: {exc}") from exc
         after = self.flagged_fraction(project_code)
         report["flagged_fraction_of_data"] = max(0.0, after - before)
-        logger.info("flag[off source]: {:.2%} newly flagged ({:.1%} -> {:.1%} of observable data; {} direct, {} "
-                    "transferred command(s))", report["flagged_fraction_of_data"], before, after, n_direct,
-                    report["n_transfer"])
+        logger.info("flag[off source]: {:.2%} newly flagged ({:.1%} -> {:.1%} {}; {} direct, {} "
+                    "transferred command(s))", report["flagged_fraction_of_data"], before, after,
+                    self.statistics_basis(project_code), n_direct, report["n_transfer"])
         return report
 
     def _quack_series(self, project_code: str, meta: ObsMetadata, scans: list, wanted: list[str],
@@ -5943,7 +5968,7 @@ class CasaFlagOps(FlagOps):
         return max(0.0, after - before)
 
     def measure_edge_channels(self, project_code: str, table: CalTable, *, threshold: float = 6.0,
-                              max_edge_fraction: float = 0.25, **kwargs) -> dict:
+                              max_edge_fraction: float = 0.25, min_drop: float = 0.0, **kwargs) -> dict:
         """Measure how many channels roll off at each subband edge, from the bandpass table.
 
         Builds three per-channel profiles across every antenna, subband and
@@ -6022,7 +6047,8 @@ class CasaFlagOps(FlagOps):
 
         max_trim = int(n_channels * max_edge_fraction)
         overall = self._edge_trim(amp_profile, phase_profile, flagged_fraction,
-                                  threshold=threshold, max_trim=max_trim, n_channels=n_channels)
+                                  threshold=threshold, max_trim=max_trim, n_channels=n_channels,
+                                  min_drop=min_drop)
         logger.info("edge channels: array-wide trim {} left / {} right of {} channels",
                     overall[0], overall[1], n_channels)
 
@@ -6045,7 +6071,8 @@ class CasaFlagOps(FlagOps):
                 amp_one = np.nanmedian(amp_rows, axis=1)
                 phase_one = np.array([mad_sigma(r[np.isfinite(r)]) for r in phase_rows])
             trim = self._edge_trim(amp_one, phase_one, flag_rows.mean(axis=1),
-                                   threshold=threshold, max_trim=max_trim, n_channels=n_channels)
+                                   threshold=threshold, max_trim=max_trim, n_channels=n_channels,
+                                   min_drop=min_drop)
             per_antenna[name] = trim
             antenna_profiles[name] = amp_one
         if per_antenna:
@@ -6152,8 +6179,8 @@ class CasaFlagOps(FlagOps):
             raise BackendError(f"{project_code}: flagging the bandpass gaps failed: {exc}") from exc
         after = self.flagged_fraction(project_code)
         report["flagged_fraction_of_data"] = max(0.0, after - before)
-        logger.info("flag[bandpass gaps]: {:.2%} newly flagged ({:.1%} -> {:.1%} of observable data)",
-                    report["flagged_fraction_of_data"], before, after)
+        logger.info("flag[bandpass gaps]: {:.2%} newly flagged ({:.1%} -> {:.1%} {})",
+                    report["flagged_fraction_of_data"], before, after, self.statistics_basis(project_code))
         return report
 
     def _correlation_labels(self, project_code: str) -> list[str]:
@@ -6171,7 +6198,7 @@ class CasaFlagOps(FlagOps):
 
     def _edge_trim(self, amp_profile: np.ndarray, phase_profile: np.ndarray,
                    flagged_fraction: np.ndarray, *, threshold: float, max_trim: int,
-                   n_channels: int) -> tuple[int, int]:
+                   n_channels: int, min_drop: float = 0.0) -> tuple[int, int]:
         """Return ``(left, right)`` channels to trim, from three independent indicators.
 
         Amplitude roll-off, rising phase scatter and channels the solver could not solve
@@ -6194,6 +6221,9 @@ class CasaFlagOps(FlagOps):
             Never trim more than this many channels from either edge.
         n_channels : int
             Channels per subband.
+        min_drop : float
+            The amplitude roll-off trims only channels at least this fraction below the interior
+            (``[flagging].edge_min_drop``; see :func:`vlbipy.statistics.find_flat_range`).
 
         Returns
         -------
@@ -6203,7 +6233,8 @@ class CasaFlagOps(FlagOps):
         from ..statistics import find_flat_range
 
         amp_range = find_flat_range(amp_profile, threshold=threshold,
-                                    max_edge_fraction=max_trim / max(n_channels, 1))
+                                    max_edge_fraction=max_trim / max(n_channels, 1),
+                                    min_relative_drop=float(min_drop))
         phase_range = find_flat_range(phase_profile, threshold=threshold,
                                       max_edge_fraction=max_trim / max(n_channels, 1))
         solved = np.where(np.asarray(flagged_fraction) < 0.5)[0]
@@ -6281,17 +6312,22 @@ class CasaFlagOps(FlagOps):
                 return name
         raise BackendError(f"{project_code}: no DATA or CORRECTED_DATA column to inspect")
 
-    def _count_query(self, project_code: str, *, where: str = "", groupby: str = "") -> list[dict]:
+    def _count_query(self, project_code: str, *, where: str = "", groupby: str = "",
+                     exclude_apriori: bool = True) -> list[dict]:
         """Run one TaQL pass counting flagged and observable visibilities.
 
-        Returns one dict per group with ``flagged``, ``observable`` and (when
+        Returns one dict per group with ``flagged``, ``observable``, ``apriori`` and (when
         grouped) the grouping column. Reads FLAG and DATA, so it costs a pass
         over the visibilities — a few seconds even on a multi-GB set, which is
-        negligible next to the flagdata runs it brackets.
+        negligible next to the flagdata runs it brackets. With ``exclude_apriori`` and an a-priori
+        flag version (:func:`vlbipy.solvers.flagdata.apriori_reference`), the cells flagged a priori are
+        counted as ``apriori``, not as observable.
         """
+        from ..solvers.flagdata import apriori_reference
         ms = self.backend.ms_path(project_code)
+        reference = apriori_reference(ms) if exclude_apriori else None
         query = count_query_text(str(ms), self._data_column(project_code),
-                                 where=where, groupby=groupby)
+                                 where=where, groupby=groupby, reference=str(reference or ""))
         table = self.backend.tools.table()
         if not table.open(str(ms)):
             raise BackendError(f"could not open MS {ms}")
@@ -6305,7 +6341,8 @@ class CasaFlagOps(FlagOps):
                 rows = []
                 for i in range(result.nrows()):
                     row = {"flagged": int(result.getcell("NFLAGGED", i)),
-                           "observable": int(result.getcell("NOBSERVABLE", i))}
+                           "observable": int(result.getcell("NOBSERVABLE", i)),
+                           "apriori": int(result.getcell("NAPRIORI", i)) if reference else 0}
                     if groupby:
                         row[groupby] = int(result.getcell(groupby, i))
                     rows.append(row)
@@ -6315,7 +6352,7 @@ class CasaFlagOps(FlagOps):
         finally:
             table.close()
 
-    def flagged_fraction(self, project_code: str, *, where: str = "") -> float:
+    def flagged_fraction(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> float:
         """Return the flagged fraction of the *observable* data.
 
         Autocorrelations and visibilities that were never recorded (exactly zero
@@ -6325,6 +6362,10 @@ class CasaFlagOps(FlagOps):
         than about the data: on a typical VLBI set more than half the
         visibilities are zero-filled and already flagged, which pins the
         reported fraction near that floor no matter what the flagging did.
+        With ``exclude_apriori`` (default) the a-priori flags (off source,
+        slewing, known station problems: :meth:`FlagNamespace.apriori`) are left
+        out the same way once they are recorded, so the fraction is what the
+        reduction itself flagged.
 
         Parameters
         ----------
@@ -6339,12 +6380,18 @@ class CasaFlagOps(FlagOps):
         float
             Flagged fraction in [0, 1]; 0.0 when there is no observable data.
         """
-        rows = self._count_query(project_code, where=where)
+        rows = self._count_query(project_code, where=where, exclude_apriori=exclude_apriori)
         if not rows or not rows[0]["observable"]:
             return 0.0
         return rows[0]["flagged"] / rows[0]["observable"]
 
-    def summary(self, project_code: str, *, where: str = "") -> dict:
+    def statistics_basis(self, project_code: str) -> str:
+        """What the flagged fractions are fractions of, for log lines."""
+        from ..solvers.flagdata import apriori_reference
+        return ("of the data left by the a-priori flags" if apriori_reference(self.backend.ms_path(project_code))
+                else "of the recorded data")
+
+    def summary(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> dict:
         """Return flagging statistics overall and per antenna and subband.
 
         Every count is over observable data only, on the same basis as
@@ -6359,34 +6406,46 @@ class CasaFlagOps(FlagOps):
         where : str, optional
             Extra TaQL condition ANDed onto the selection.
 
+        exclude_apriori : bool, optional
+            Leave the a-priori flags out (default), as :meth:`flagged_fraction`.
+            Off for decisions about what data is left (e.g. whether an antenna
+            can calibrate a scan), where a-priori flagged data is as lost as any.
+
         Returns
         -------
         dict
-            ``{"flagged", "observable", "fraction",
+            ``{"flagged", "observable", "fraction", "apriori", "apriori_fraction",
             "antenna": {name: {...}}, "spw": {id: {...}}}``, where each nested
-            entry carries the same three keys.
+            entry carries the same keys: ``apriori`` counts the recorded cells
+            flagged a priori (0 without a recorded a-priori version), and
+            ``apriori_fraction`` is their share of the recorded data.
         """
-        def entry(flagged: int, observable: int) -> dict:
+        def entry(flagged: int, observable: int, apriori: int = 0) -> dict:
+            recorded = observable + apriori
             return {"flagged": flagged, "observable": observable,
-                    "fraction": flagged / observable if observable else 0.0}
+                    "fraction": flagged / observable if observable else 0.0,
+                    "apriori": apriori, "apriori_fraction": apriori / recorded if recorded else 0.0}
 
-        totals = self._count_query(project_code, where=where)
-        report = entry(totals[0]["flagged"] if totals else 0,
-                       totals[0]["observable"] if totals else 0)
-        report["spw"] = {row["DATA_DESC_ID"]: entry(row["flagged"], row["observable"])
-                         for row in self._count_query(project_code, where=where,
-                                                      groupby="DATA_DESC_ID")}
+        def count(**kwargs) -> list[dict]:
+            return self._count_query(project_code, where=where, exclude_apriori=exclude_apriori, **kwargs)
+
+        totals = count()
+        report = entry(*((totals[0]["flagged"], totals[0]["observable"], totals[0].get("apriori", 0))
+                         if totals else (0, 0, 0)))
+        report["spw"] = {row["DATA_DESC_ID"]: entry(row["flagged"], row["observable"], row.get("apriori", 0))
+                         for row in count(groupby="DATA_DESC_ID")}
         # An MS stores each baseline once with ANTENNA1 < ANTENNA2, so an antenna's data is
         # split across both columns: group by each in turn and add, or the highest-numbered
         # antennas look empty.
         names = self._antenna_names(project_code)
-        per_antenna: dict[str, list[int]] = {name: [0, 0] for name in names}
+        per_antenna: dict[str, list[int]] = {name: [0, 0, 0] for name in names}
         for column in ("ANTENNA1", "ANTENNA2"):
-            for row in self._count_query(project_code, where=where, groupby=column):
+            for row in count(groupby=column):
                 if row[column] < len(names):
                     counts = per_antenna[names[row[column]]]
                     counts[0] += row["flagged"]
                     counts[1] += row["observable"]
+                    counts[2] += row.get("apriori", 0)
         report["antenna"] = {name: entry(*counts) for name, counts in per_antenna.items()}
 
         # Count the surviving baselines directly. Summing per-antenna counts would count
@@ -6400,10 +6459,9 @@ class CasaFlagOps(FlagOps):
             for column in ("ANTENNA1", "ANTENNA2")) if dead_ids else "")
         surviving_where = " AND ".join(
             part for part in (f"({where})" if where else "", exclusion) if part)
-        surviving = self._count_query(project_code, where=surviving_where)
-        report["excluding_dead"] = entry(
-            surviving[0]["flagged"] if surviving else 0,
-            surviving[0]["observable"] if surviving else 0)
+        surviving = self._count_query(project_code, where=surviving_where, exclude_apriori=exclude_apriori)
+        report["excluding_dead"] = entry(*((surviving[0]["flagged"], surviving[0]["observable"],
+                                            surviving[0].get("apriori", 0)) if surviving else (0, 0, 0)))
         report["excluding_dead"]["excluded_antennas"] = [names[index] for index in dead_ids]
         return report
 

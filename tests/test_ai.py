@@ -218,3 +218,30 @@ def test_shipped_model_loads_and_predicts():
     assert tsys_rows and all(0.0 <= r["model_p"] <= 1.0 for r in tsys_rows)
     noisy = [r for r in tsys_rows if r["unit"] in ("SR:5:R", "SR:6:R", "SR:7:R")]
     assert all(r["model_label"] == "noisy_tsys_hand" for r in noisy)     # it learnt the review
+
+
+def test_tsys_fill_gaps_from_neighbours():
+    """Flagged Tsys samples near good ones are filled (RM015 WB spw1: unphysical values on the bandpass scan)."""
+    times = np.arange(0.0, 3600.0, 15.0)
+    n = times.size
+    fparam = np.full((n, 1, 1), 50.0)
+    fparam[:, 0, 0] += times / 360.0                 # 50 -> 60 K ramp
+    flags = np.zeros((n, 1, 1), bool)
+    flags[:8, 0, 0] = True                           # start of the run: only good samples after
+    flags[100:105, 0, 0] = True                      # short gap: interpolated
+    flags[150:200, 0, 0] = True                      # 750 s gap: every sample within 375 s of a good one
+    fparam[0:8, 0, 0] = 0.7
+    rows = np.arange(n)
+    expected = 50.0 + times / 360.0
+    filled = tsys._fill_gaps(fparam, flags, rows, times, 0)
+    assert filled == 8 + 5 + 50
+    assert not flags.any()
+    assert np.allclose(fparam[:8, 0, 0], expected[8])
+    assert np.allclose(fparam[100:105, 0, 0], expected[100:105])
+    # A gap longer than twice the limit keeps its middle flagged.
+    flags = np.zeros((n, 1, 1), bool)
+    flags[10:200, 0, 0] = True                       # 2850 s
+    filled = tsys._fill_gaps(fparam, flags, rows, times, 0, max_gap=600.0)
+    assert 0 < filled < 190
+    assert flags[100, 0, 0]
+
