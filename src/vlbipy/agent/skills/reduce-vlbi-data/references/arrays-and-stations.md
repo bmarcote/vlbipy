@@ -22,6 +22,10 @@
   the time in TIME/INTERVAL, so applying that subtable as it is flags each row for the whole run. Convert each row to a
   time-ranged flag command (TIME +- INTERVAL/2, antenna and field names) and apply that.
 - **LBA:** `EXP.FITS` plus per-antenna Tsys and flag files; stations without Tsys need nominal values.
+  The DPFUs (and so the SEFDs) written into LBA FITS-IDI can be wrong and change between epochs of one campaign:
+  V589 (8.4 GHz, 2020-2022) implied SEFDs of 4/15/164/168 Jy for PA and 45/66/66/640 Jy for AT in four epochs, and
+  every GAIN_CURVE was flat (1.0). Check each station's implied SEFD against its nominal value before trusting the
+  flux scale, and compare the calibrators' flux densities between epochs.
 - Dish diameters and axis offsets are absent from EVN/LBA FITS-IDI; only primary-beam work needs them.
 
 ## Naming of passes
