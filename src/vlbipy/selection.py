@@ -36,6 +36,10 @@ logger = get_logger()
 #: Detection threshold in fringe SNR: below this an antenna is not usable for calibration.
 DEFAULT_MIN_SNR = 7.0
 
+#: Surveyed scans at the detection SNR that qualify an antenna for the instrumental calibration whatever its median
+#: SNR: it worked for part of the run, and one good scan is all the instrumental delay needs.
+MIN_DETECTED_SCANS = 2
+
 
 #: Fallback reference-antenna priority: the most sensitive dishes of each network, in
 #: order. Used when the user configures none — DISH_DIAMETER is frequently 0 in
@@ -79,11 +83,16 @@ def rank_reference_antennas(metadata: ObsMetadata, requested: str = "") -> list[
 
 
 def select_antennas(survey: ScanSNRSurvey, metadata: ObsMetadata, *,
-                    min_snr: float = DEFAULT_MIN_SNR, max_antennas: int = 0) -> list[str]:
+                    min_snr: float = DEFAULT_MIN_SNR, max_antennas: int = 0,
+                    min_detected_scans: int = MIN_DETECTED_SCANS) -> list[str]:
     """Return the antennas usable for instrumental calibration, best first.
 
-    An antenna qualifies when its median fringe SNR clears ``min_snr``. Antennas
-    that recorded only some subbands are kept — heterogeneous arrays are common
+    An antenna qualifies when its median fringe SNR clears ``min_snr``, or when it clears it in at least
+    ``min_detected_scans`` surveyed scans: a station that worked for part of the run only has a median below
+    the threshold, but the instrumental delay needs one good scan, and :func:`plan_sbd_stages` gives it one
+    (V589C: CD fringed at SNR ~200 on the fringe finder for the first hours and was lost afterwards; its median
+    of 4 rejected it, so it got no instrumental delay and all of its data - the good hours too - were flagged).
+    Antennas that recorded only some subbands are kept — heterogeneous arrays are common
     and their solutions simply cover the subbands they have. The survivors are
     ordered by median SNR, so the caller can take the head of the list as the
     reference-antenna preference.
@@ -98,6 +107,8 @@ def select_antennas(survey: ScanSNRSurvey, metadata: ObsMetadata, *,
         Minimum median fringe SNR for an antenna to be considered detected.
     max_antennas : int
         Keep at most this many antennas (0 = no limit).
+    min_detected_scans : int
+        Scans at ``min_snr`` that qualify an antenna whatever its median (0 disables it).
 
     Returns
     -------
@@ -112,20 +123,37 @@ def select_antennas(survey: ScanSNRSurvey, metadata: ObsMetadata, *,
         entry for entry in survey.rank_antennas() if entry[0] not in reference]
     selected: list[str] = []
     rejected: list[str] = []
+    partial: list[str] = []
     for name, median_snr in ranked:
         if name not in metadata.antennas:
             continue
         if median_snr < min_snr:
-            rejected.append(f"{name} (SNR {median_snr:.0f} < {min_snr:.0f})")
-            continue
+            detected = detected_scan_count(survey, name, min_snr)
+            if not min_detected_scans or detected < min_detected_scans:
+                rejected.append(f"{name} (SNR {median_snr:.0f} < {min_snr:.0f})")
+                continue
+            partial.append(f"{name} (median SNR {median_snr:.0f}, but above {min_snr:.0f} in {detected} of "
+                           f"{len(survey.solved_scans())} scans)")
         selected.append(name)
     if max_antennas and len(selected) > max_antennas:
         selected = selected[:max_antennas]
     logger.info("antenna selection: kept {} of {} ({})", len(selected), len(ranked),
                 ", ".join(selected) or "none")
+    if partial:
+        logger.info("antenna selection: kept for part of the run only: {}", "; ".join(partial))
     if rejected:
         logger.info("antenna selection: rejected {}", "; ".join(rejected))
     return selected
+
+
+def detected_scan_count(survey: ScanSNRSurvey, antenna: str, min_snr: float = DEFAULT_MIN_SNR) -> int:
+    """Number of surveyed scans in which ``antenna`` reaches ``min_snr`` in at least one polarization."""
+    if antenna not in survey.antennas:
+        return 0
+    column = survey.antennas.index(antenna)
+    return sum(1 for row in range(len(survey.scan_numbers))
+               if any(survey.snr[pol][row][column] >= min_snr for pol in survey.polarizations
+                      if survey.snr[pol][row][column] == survey.snr[pol][row][column]))
 
 
 def detected_antennas_per_scan(survey: ScanSNRSurvey, antennas: list[str],

@@ -470,3 +470,25 @@ def test_later_stage_reference_is_the_least_flagged_solved_antenna(tmp_path):
     assert ops._best_solved_reference(tmp_path / "t.sbd", "CD", ["KT", "UR"]) == "KT"
     flags[:] = False
     assert ops._best_solved_reference(tmp_path / "t.sbd", "CD", ["KT"]) == "CD"   # tie: keep the plan
+
+
+def test_an_antenna_that_worked_for_part_of_the_run_is_selected_and_solved_where_it_fringes():
+    """V589C: CD fringed at SNR ~200 in the first fringe-finder scans and not afterwards; its median SNR of 4 must
+    not cost it the instrumental delay (and with it all of its data)."""
+    from vlbipy.models import Antenna, ObsMetadata
+    from vlbipy.selection import select_antennas
+    rows = {1: [NAN, 90, 200], 2: [NAN, 95, 210], 3: [NAN, 92, 3], 4: [NAN, 91, 4], 5: [NAN, 93, 2], 6: [NAN, 94, 4]}
+    s = survey(rows, antennas=("AT", "PA", "CD"), refant="AT")
+    meta = ObsMetadata(project_code="p", antennas={n: Antenna(name=n) for n in ("AT", "PA", "CD")})
+    assert select_antennas(s, meta, min_snr=7) == ["AT", "PA", "CD"]
+    assert select_antennas(s, meta, min_snr=7, min_detected_scans=0) == ["AT", "PA"]
+    stages = plan_sbd_stages(s, ["AT", "PA", "CD"], min_snr=7)
+    assert any("CD" in stage["antennas"] and stage["scan"] in (1, 2) for stage in stages)
+
+
+def test_a_single_stray_detection_does_not_qualify_an_antenna():
+    from vlbipy.models import Antenna, ObsMetadata
+    from vlbipy.selection import select_antennas
+    s = survey({1: [NAN, 90, 9], 2: [NAN, 95, 2], 3: [NAN, 92, 3]}, antennas=("AT", "PA", "CD"), refant="AT")
+    meta = ObsMetadata(project_code="p", antennas={n: Antenna(name=n) for n in ("AT", "PA", "CD")})
+    assert select_antennas(s, meta, min_snr=7) == ["AT", "PA"]
