@@ -326,6 +326,11 @@ class CalibrationOps(BackendComponent):
         """Produce a-priori calibration tables (Tsys, gain curve, EOP, TEC, ...)."""
         raise self._unsupported("a_priori")
 
+    def autocorr_level(self, project_code: str, field: str, *, tsys: Optional[CalTable] = None,
+                       **kwargs) -> Optional[CalTable]:
+        """Correlator-normalisation losses from the autocorrelation spectra (and the Tsys made to match them)."""
+        raise self._unsupported("autocorr_level")
+
     def initial_calibration(self, project_code: str, field: str, refant: str, **kwargs) -> CalTable:
         """Single-band delay (instrumental) calibration on the fringe finder."""
         raise self._unsupported("initial_calibration")

@@ -68,6 +68,20 @@ RULES: tuple[Rule, ...] = (
          "Scan-to-scan Tsys fluctuations that the raw correlation coefficients do not show are measurement noise: "
          "smooth the series over a long window (~30 min) so that they do not reach the calibrated amplitudes.",
          ("EB104G: SR LCP (1% per scan, slope ~0), UR RCP (0.4-1.2%, slope ~0)",)),
+    Rule("tsys.subband_excursion_not_in_data", "tsys", "tsys_subband_excursion_not_in_data", "level_across_subbands",
+         lambda f: _f(f, "subband_excursion", 0.0) > np.log(1.5) and abs(_f(f, "slope", 1.0)) < 0.3,
+         "One subband's Tsys leaves the time behaviour of the antenna's other subbands by a large factor for hours, "
+         "and the raw amplitudes do not move with it (slope of raw log amplitude on -0.5 log Tsys ~0): the "
+         "correlator normalises every integration by the power it actually received, so a power rise it did not "
+         "see is a measurement error (interference in the total-power detector, outside the correlated band). "
+         "Applied, it scales the calibrated amplitudes by sqrt(Tsys error); a long smoothing cannot remove an "
+         "excursion that lasts hours. Replace the subband's time behaviour by the one its other subbands share "
+         "(its own level kept); the interference the correlated band does contain is measured from the "
+         "autocorrelation spectra ([calibration.autocorr_level]).",
+         ("RM015 (L band): WB spw1 Tsys 19-653 K in both hands (x35 removed), raw slope -0.01/0.05, calibrated "
+          "amplitudes followed sqrt(Tsys) with correlation 0.99 (0.72-1.73 of the band level); MC spw1 53-243 K "
+          "(x7, correlation 0.92). Levelled together with the autocorrelation correction: WB spw1 residual "
+          "subband x time scatter 24% -> 3.4%, MC spw1 12% -> 4.9%",)),
     Rule("tsys.real_variation", "tsys", "tsys_variation_real", "keep_time_resolution",
          lambda f: 0.7 < _f(f, "slope") <= 1.2 and _f(f, "corr") > 0.9,
          "The raw amplitudes follow -0.5 log Tsys: the variation is real (elevation, weather, RFI) and the Tsys "

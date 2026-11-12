@@ -245,3 +245,62 @@ def test_tsys_fill_gaps_from_neighbours():
     assert 0 < filled < 190
     assert flags[100, 0, 0]
 
+
+def test_amplitude_departure_with_flagged_neighbours_is_judged_against_the_whole_observation():
+    """An antenna back for one scan between flagged ones, with no signal (EF in RM015 scan 38), is still found,
+    and an antenna departing on three baselines in one scan is flagged there as a whole."""
+    from vlbipy.ai import distributions
+    nscan = 14
+    pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+    rows = {"scan": [], "ant1": [], "ant2": [], "vec": []}
+    for scan in range(1, nscan + 1):
+        for a1, a2 in pairs:
+            value = 0.32
+            if 0 in (a1, a2) and scan in (4, 5, 6, 8, 9, 10):
+                value = np.nan                               # antenna 0 flagged around scan 7
+            elif 0 in (a1, a2) and scan == 7:
+                value = 0.02                                 # ... and back for scan 7 without signal
+            rows["scan"].append(scan)
+            rows["ant1"].append(a1)
+            rows["ant2"].append(a2)
+            rows["vec"].append(value)
+    vec = np.asarray(rows["vec"], dtype=np.complex128)
+    n = vec.size
+    cube = {"field": np.zeros(n, int), "field_names": ["CAL"], "antennas": ["A", "B", "C", "D"],
+            "ant1": np.asarray(rows["ant1"]), "ant2": np.asarray(rows["ant2"]), "scan": np.asarray(rows["scan"]),
+            "vec": np.stack([vec, vec], axis=1), "noise2_avg": np.full((n, 2), 1e-6),
+            "noise2": np.full((n, 2), 1e-6), "count": np.ones((n, 2)), "power": np.abs(np.stack([vec, vec], 1)) ** 2,
+            "column": "CORRECTED_DATA", "hands": ["RR", "LL"], "binsec": 10.0}
+    found = distributions.amplitude_departures(cube, fields=["CAL"])
+    assert {(f["scan"], f["ant1"], f["ant2"]) for f in found} == {(7, 0, 1), (7, 0, 2), (7, 0, 3)}
+    commands = distributions.flag_commands({"bins": [], "scans": [], "spws": []}, cube, departures=found)
+    assert sorted(commands) == sorted(f"mode='manual' scan='7' antenna='A' correlation='{h}' "
+                                      "reason='AI_AMPLITUDE_DEPARTURE'" for h in ("RR", "LL"))
+
+
+def test_subband_only_tsys_excursion_the_data_do_not_follow_is_levelled_across_subbands():
+    """RM015 WB spw1: one subband's Tsys rises x30 for hours, the raw amplitudes do not move -> level it."""
+    from vlbipy.ai import tsys
+    ntime, nspw = 60, 4
+    time = np.repeat(np.arange(ntime) * 60.0, nspw)
+    spw = np.tile(np.arange(nspw), ntime)
+    common = np.repeat(np.linspace(1.0, 1.4, ntime), nspw)
+    level = np.array([30.0, 40.0, 50.0, 60.0])[spw]
+    value = level * common
+    value[(spw == 1) & (time >= 1200) & (time < 2400)] *= 30.0
+    syscal = {"time": time, "antenna": np.zeros(time.size, int), "spw": spw,
+              "tsys": np.stack([value, value], axis=1), "scan": np.ones(time.size, int),
+              "field": np.zeros(time.size, int), "antennas": np.array(["WB"])}
+    findings = {(f["spw"], f["hand"]): f for f in tsys.assess(syscal)}
+    assert "subband_excursion" in findings[(1, "R")]["labels"]
+    assert np.exp(findings[(1, "R")]["subband_excursion"]) == pytest.approx(30.0, rel=1e-6)
+    assert "subband_excursion" not in findings[(0, "R")]["labels"]
+    checks = {("WB", 1, h): {"slope": 0.01, "corr": 0.05, "fast_slope": 0.0, "fast_corr": 0.0, "fast_rms": 0.2}
+              for h in (0, 1)}
+    decisions = tsys.plan(syscal, list(findings.values()), checks)
+    assert decisions[("WB", 1, 0)].get("level_across_subbands") is True
+    assert "tsys.subband_excursion_not_in_data" in decisions[("WB", 1, 0)]["rules"]
+    # Followed by the raw data (slope ~1): real, not levelled.
+    checks = {("WB", 1, h): {"slope": 0.95, "corr": 0.97, "fast_slope": 0.9, "fast_corr": 0.9, "fast_rms": 0.2}
+              for h in (0, 1)}
+    assert not tsys.plan(syscal, list(findings.values()), checks)[("WB", 1, 0)].get("level_across_subbands")

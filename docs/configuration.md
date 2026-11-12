@@ -257,6 +257,34 @@ Difmap's per-antenna gain corrections).
 | `minsnr` | float | `3.0` | Minimum signal-to-noise ratio |
 | `solnorm` | bool | `true` | Keep the a-priori flux scale; level the subbands only |
 
+### `[calibration.autocorr_level]`
+
+The correlator normalises every integration and subband by the autocorrelation power, so interference lowers
+the amplitude of the clean channels too, and the a-priori calibration restores it only where the measured Tsys
+rose with exactly that power. Part of the a-priori step, two corrections applied together:
+
+* a time-dependent amplitude table (`<code>.autolevel`, `G Jones`): per antenna, subband, hand and `solint`,
+  `sqrt(r / r_ref)`, with `r` the median of the inner channels of the autocorrelation over its subband mean and
+  `r_ref` its interference-free level (a high percentile over the run). It is measured on every scan of every
+  source, so a target scan is corrected by its own autocorrelations, not interpolated between calibrator scans;
+* the Tsys of each subband is replaced by its own level times the time behaviour common to the antenna's
+  subbands (`despike_tsys`): an excursion of one subband alone - on RM015 WB's subband 1 went 19-653 K while its
+  correlated signal did not change - is dropped. Its in-band interference share is what the table measures, so a
+  Tsys that did follow its interference is not corrected twice.
+
+On the RM015 phase calibrator (L band) the pair brought the residual subband x time amplitude scatter from 3.7%
+to 2.3% (median over antennas), and the worst subbands from 24% to 3.4%. Broadband interference filling a whole
+subband evenly is invisible to both and left to the flagging.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Make the table (and level the Tsys) |
+| `despike_tsys` | bool | `true` | Level the Tsys across subbands |
+| `solint` | float | `10.0` | Time bin of the table, seconds (never across a scan) |
+| `edge_fraction` | float | `0.1` | Fraction of the channels at each subband edge left out of the clean-channel median |
+| `percentile` | float | `90.0` | Percentile over the run of each series taken as its interference-free level |
+| `min_gain`, `max_gain` | float | `0.3`, `1.2` | Bounds on the amplitude correction |
+
 ### `[calibration.tsys_smooth]`
 
 | Parameter | Type | Default | Description |

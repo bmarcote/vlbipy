@@ -24,6 +24,7 @@ Tsys calibration table.
 """
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -45,6 +46,9 @@ CONSTANT_SCATTER = 1e-4
 HIGH_SUBBAND = 1.3
 #: Values below this fraction of the series median are unphysical (a receiver is never that cold).
 UNPHYSICAL_FRACTION = 0.3
+#: A subband whose Tsys departs from its antenna's other subbands' common time behaviour by more than this factor
+#: at some time has a "subband excursion" (RM015: WB spw1 x35, MC spw1 x7, never seen by the correlated signal).
+SUBBAND_EXCURSION = 1.5
 
 
 def read_syscal(ms) -> dict:
@@ -98,9 +102,11 @@ def assess(syscal: dict, *, hands: tuple = ("R", "L")) -> list[dict]:
         One finding per series with ``antenna``, ``spw``, ``hand``, ``median`` [K], ``scatter`` (relative
         point-to-point), ``partner_scatter``, ``n``, ``unphysical`` (count of samples below
         ``UNPHYSICAL_FRACTION`` x median or non-positive), ``trend`` (log ratio of the last to the first 15%
-        of the samples), ``level_vs_antenna`` (median over the antenna's subband medians, same hand), and
-        ``labels``: a subset of ``{"nominal", "noisy_hand", "unphysical", "high_subband", "trend_up",
-        "trend_down"}``.
+        of the samples), ``level_vs_antenna`` (median over the antenna's subband medians, same hand),
+        ``subband_excursion`` and ``subband_excursion_rms`` (largest and rms log departure from the subband's
+        own level times the time behaviour common to the antenna's subbands,
+        :func:`vlbipy.solvers.autolevel.subband_departures`), and ``labels``: a subset of ``{"nominal",
+        "noisy_hand", "unphysical", "high_subband", "subband_excursion", "trend_up", "trend_down"}``.
     """
     findings = []
     names = list(syscal["antennas"])
@@ -126,9 +132,10 @@ def assess(syscal: dict, *, hands: tuple = ("R", "L")) -> list[dict]:
                 stats[(int(spw), p)] = {"median": med, "scatter": _point_scatter(clean), "n": int(good.sum()),
                                         "unphysical": int(bad.sum()), "rel_std": float(rel),
                                         "trend": float(np.log(last / first)) if first > 0 and last > 0 else np.nan}
+        excursion = _subband_excursions(syscal, rows_a, spws, npol)
         for k, spw in enumerate(spws):
             for p in range(npol):
-                s = stats[(int(spw), p)]
+                s = dict(stats[(int(spw), p)], **excursion.get((int(spw), p), {}))
                 partner = stats.get((int(spw), 1 - p)) if npol == 2 else None
                 level = float(np.nanmedian(medians[:, p]))
                 labels = []
@@ -141,12 +148,42 @@ def assess(syscal: dict, *, hands: tuple = ("R", "L")) -> list[dict]:
                     labels.append("unphysical")
                 if spws.size > 1 and level > 0 and s["median"] > HIGH_SUBBAND * level:
                     labels.append("high_subband")
+                if s.get("subband_excursion", 0.0) > np.log(SUBBAND_EXCURSION):
+                    labels.append("subband_excursion")
                 if np.isfinite(s["trend"]) and abs(s["trend"]) > 0.15 and "nominal" not in labels:
                     labels.append("trend_up" if s["trend"] > 0 else "trend_down")
                 findings.append({"antenna": names[int(antenna)], "spw": int(spw), "hand": hands[p] if p < len(hands)
                                  else str(p), **s, "partner_scatter": partner["scatter"] if partner else np.nan,
                                  "level_vs_antenna": s["median"] / level if level > 0 else np.nan, "labels": labels})
     return findings
+
+
+def _subband_excursions(syscal: dict, rows_a: np.ndarray, spws: np.ndarray, npol: int) -> dict:
+    """``{(spw, hand): {"subband_excursion", "subband_excursion_rms"}}`` of one antenna (log units; NaN when the
+    antenna has too few subbands for a common behaviour). Unphysical samples are left out."""
+    from ..solvers.autolevel import MIN_SUBBANDS, subband_departures
+    out = {}
+    if spws.size < MIN_SUBBANDS:
+        return {(int(s), p): {"subband_excursion": np.nan, "subband_excursion_rms": np.nan}
+                for s in spws for p in range(npol)}
+    times, tindex = np.unique(np.round(syscal["time"][rows_a] * 2).astype(np.int64), return_inverse=True)
+    sindex = np.searchsorted(spws, syscal["spw"][rows_a])
+    for p in range(npol):
+        values = syscal["tsys"][rows_a, p].astype(float)
+        good = np.isfinite(values) & (values > 0)
+        grid = np.full((times.size, spws.size), np.nan)
+        grid[tindex[good], sindex[good]] = np.log(values[good])
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            medians = np.nanmedian(np.exp(grid), axis=0)
+            grid = np.where(np.exp(grid) < UNPHYSICAL_FRACTION * medians[None, :], np.nan, grid)
+        delta = subband_departures(grid)
+        for k, spw in enumerate(spws):
+            present = np.isfinite(grid[:, k])
+            d = delta[present, k]
+            out[(int(spw), p)] = {"subband_excursion": float(np.max(np.abs(d))) if d.size else np.nan,
+                                  "subband_excursion_rms": float(np.sqrt(np.mean(d ** 2))) if d.size else np.nan}
+    return out
 
 
 def check_against_raw(findings: list[dict], raw_subband: dict, antennas: list[str], *, tolerance: float = 0.5) -> list[dict]:
@@ -387,6 +424,10 @@ def plan(syscal: dict, findings: list[dict], trend_checks: Optional[dict] = None
                 exponent = float(np.clip(check["slope"], 1.0, EXPONENT_MAX))
                 decision.update(exponent=exponent, reason=decision["reason"] + f"; the raw amplitude moves as "
                                 f"Tsys^-{0.5 * exponent:.2f}: absorption the ground-level Tsys misses -> Tsys^{exponent:.2f}")
+        elif "tsys_subband_excursion_not_in_data" in labels:
+            decision.update(level_across_subbands=True, reason=f"subband-only excursion up to "
+                            f"x{np.exp(f.get('subband_excursion', 0.0)):.1f} the raw amplitudes do not follow "
+                            f"(slope {check.get('slope', np.nan):.2f}): levelled to the antenna's other subbands")
         elif "tsys_fluctuation_not_in_data" in labels:
             decision.update(window=SMOOTH_LONG, reason=f"fluctuations not in the raw data "
                                                        f"(fast slope {check.get('fast_slope', np.nan):.2f})")
@@ -512,10 +553,18 @@ def repair_table(caltable, decisions: dict, *, despike_sigma: float = 6.0) -> di
         handle.putcol("FLAG", flags)
     finally:
         handle.close()
+    level = {key for key, d in decisions.items() if d.get("level_across_subbands")}
+    if level:
+        # Excursions of one subband the raw data do not follow (RM015 WB spw1): the antenna's other subbands
+        # give the time behaviour (the same levelling [calibration.autocorr_level] applies to every series).
+        from ..solvers.autolevel import level_tsys_subbands
+        counts["levelled"] = level_tsys_subbands(path, only=level)["changed"]
     counts.setdefault("opacity", 0)
     counts.setdefault("filled", 0)
+    counts.setdefault("levelled", 0)
     logger.info("tsys repair: {substituted} substituted, {rescaled} rescaled, {flagged} flagged, {smoothed} smoothed, "
-                "{filled} filled from neighbours, {opacity} opacity-corrected value(s)", **counts)
+                "{filled} filled from neighbours, {opacity} opacity-corrected, {levelled} levelled across subbands "
+                "value(s)", **counts)
     return counts
 
 

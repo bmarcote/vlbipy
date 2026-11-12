@@ -264,7 +264,8 @@ def amplitude_departures(cube: dict, *, fields: Optional[list] = None, window: i
 
     The per-scan amplitude of every baseline/hand (all subbands) is compared with a running median over
     ``window`` scans of the same field; source structure changes slowly along the uv track, a failing
-    receiver or a wrong calibration changes from one scan to the next.
+    receiver or a wrong calibration changes from one scan to the next. A scan with fewer than three unflagged
+    neighbours in the window is compared with all the other scans of that baseline instead.
     """
     amp = visstats.amplitude(cube, coherent=True)
     sigma = visstats.sigma(cube)
@@ -296,6 +297,11 @@ def amplitude_departures(cube: dict, *, fields: Optional[list] = None, window: i
                     lo, hi = max(0, i - half), min(scans.size, i + half + 1)
                     ref = np.r_[per[lo:i], per[i + 1:hi]]
                     ref = ref[np.isfinite(ref)]
+                    if ref.size < 3:
+                        # Its neighbours flagged (an antenna back for one scan between flagged ones, EF in RM015
+                        # scan 38 with no signal): the rest of the observation is the reference.
+                        ref = np.r_[per[:i], per[i + 1:]]
+                        ref = ref[np.isfinite(ref)]
                     if ref.size < 3 or not np.isfinite(per[i]):
                         continue
                     med = np.median(ref)
@@ -307,13 +313,18 @@ def amplitude_departures(cube: dict, *, fields: Optional[list] = None, window: i
     return out
 
 
+#: Baselines of one antenna departing in the same scan and hand that flag the antenna there on all its baselines.
+ANTENNA_DEPARTURES = 3
+
+
 def flag_commands(findings: dict, cube: dict, *, departures: Optional[list] = None, binsec: Optional[float] = None,
                   min_bins_per_scan: int = 3) -> list[str]:
     """``flagdata`` list commands for the bad data found by :func:`assess` (and :func:`amplitude_departures`).
 
     Isolated outlier bins are flagged over their own time range; a scan/baseline/subband/hand with excess scatter
     (or with ``min_bins_per_scan`` outlier bins) as a whole scan; an off-level subband for its scan; an amplitude
-    departure for the whole baseline and scan. Correlations are named (``RR``/``LL``), so one bad hand does not
+    departure for the whole baseline and scan (for the whole antenna and scan when :data:`ANTENNA_DEPARTURES` of its
+    baselines depart there). Correlations are named (``RR``/``LL``), so one bad hand does not
     take the other with it.
     """
     names = [str(n) for n in cube["antennas"]]
@@ -338,7 +349,19 @@ def flag_commands(findings: dict, cube: dict, *, departures: Optional[list] = No
             commands.append(f"mode='manual' scan='{b['scan']}' antenna='{names[b['ant1']]}&{names[b['ant2']]}' "
                             f"spw='{b['spw']}' correlation='{hands[b['hand']]}' timerange='{_mjds(t0)}~{_mjds(t1)}' "
                             "reason='AI_OUTLIER'")
+    # An antenna departing on several of its baselines in one scan (no signal, e.g. off source) is flagged in
+    # that scan on all of them: its other baselines may hold too few bins to be judged.
+    per_antenna: dict = {}
     for d in departures or []:
+        for antenna in (d["ant1"], d["ant2"]):
+            per_antenna.setdefault((d["scan"], antenna, d["hand"]), []).append(d)
+    whole_antenna = {key for key, found in per_antenna.items() if len(found) >= ANTENNA_DEPARTURES}
+    for scan, antenna, hand in sorted(whole_antenna):
+        commands.append(f"mode='manual' scan='{scan}' antenna='{names[antenna]}' correlation='{hands[hand]}' "
+                        "reason='AI_AMPLITUDE_DEPARTURE'")
+    for d in departures or []:
+        if {(d["scan"], d["ant1"], d["hand"]), (d["scan"], d["ant2"], d["hand"])} & whole_antenna:
+            continue
         commands.append(f"mode='manual' scan='{d['scan']}' antenna='{names[d['ant1']]}&{names[d['ant2']]}' "
                         f"correlation='{hands[d['hand']]}' reason='AI_AMPLITUDE_DEPARTURE'")
     return commands

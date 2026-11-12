@@ -22,7 +22,8 @@ from . import knowledge
 #: Feature names per stage, in the order the model reads them.
 FEATURES = {
     "tsys": ("log_level_vs_antenna", "scatter", "scatter_ratio", "unphysical_fraction", "trend", "nominal",
-             "slope", "corr", "fast_slope", "fast_corr", "fast_rms", "raw_offset", "expected_offset"),
+             "slope", "corr", "fast_slope", "fast_corr", "fast_rms", "raw_offset", "expected_offset",
+             "subband_excursion", "subband_excursion_rms"),
     "prediagnostic": ("scan_scatter", "scatter_vs_array", "trend", "max_drop", "max_rise", "range",
                       "trend_consistent_fields", "nominal_tsys", "tsys_trend", "residual_trend"),
     "calibrated": ("chi2r", "frac_out", "log_snr", "ks"),
@@ -80,11 +81,12 @@ def tsys_rows(code: str, tsys_report: dict) -> list[dict]:
                   "unphysical_fraction": f.get("unphysical", 0) / max(f.get("n", 1) + f.get("unphysical", 0), 1),
                   "trend": f.get("trend"), "nominal": float("nominal" in f.get("labels", ())),
                   **{k: f.get(k) for k in ("slope", "corr", "fast_slope", "fast_corr", "fast_rms", "raw_offset",
-                                           "expected_offset")}}
+                                           "expected_offset", "subband_excursion", "subband_excursion_rms")}}
         labels = [r["label"] for r in f.get("rules", knowledge.label(f, "tsys"))]
         rows.append({"experiment": code, "stage": "tsys", "unit": f"{f['antenna']}:{f['spw']}:{f['hand']}",
                      "x": _vector(values, FEATURES["tsys"]), "rule_labels": labels,
-                     "label": _primary(labels, ("noisy_tsys_hand", "spurious_high_tsys", "real_high_tsys",
+                     "label": _primary(labels, ("noisy_tsys_hand", "tsys_subband_excursion_not_in_data",
+                                                "spurious_high_tsys", "real_high_tsys",
                                                 "tsys_undercorrects", "tsys_variation_real",
                                                 "tsys_fluctuation_not_in_data", "nominal_tsys", "unphysical_tsys"))})
     return rows
@@ -188,8 +190,11 @@ def apply_review(rows: list[dict], review: dict) -> list[dict]:
 def matrix(rows: list[dict], stage: str) -> tuple[np.ndarray, list[str], list[dict]]:
     """``X`` (n, nfeat; nan for missing), the labels, and the rows of one stage."""
     chosen = [r for r in rows if r["stage"] == stage]
-    X = np.array([[np.nan if v is None else float(v) for v in r["x"]] for r in chosen], dtype=float) \
-        if chosen else np.zeros((0, len(FEATURES[stage])))
+    width = len(FEATURES.get(stage, ())) or max((len(r["x"]) for r in chosen), default=0)
+    # Rows written before a feature was added are shorter: the new features are missing there (NaN), which the
+    # model handles as it handles any missing value.
+    X = np.array([[np.nan if v is None else float(v) for v in r["x"][:width]] + [np.nan] * (width - len(r["x"]))
+                  for r in chosen], dtype=float) if chosen else np.zeros((0, len(FEATURES[stage])))
     return X, [r["label"] for r in chosen], chosen
 
 

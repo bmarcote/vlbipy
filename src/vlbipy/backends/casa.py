@@ -36,7 +36,7 @@ logger = get_logger()
 #: A-priori caltable name suffix and apply-interpolation per calibration type.
 APRIORI_TABLE_SPECS = {"accor": (".accor", "nearest"), "tsys": (".tsys", "nearest"),
                        "gc": (".gcal", "nearest"), "eop": (".eop", "nearest"),
-                       "tec": (".tec", "linear")}
+                       "tec": (".tec", "linear"), "autolevel": (".autolevel", "linear")}
 
 #: SNR value CASA writes for the reference antenna's own (trivial) solution.
 _REFANT_SNR_SENTINEL = 999.0
@@ -2368,6 +2368,51 @@ class CasaCalibrationOps(CalibrationOps):
             except RuntimeError as exc:
                 warnings.warn(f"{project_code}: smoothcal of the accor table failed ({exc}); applying it unsmoothed")
         return CalTable(cal_type="accor", path=str(applied), field=field, interp=APRIORI_TABLE_SPECS["accor"][1])
+
+    def autocorr_level(self, project_code: str, field: str, *, tsys: Optional[CalTable] = None,
+                       despike_tsys: bool = True, solint: float = 10.0, edge_fraction: float = 0.1,
+                       percentile: float = 90.0, min_gain: float = 0.3, max_gain: float = 1.2,
+                       **kwargs) -> Optional[CalTable]:
+        """Correct the correlator normalisation for the power the signal does not share (RFI), per integration.
+
+        Two parts (:mod:`vlbipy.solvers.autolevel`), applied together:
+
+        * the Tsys table (``tsys``) keeps, per subband, its own level times the time behaviour common to the
+          antenna's subbands (``despike_tsys``): a Tsys excursion of one subband alone - which on RM015 the
+          correlated signal did not see (WB subband 1: 19-653 K) - is dropped;
+        * ``<code>.autolevel``, a time-dependent ``G Jones`` amplitude table: ``sqrt(r / r_ref)`` per antenna,
+          subband, hand and ``solint`` bin, ``r`` the share of the autocorrelation power in the inner channels and
+          ``r_ref`` its RFI-free level. It is measured on every scan of every source, the targets included.
+
+        Returns
+        -------
+        CalTable or None
+            The amplitude table, or None when the measurement set is gone and no table was made before.
+        """
+        from ..solvers.autolevel import autolevel, level_tsys_subbands, summarise
+        ms = self.backend.ms_path(project_code)
+        table_path = self.backend.caldir() / f"{project_code}{APRIORI_TABLE_SPECS['autolevel'][0]}"
+        spec = APRIORI_TABLE_SPECS["autolevel"][1]
+        if not ms.is_dir():
+            if table_path.is_dir():
+                return CalTable(cal_type="autolevel", path=str(table_path), field=field, interp=spec)
+            return None
+        if despike_tsys and tsys is not None and Path(tsys.path).is_dir():
+            result = level_tsys_subbands(tsys.path)
+            worst = sorted(result["excursions"].items(), key=lambda item: -item[1])
+            logger.info("autocorr_level: Tsys levelled across subbands ({} value(s) changed); subband-only "
+                        "excursions removed: {}", result["changed"],
+                        ", ".join(f"{a} spw{s} {'RL'[p]} x{f:.1f}" for (a, s, p), f in worst[:12])
+                        + (f" and {len(worst) - 12} more" if len(worst) > 12 else "") if worst else "none")
+        if table_path.exists():
+            shutil.rmtree(table_path)
+        report = autolevel(ms, table_path, solint=float(solint), edge_fraction=float(edge_fraction),
+                           percentile=float(percentile), min_gain=float(min_gain), max_gain=float(max_gain))
+        clipped = sum(v["clipped"] for v in report["summary"].values())
+        logger.info("autocorr_level: clean-channel power lost to RFI (share of {}-s bins losing >5%, >20%): {}{}",
+                    solint, summarise(report["summary"]),
+                    f"; {clipped} bin(s) beyond the gain bounds clipped" if clipped else "")
+        return CalTable(cal_type="autolevel", path=str(table_path), field=field, interp=spec)
 
     def _set_model_column(self, ms: Path, field: str, model: str) -> None:
         """Fill MODEL_DATA of ``field`` from the model image (engine hook: native under dask-ms).

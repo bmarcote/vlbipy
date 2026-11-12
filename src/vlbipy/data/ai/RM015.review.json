@@ -1,0 +1,15 @@
+{
+ "experiment": "RM015",
+ "reviewer": "PI review of the RM015 calibration (2026-11-12): Tsys series checked against the cross-correlation amplitudes of the phase calibrator and the autocorrelation spectra",
+ "notes": {
+  "WB": "spw1 Tsys 19-653 K (both hands) while the autocorrelation shape and the correlation coefficients did not change: calibrated amplitudes followed sqrt(Tsys) with correlation 0.99 (0.72-1.73 of the band level). Not real: level to the other subbands",
+  "MC": "spw1 Tsys 53-243 K, calibrated amplitudes followed sqrt(Tsys) (correlation 0.92). Not real",
+  "HH": "spw1 Tsys 32-128 K, calibrated amplitudes followed sqrt(Tsys) (correlation 0.93). Not real",
+  "TR": "spw5 Tsys follows the RFI power the autocorrelations show (correlation 0.96): real, keep"
+ },
+ "labels": {
+  "tsys/WB:1:*": "tsys_subband_excursion_not_in_data",
+  "tsys/MC:1:*": "tsys_subband_excursion_not_in_data",
+  "tsys/HH:1:*": "tsys_subband_excursion_not_in_data"
+ }
+}

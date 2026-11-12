@@ -256,6 +256,20 @@ solint = "30s"               # accor solution interval
 smoothtype = "median"        # smoothcal filter
 smoothtime = 1800.0          # smoothcal filter width in seconds (0 = apply the table unsmoothed)
 
+# Correlator-normalisation losses (every correlator normalises each integration and subband by the
+# autocorrelation power, so RFI lowers the clean channels too): a time-dependent amplitude table from the
+# autocorrelation spectra of every scan of every source (the targets are corrected by their own), plus the Tsys
+# of each subband levelled to the time behaviour common to its antenna's subbands (an excursion of one subband
+# alone, which the correlated signal does not see, is dropped; its in-band RFI part is what the table measures).
+[calibration.autocorr_level]
+enabled = true
+despike_tsys = true          # level the Tsys across subbands (applied with the table, never without it)
+solint = 10.0                # time bin of the table [s]
+edge_fraction = 0.1          # channels at each subband edge left out of the clean-channel median
+percentile = 90.0            # percentile over the run of each series taken as its interference-free level
+min_gain = 0.3               # bounds on the amplitude correction (0.3 = 90% of the power in RFI)
+max_gain = 1.2
+
 [calibration.tsys_smooth]
 window = 5                   # running-median window, in solutions, used to de-spike Tsys
 time_window = 600.0          # then a running median over this many seconds, per antenna, subband,

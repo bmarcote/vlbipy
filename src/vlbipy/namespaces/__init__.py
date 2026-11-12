@@ -459,6 +459,7 @@ class CalibrateNamespace(Namespace):
             obs.flag.autocorr(force=force)
         if smooth if smooth is not None else cal_cfg.get("smooth_tsys", True):
             tables = [self._smooth_table(table, cal_cfg) for table in tables]
+        tables = self._autocorr_level(tables, cal_cfg)
         for table in tables:
             obs.add_gaintable(table, "a_priori")
         if plot is not False:
@@ -466,6 +467,25 @@ class CalibrateNamespace(Namespace):
                 obs.plot.caltable(table)
         obs._state.mark_complete("a_priori", outputs=[t.cal_type for t in tables])
         return tables
+
+    def _autocorr_level(self, tables: list[CalTable], cal_cfg: dict) -> list[CalTable]:
+        """Add the autocorrelation level table and level the Tsys across subbands (``[calibration.autocorr_level]``).
+
+        Runs after the Tsys repair, on the repaired table. Skipped (with the tables unchanged) when disabled, when
+        the backend cannot do it, or when it fails: it is a refinement of the a-priori calibration, not a
+        requirement.
+        """
+        cfg = dict(cal_cfg.get("autocorr_level", {}))
+        if not cfg.pop("enabled", True) or not self._backend.supports("calibrate", "autocorr_level"):
+            return tables
+        tsys = next((t for t in tables if t.cal_type == "tsys"), None)
+        try:
+            table = self._backend.calibrate.autocorr_level(self._code, self._obs.calibrator_field, tsys=tsys, **cfg)
+        except Exception as exc:  # noqa: BLE001 - the a-priori calibration stands without it
+            warnings.warn(f"{self._code}: the autocorrelation level correction failed ({exc}); continuing "
+                          "without it")
+            return tables
+        return tables + [table] if table is not None else tables
 
     def _smooth_table(self, table: CalTable, cal_cfg: dict) -> CalTable:
         """De-spike one a-priori table, leaving it untouched if the backend cannot smooth.

@@ -48,6 +48,12 @@ table is de-spiked (and optionally smoothed) before it enters the chain, and
 each table is plotted per antenna. Refuses to run if the data has no Tsys /
 gain-curve information to calibrate from.
 
+Then the correlator-normalisation correction (`[calibration.autocorr_level]`): the Tsys of each subband is
+levelled to the time behaviour common to its antenna's subbands, and `<code>.autolevel`, a time-dependent
+amplitude table from the autocorrelation spectra of every scan, restores the clean-channel power the
+correlator's per-integration normalisation gave to interference. The log lists the subband-only Tsys
+excursions removed and the series that lost most power to interference.
+
 The gain-curve plot shows each curve divided by the DPFU of its antenna, against
 elevation: a healthy curve sits near 1 whatever the size of the dish. The
 elevations the antenna actually observed are shaded; a polynomial that had to
