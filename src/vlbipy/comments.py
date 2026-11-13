@@ -89,6 +89,9 @@ CONDENSE_FROM_IFS: int = 3
 POOR_TABLE_SNR: float = 10.0
 #: SNR (peak / rms) of the CLEAN image below which a self-calibrated calibrator is pointed out.
 LOW_CALIBRATOR_SNR: float = 50.0
+#: SNR of the robust-0 image below which its peak may be a noise spike of the field rather than the source (a
+#: weak, resolved target): the summary then quotes the robust image with the highest SNR, when one is higher.
+WEAK_IMAGE_SNR: float = 8.0
 #: A source found closer than this (mas) to the phase centre in the search map is said to be "at" it.
 CENTRED_OFFSET_MAS: float = 0.05
 
@@ -766,6 +769,14 @@ def source_comments(context: dict) -> list[dict]:
                             peak=_finite(search.get("peak")), peak_label="peak in the search map (Jy/beam)")
         if images:
             image = next((i for i in images if _finite(i.get("robust")) == 0.0), images[0])
+            why = ""
+            snr0 = _finite(image.get("dynamic_range"))
+            if snr0 is not None and snr0 < WEAK_IMAGE_SNR:
+                best = max(images, key=lambda i: _finite(i.get("dynamic_range")) or 0.0)
+                if (_finite(best.get("dynamic_range")) or 0.0) > snr0:
+                    why = (f"; the robust {float(image.get('robust') or 0.0):g} image peaks at SNR {snr0:.0f} only, "
+                           "possibly on noise")
+                    image = best
             peak, rms, dynamic = _finite(image["peak"]), _finite(image.get("rms")), _finite(image.get("dynamic_range"))
             if dynamic is not None:
                 data.update(snr=dynamic, snr_label=f"SNR (robust {float(image.get('robust') or 0.0):g} image)")
@@ -779,7 +790,7 @@ def source_comments(context: dict) -> list[dict]:
             text = f"CLEAN image (robust {float(image.get('robust') or 0.0):g}): peak {format_flux(peak)}/beam"
             text += f", rms {format_flux(rms)}/beam" if rms is not None else ""
             if dynamic is not None:
-                text += f", SNR {dynamic:.0f}"
+                text += f", SNR {dynamic:.0f}{why}"
                 if role in CALIBRATOR_ROLES and dynamic < LOW_CALIBRATOR_SNR:
                     text += " - low for a calibrator, check its calibration and model"
                     severity = "warning"

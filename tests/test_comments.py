@@ -570,3 +570,17 @@ def test_observation_resumed_from_a_step_drops_its_kept_warnings(tmp_path, quiet
     observation._forget_warnings_from("flag_weak_polarization")
     assert [w["message"] for w in cm.load_run_warnings(tmp_path / "db01", "db01")] == ["early"]
 
+
+def test_a_weak_resolved_target_is_quoted_from_its_most_sensitive_image():
+    # V589C: a 4 mas target is resolved out at robust 0, whose peak (SNR 5) is a noise spike 100 mas away.
+    results = [{"source": "TGT", "role": "target",
+                "search": {"detected": True, "recentred": True, "snr": 12.4, "peak": 5.9e-4, "offset_mas": 64.4,
+                           "offset_beams": 13.6},
+                "images": [{"robust": -2.0, "peak": 1.92e-3, "rms": 3.85e-4, "dynamic_range": 5.0},
+                           {"robust": 0.0, "peak": 2.79e-4, "rms": 5.74e-5, "dynamic_range": 4.9},
+                           {"robust": 2.0, "peak": 3.68e-4, "rms": 5.78e-5, "dynamic_range": 6.4}]}]
+    text = texts(cm.source_comments(context([], source_results=results)))[0]
+    assert "CLEAN image (robust 2): peak 368 uJy/beam, rms 57.8 uJy/beam, SNR 6; the robust 0 image peaks at " \
+           "SNR 5 only, possibly on noise" in text
+    results[0]["images"][1]["dynamic_range"] = 9.0                      # bright enough: robust 0 as usual
+    assert "CLEAN image (robust 0)" in texts(cm.source_comments(context([], source_results=results)))[0]
