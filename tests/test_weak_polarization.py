@@ -58,16 +58,24 @@ def _observation(monkeypatch):
     return obs, calls
 
 
-def test_the_step_flags_the_weak_receptor_and_its_cross_hands(monkeypatch):
+def test_the_step_flags_a_dead_receptor_and_its_cross_hands(monkeypatch):
     obs, calls = _observation(monkeypatch)
-    survey = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 10.0, 45.0]] * 3)
+    survey = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 3.0, 45.0]] * 3)        # BB: LL only noise peaks
     monkeypatch.setattr(type(obs.calibrate), "scan_snr", lambda self, **kwargs: survey)
-    weak = obs.flag.weak_polarizations(force=True)
-    assert list(weak) == ["BB"]
+    assert obs.flag.weak_polarizations(force=True) == {"BB": "LL"}
     assert calls == [("manual", {"antenna": "BB", "correlation": "LL,RL,LR"})]
     assert obs._state.status("flag_weak_polarization") == "done"
     obs.config["flagging"]["weak_polarization_ratio"] = 0       # off
     calls.clear()
+    assert obs.flag.weak_polarizations(force=True) == {} and calls == []
+
+
+def test_the_step_leaves_a_detected_hand_to_the_amplitude_check(monkeypatch):
+    """V589D: MP's RCP had a fringe SNR 5.2 times below its LCP in the band-combined survey of the raw data
+    (its instrumental subband phases), yet the same SNR in every subband: flagging it threw away half of MP."""
+    obs, calls = _observation(monkeypatch)
+    survey = _survey([[NAN, 150.0, 50.0]] * 3, [[NAN, 780.0, 45.0]] * 3)       # BB: RR detected, 5.2x lower
+    monkeypatch.setattr(type(obs.calibrate), "scan_snr", lambda self, **kwargs: survey)
     assert obs.flag.weak_polarizations(force=True) == {} and calls == []
 
 

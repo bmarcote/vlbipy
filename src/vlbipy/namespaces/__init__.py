@@ -2424,42 +2424,43 @@ class FlagNamespace(Namespace):
         """Apply a manual flag selection (e.g. antenna/spw/timerange)."""
         return self._run("manual", force=force, **selection)
 
-    def weak_polarizations(self, *, force: bool = False) -> dict[str, tuple[str, float]]:
-        """Flag the receptor of an antenna whose fringes are much weaker than those of its other one.
+    def weak_polarizations(self, *, force: bool = False) -> dict[str, str]:
+        """Flag the receptor of an antenna that shows no signal while its other one does (before any solve).
 
-        Decided on the fringe-SNR survey of the calibrators (:meth:`ScanSNRSurvey.weak_hands`): a hand
-        ``[flagging].weak_polarization_ratio`` (default 5) times weaker in amplitude than the other, or never
-        detected while the other is, loses its parallel hand and both cross hands on every baseline of the
-        antenna. Left in, a Stokes I calibration averages its near-zero signal with the good hand. ``0``
-        turns it off.
+        Decided on the fringe-SNR survey of the calibrators (:meth:`ScanSNRSurvey.dead_hands`). Fringe SNRs are
+        not compared otherwise: the survey solves one delay over all subbands of uncalibrated data, so a hand
+        whose instrumental subband phases differ loses coherence, not amplitude (V589D: MP's RCP came out 5.2
+        times below its LCP and was flagged, while subband by subband both hands have the same fringe SNR). A
+        receptor that is detected but weak is caught later, on amplitudes, once the scalar bandpass has solved
+        both hands of every antenna (:meth:`weak_polarizations_from_gains`). ``[flagging].weak_polarization_ratio
+        = 0`` turns both off.
+
+        (db3525f had this; the restore of 89c91e2 brought back the SNR-ratio rule, ScanSNRSurvey.weak_hands.)
 
         Returns
         -------
         dict
-            ``{antenna: (flagged hand, amplitude ratio)}``.
+            ``{antenna: flagged hand}``.
         """
         obs = self._obs
         step = "flag_weak_polarization"
         if not obs._state.should_run(step, force=force):
             return {}
-        cfg = obs.config.get("flagging", {})
-        ratio = float(cfg.get("weak_polarization_ratio", 5.0) or 0.0)
-        if ratio <= 0 or not self._backend.supports("calibrate", "scan_snr"):
+        if float(obs.config.get("flagging", {}).get("weak_polarization_ratio", 5.0) or 0.0) <= 0 or \
+                not self._backend.supports("calibrate", "scan_snr"):
             obs._state.mark_complete(step, outputs=[])
             return {}
-        survey = obs.calibrate.scan_snr()
         detection = float(obs.config.get("calibration", {}).get("detection_snr", 7.0))
-        weak = survey.weak_hands(ratio, detection=detection)
-        for antenna, (hand, factor) in weak.items():
-            strong = "RCP" if hand == "LL" else "LCP"
-            weak_name = "LCP" if hand == "LL" else "RCP"
-            how = "never detected while its " + strong + " is" if math.isinf(factor) else \
-                f"{factor:.1f} times weaker than its {strong}"
-            self._flag_hand(antenna, hand, how + " (fringe SNR on the calibrators)")
-        if not weak:
-            logger.info("flag[weak_polarization]: both hands of every antenna within a factor {:g}", ratio)
-        obs._state.mark_complete(step, outputs=[f"{a}:{h}" for a, (h, _) in weak.items()])
-        return weak
+        dead = obs.calibrate.scan_snr().dead_hands(detection=detection)
+        flagged = {}
+        for antenna, (hand, weak_snr, strong_snr) in dead.items():
+            flagged[antenna] = self._flag_hand(antenna, hand, f"has no fringes (median SNR {weak_snr:.1f} on the "
+                                                              f"calibrator scans where the other hand has "
+                                                              f"{strong_snr:.0f})")
+        if not flagged:
+            logger.info("flag[weak_polarization]: both hands of every antenna have fringes")
+        obs._state.mark_complete(step, outputs=[f"{a}:{h}" for a, h in flagged.items()])
+        return flagged
 
     def weak_polarizations_from_gains(self, levels: dict) -> dict[str, str]:
         """Flag the receptor of an antenna whose amplitude is much below that of its other one.
