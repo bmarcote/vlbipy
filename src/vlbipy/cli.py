@@ -775,6 +775,9 @@ def _cmd_report(obs: VLBIObs, args: argparse.Namespace) -> int:
     for observation in obs.observations:
         index = serve_dashboard(observation) if args.open else build_dashboard(observation)
         print(index)
+    campaign = obs.campaign_report() if len(obs.observations) > 1 else None
+    if campaign is not None:
+        print(campaign)
     return 0
 
 

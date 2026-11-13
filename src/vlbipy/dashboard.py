@@ -1163,6 +1163,8 @@ def collect(obs, *, flag_statistics: Optional[dict] = None) -> dict:
             "date": format_obs_date(metadata.obs_date) if metadata else "",
             "start_utc": _time_of_day_utc(start), "end_utc": _time_of_day_utc(end, start),
             "duration_hours": round((end - start) / 3600.0, 2) if end > start else 0.0,
+            # MJD of the start and end (the campaign pages place the epochs in time with them).
+            "mjd_start": start / 86400.0 if end > start else None, "mjd_end": end / 86400.0 if end > start else None,
             "ref_freq_ghz": round(freq.freq_ghz, 4) if freq else None,
             "bandwidth_mhz": round(freq.bandwidth_mhz, 2) if freq else None,
             "n_subbands": freq.n_subbands if freq else 0, "n_channels": freq.n_channels if freq else 0,

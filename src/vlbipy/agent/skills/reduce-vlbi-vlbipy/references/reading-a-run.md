@@ -52,6 +52,7 @@ in a later `vlbipy report` (the all-source survey is in memory).
 | Model pass before/after | `ai/CODE.model_pass.json` |
 | Step status and outputs | `.pipeline_state.json` (or `vlbipy pipeline --list-steps -p CODE`) |
 | Multi-epoch fluxes and image statistics | `combined/<name>.campaign.json` |
+| Epochs side by side: images, calibrated data, light curves, positions and proper motion | `combined/html/index.html` (`astrometry.html`, `lightcurves.html`) |
 
 ## Copies of a run
 

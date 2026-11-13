@@ -413,6 +413,7 @@ def test_report_builds_the_dashboard_of_every_project_of_a_campaign(monkeypatch)
     monkeypatch.setattr("vlbipy.dashboard.build_dashboard", lambda o: built.append(o.project_code) or o.project_code)
     observations = [SimpleNamespace(project_code=code, flag=SimpleNamespace(statistics=lambda: None))
                     for code in ("e1a", "e1b")]
-    obs = SimpleNamespace(observations=observations, import_data=lambda force=False: None)
+    obs = SimpleNamespace(observations=observations, import_data=lambda force=False: None,
+                          campaign_report=lambda: None)
     assert cli._cmd_report(obs, SimpleNamespace(open=False)) == 0
     assert built == ["e1a", "e1b"]

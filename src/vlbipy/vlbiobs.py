@@ -1025,8 +1025,25 @@ class VLBIObs:
         return [o.notebook(embed=embed) for o in self._observations]
 
     def report(self) -> list[dict]:
-        """Return per-observation report dicts (no files written in dummy mode)."""
-        return [o.report() for o in self._observations]
+        """Return per-observation report dicts (no files written in dummy mode).
+
+        With two or more epochs the campaign pages are written as well (``combined/html``,
+        :mod:`vlbipy.campaign_dashboard`), from what the epoch reports have just written.
+        """
+        reports = [o.report() for o in self._observations]
+        self.campaign_report()
+        return reports
+
+    def campaign_report(self):
+        """Write the campaign pages (``combined/html/index.html``) of a multi-epoch run; return their path or None."""
+        if len(self._observations) < 2 or all(getattr(o, "_band_of", None) for o in self._observations):
+            return None
+        try:
+            from .campaign_dashboard import build_for_observations
+            return build_for_observations(self._observations)
+        except Exception as exc:  # noqa: BLE001 - the pages are a report: they never fail the run
+            warnings.warn(f"campaign pages could not be written: {exc}")
+            return None
 
     def summary(self) -> str:
         """Return a combined human-readable summary of all observations."""
