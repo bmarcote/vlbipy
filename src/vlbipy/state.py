@@ -21,7 +21,7 @@ import time as _time
 from pathlib import Path
 from typing import Optional
 
-from .logging_utils import get_logger, headline
+from .logging_utils import get_logger, headline, warnings as run_warnings
 
 logger = get_logger()
 
@@ -107,6 +107,7 @@ class StepState:
             return False
         headline("[{}] {}{}", self.project_code, step, " (forced)" if force and done else "")
         self._started[step] = _time.perf_counter()
+        run_warnings.step = step                               # the warnings it raises are tagged with it
         if self.on_start is not None and not done:
             # Only the first run of a step in a pipeline run: a step forced again later (the applications after
             # every self-calibration) must not replace the flags it had where it stands in the step order.
@@ -126,6 +127,8 @@ class StepState:
         by step afterwards.
         """
         seconds = self._elapsed(step)
+        if run_warnings.step == step:
+            run_warnings.step = ""
         self._steps[step] = {
             "status": "done",
             "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
@@ -143,6 +146,8 @@ class StepState:
         A failed step is recorded rather than forgotten so the next run re-runs
         it, and so the failure is visible in the state file afterwards.
         """
+        if run_warnings.step == step:
+            run_warnings.step = ""
         self._steps[step] = {
             "status": "failed",
             "timestamp": dt.datetime.now().isoformat(timespec="seconds"),

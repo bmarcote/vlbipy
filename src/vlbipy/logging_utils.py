@@ -13,6 +13,7 @@ import logging as _stdlib_logging
 import os
 import sys
 import tempfile
+import threading
 import warnings as _pywarnings
 from pathlib import Path
 from typing import Optional
@@ -262,6 +263,26 @@ class WarningCollector:
     def __init__(self) -> None:
         self._items: list[str] = []
         self._keyed: dict = {}
+        #: The step that was running when each message was first recorded ("" outside a step): a run resumed from
+        #: a step drops the stored warnings of the steps it runs again (:func:`vlbipy.comments.forget_run_warnings`).
+        self._step_of: dict[str, str] = {}
+        self._local = threading.local()
+
+    @property
+    def step(self) -> str:
+        """The pipeline step running in this thread ("" outside a step); set by :class:`vlbipy.state.StepState`."""
+        return getattr(self._local, "step", "")
+
+    @step.setter
+    def step(self, name: str) -> None:
+        self._local.step = name or ""
+
+    def step_of(self, message: str) -> str:
+        """The step that was running when ``message`` was recorded ("" outside a step or when unknown)."""
+        return self._step_of.get(message, "")
+
+    def _remember_step(self, message: str) -> None:
+        self._step_of.setdefault(message, self.step)
 
     def warn(self, message: str, *, key=None) -> None:
         """Log a warning and record it for the summary.
@@ -271,6 +292,7 @@ class WarningCollector:
         place of the first, so the list neither grows with the passes nor shifts.
         """
         get_logger().warning(message)
+        self._remember_step(message)
         if key is not None and key in self._keyed:
             self._items[self._keyed[key]] = message
             return
@@ -286,6 +308,7 @@ class WarningCollector:
         """
         (get_logger().bind(anomaly=True) if console else get_logger()).warning("ANOMALY: {}", message)
         if record:
+            self._remember_step("ANOMALY: " + message)
             self._items.append("ANOMALY: " + message)
 
     def summary(self) -> list[str]:
@@ -296,6 +319,7 @@ class WarningCollector:
         """Clear all recorded items."""
         self._items.clear()
         self._keyed.clear()
+        self._step_of.clear()
 
 
 # Module-level default collector for convenience.

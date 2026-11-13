@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from .backends import Backend, get_backend
-from .comments import RUN_WARNINGS_FILENAME, merge_run_warnings
+from .comments import RUN_WARNINGS_FILENAME, forget_run_warnings, merge_run_warnings
 from .errors import StepError
 from .logging_utils import add_file_log, get_logger, warnings
 from .models import CalTable, ObsMetadata
@@ -261,7 +261,18 @@ class Observation:
             return
         recorded = warnings.summary()
         start = self._warnings_seen if self._warnings_seen <= len(recorded) else 0
-        merge_run_warnings(self.work_dir, recorded[start:], self._sibling_project_codes())
+        merge_run_warnings(self.work_dir, recorded[start:], self._sibling_project_codes(), steps=warnings.step_of)
+
+    def _forget_warnings_from(self, from_step: str) -> None:
+        """Drop the kept warnings of ``from_step``, the steps after it and the per-source steps: they run again,
+        and say again what still holds (:func:`vlbipy.comments.forget_run_warnings`)."""
+        if not self._backend.requires_data_files:
+            return
+        again = set(STEP_ORDER[STEP_ORDER.index(from_step):]) | set(PER_SOURCE_STEPS)
+        dropped = forget_run_warnings(self.work_dir, lambda step: step in again
+                                      or step.startswith(PER_SOURCE_STEP_PREFIXES))
+        if dropped:
+            logger.info("[{}] forgot {} warning(s) of the steps run again", self.project_code, len(dropped))
 
     def clear_run_warnings(self) -> None:
         """Forget the warnings kept from earlier runs (used by ``--scratch``)."""
@@ -653,6 +664,7 @@ class Observation:
             if stale:
                 logger.info("[{}] dropped from the calibration chain: {}",
                             self.project_code, ", ".join(stale))
+            self._forget_warnings_from(from_step)
         if from_step:
             ms = self._ms_on_disk()
             if ms is not None:

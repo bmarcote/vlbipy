@@ -980,8 +980,11 @@ def comments_text(comments: Optional[list[dict]], project_code: str, width: int 
 
 # -- the warnings of the pipeline, kept between processes --------------------------------------
 
-def _read_warning_file(path: Path) -> dict[str, str]:
-    """``{message: first-seen UTC}`` stored in ``path``; empty when it is missing or unreadable."""
+def _read_warning_file(path: Path) -> dict[str, dict]:
+    """``{message: {"first_seen_utc", "step"}}`` stored in ``path``; empty when it is missing or unreadable.
+
+    An entry of a file written before the step was kept is a bare first-seen time; its step reads as "".
+    """
     if not path.is_file():
         return {}
     try:
@@ -989,7 +992,25 @@ def _read_warning_file(path: Path) -> dict[str, str]:
     except (OSError, ValueError) as exc:
         logger.debug("could not read {} ({})", path, exc)
         return {}
-    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    stored = {}
+    for message, entry in data.items():
+        if isinstance(entry, dict):
+            stored[str(message)] = {"first_seen_utc": str(entry.get("first_seen_utc", "")),
+                                    "step": str(entry.get("step", "") or "")}
+        else:
+            stored[str(message)] = {"first_seen_utc": str(entry), "step": ""}
+    return stored
+
+
+def _write_warning_file(path: Path, stored: dict[str, dict]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stored, indent=2), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not write {} ({}); the warnings of this run will be missing from later reports",
+                       path, exc)
 
 
 def _belongs_to(message: str, project_code: str) -> bool:
@@ -998,11 +1019,13 @@ def _belongs_to(message: str, project_code: str) -> bool:
     return text.startswith(f"{project_code}: ")
 
 
-def merge_run_warnings(work_dir, messages: list[str], other_projects=()) -> dict[str, str]:
+def merge_run_warnings(work_dir, messages: list[str], other_projects=(), steps=None) -> dict[str, str]:
     """Add the warnings a process recorded to ``<work_dir>/.run_warnings.json``; return what is stored.
 
     The file accumulates over runs: a resumed run skips the steps that raised a warning, so the warning
-    would otherwise vanish from the report. A message already stored keeps its first-seen time.
+    would otherwise vanish from the report. A message already stored keeps its first-seen time. Each one is
+    kept with the step that raised it, so a run resumed from a step forgets the warnings of the steps it runs
+    again (:func:`forget_run_warnings`).
 
     Parameters
     ----------
@@ -1013,6 +1036,9 @@ def merge_run_warnings(work_dir, messages: list[str], other_projects=()) -> dict
     other_projects : iterable of str
         Project codes of the same run; a message prefixed with one of them belongs to that project and is
         left out.
+    steps : callable, optional
+        ``steps(message)``: the step that raised the message ("" outside a step), e.g.
+        ``logging_utils.warnings.step_of``.
 
     Returns
     -------
@@ -1026,16 +1052,33 @@ def merge_run_warnings(work_dir, messages: list[str], other_projects=()) -> dict
     added = False
     for message in messages:
         if message not in stored and not any(_belongs_to(message, other) for other in other_projects):
-            stored[message] = now
+            stored[message] = {"first_seen_utc": now, "step": (steps(message) if steps else "") or ""}
             added = True
     if added:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(stored, indent=2), encoding="utf-8")
-        except OSError as exc:
-            logger.warning("could not write {} ({}); the warnings of this run will be missing from later reports",
-                           path, exc)
-    return stored
+        _write_warning_file(path, stored)
+    return {message: entry["first_seen_utc"] for message, entry in stored.items()}
+
+
+def forget_run_warnings(work_dir, rerun) -> list[str]:
+    """Drop the stored warnings of the steps a resumed run does again; return the messages dropped.
+
+    A step run again raises its warnings again if they still hold: the stored ones are about the data as they
+    were before, and a fixed problem (a receptor no longer flagged) would otherwise stay in the report.
+
+    Parameters
+    ----------
+    work_dir : str or pathlib.Path
+        Project directory.
+    rerun : callable
+        ``rerun(step)``: whether the run does ``step`` again. Warnings raised outside a step, or kept by a file
+        that did not record the step, stay.
+    """
+    path = Path(work_dir) / RUN_WARNINGS_FILENAME
+    stored = _read_warning_file(path)
+    dropped = [message for message, entry in stored.items() if entry["step"] and rerun(entry["step"])]
+    if dropped:
+        _write_warning_file(path, {m: e for m, e in stored.items() if m not in dropped})
+    return dropped
 
 
 def load_run_warnings(work_dir, project_code: str) -> list[dict]:
@@ -1048,7 +1091,8 @@ def load_run_warnings(work_dir, project_code: str) -> list[dict]:
         ``"<project_code>: "`` prefix removed from the message. Empty when there is no file.
     """
     warnings = []
-    for message, seen in _read_warning_file(Path(work_dir) / RUN_WARNINGS_FILENAME).items():
+    for message, entry in _read_warning_file(Path(work_dir) / RUN_WARNINGS_FILENAME).items():
+        seen = entry["first_seen_utc"]
         anomaly = message.startswith(ANOMALY_PREFIX)
         text = message[len(ANOMALY_PREFIX):] if anomaly else message
         text = text[len(project_code) + 2:] if project_code and text.startswith(f"{project_code}: ") else text

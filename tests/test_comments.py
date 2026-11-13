@@ -519,3 +519,54 @@ def test_observation_keeps_only_its_own_new_warnings_and_scratch_forgets_them(tm
         "antenna T6 shows no usable fringes on 3C345"]
     observation.prepare_run(scratch=True)
     assert not path.exists()
+
+
+def test_a_resumed_run_forgets_the_warnings_of_the_steps_it_runs_again(tmp_path):
+    path = tmp_path / cm.RUN_WARNINGS_FILENAME
+    steps = {"ANOMALY: t01: MP RCP 5.2 times weaker than its LCP; flagged its RR,RL,LR data": "flag_weak_polarization",
+             "t01: antenna KE has 100% of its data flagged": "flag_apriori",
+             "t01: imaging J1405 failed: boom": "clean_J1405-6118",
+             "t01: raised at the report": ""}
+    cm.merge_run_warnings(tmp_path, list(steps), steps=steps.get)
+    stored = json.loads(path.read_text())
+    stored["t01: kept by an older file"] = "2026-01-01 00:00:00"      # no step recorded: always kept
+    path.write_text(json.dumps(stored))
+    assert stored["t01: antenna KE has 100% of its data flagged"]["step"] == "flag_apriori"
+
+    order = ["flag_apriori", "flag_weak_polarization", "scan_snr"]
+    again = lambda step: step.startswith("clean_") or (step in order and order.index(step) >= 1)
+    dropped = cm.forget_run_warnings(tmp_path, again)
+    assert sorted(dropped) == ["ANOMALY: t01: MP RCP 5.2 times weaker than its LCP; flagged its RR,RL,LR data",
+                               "t01: imaging J1405 failed: boom"]
+    assert {w["message"] for w in cm.load_run_warnings(tmp_path, "t01")} == {
+        "antenna KE has 100% of its data flagged", "raised at the report", "kept by an older file"}
+    assert cm.forget_run_warnings(tmp_path, again) == []
+
+
+def test_the_collector_tags_a_warning_with_the_step_running_when_it_was_raised(tmp_path, quiet_collector):
+    from vlbipy.state import StepState
+    state = StepState("t01")
+    assert state.should_run("flag_weak_polarization")
+    quiet_collector.anomaly("t01: MP RCP flagged", console=False)
+    state.mark_complete("flag_weak_polarization")
+    quiet_collector.warn("t01: after the step")
+    assert quiet_collector.step_of("ANOMALY: t01: MP RCP flagged") == "flag_weak_polarization"
+    assert quiet_collector.step_of("t01: after the step") == ""
+
+
+def test_observation_resumed_from_a_step_drops_its_kept_warnings(tmp_path, quiet_collector):
+    from vlbipy.state import StepState
+    obs = VLBIObs("db01", network="EVN", backend="dummy", work_dir=tmp_path / "db01", target="3C395")
+    observation = obs["db01"]
+    observation._backend.requires_data_files = True
+    (tmp_path / "db01").mkdir(parents=True, exist_ok=True)
+    state = StepState("db01")
+    for step, message in (("flag_apriori", "db01: early"), ("flag_weak_polarization", "db01: MP RCP flagged"),
+                          ("clean_3C395", "db01: imaging 3C395 failed")):
+        state.should_run(step)
+        quiet_collector.warn(message)
+        state.mark_complete(step)
+    observation.persist_run_warnings()
+    observation._forget_warnings_from("flag_weak_polarization")
+    assert [w["message"] for w in cm.load_run_warnings(tmp_path / "db01", "db01")] == ["early"]
+
