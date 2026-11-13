@@ -72,12 +72,60 @@ def test_memory_guard_holds_jobs_back_when_they_would_not_fit(monkeypatch):
 
 def test_memory_guard_stops_a_job_when_the_machine_runs_out(monkeypatch):
     monkeypatch.setattr(workers, "available_memory", lambda: 0)
+    monkeypatch.setattr(workers, "GUARD_RETRY_WAIT", 0.5)
     monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "1G")
     try:
-        with pytest.raises(workers.WorkerError, match="memory guard"):
+        with pytest.raises(workers.WorkerStoppedError, match="memory guard.*another process"):
             workers.run_jobs("subprocess:run", [{"args": ["sleep", "30"]}] * 2, workers=2)
     finally:
         workers.close_pool()
+
+
+def _short_of_memory_until_a_stop(monkeypatch) -> list:
+    """No memory left until the guard stops a worker, then plenty; returns the list of stops it made."""
+    stops: list = []
+    monkeypatch.setattr(workers, "available_memory", lambda: 64 << 30 if stops else 0)
+    stop = workers.MemoryGuard._stop
+
+    def counting_stop(self, index):
+        stop(self, index)
+        stops.append(index)
+    monkeypatch.setattr(workers.MemoryGuard, "_stop", counting_stop)
+    monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "1G")
+    return stops
+
+
+def test_jobs_the_memory_guard_stopped_run_again_once_memory_is_back(monkeypatch, tmp_path):
+    """A passing shortage costs a retry, not the step (V589C: a split stopped, a phase calibrator lost)."""
+    stops = _short_of_memory_until_a_stop(monkeypatch)
+    try:
+        jobs = [{"args": ["sh", "-c", f"sleep 1; touch {tmp_path / str(k)}"], "check": True} for k in range(2)]
+        results = workers.run_jobs("subprocess:run", jobs, workers=2)
+        assert stops
+        assert [r.returncode for r in results] == [0, 0]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["0", "1"]
+    finally:
+        workers.close_pool()
+
+
+def test_submitted_jobs_the_memory_guard_stopped_run_again(monkeypatch):
+    stops = _short_of_memory_until_a_stop(monkeypatch)
+    try:
+        futures = workers.submit_jobs("subprocess:run", [{"args": ["sleep", "1"], "check": True}], workers=2)
+        assert futures[0].result(timeout=60).returncode == 0
+        assert stops
+    finally:
+        workers.close_pool()
+
+
+def test_a_failed_job_is_not_run_again(pool_of_two, tmp_path):
+    """Only the guard's stops are retried: a job that fails on its own fails once."""
+    marker = tmp_path / "runs"
+    with pytest.raises(workers.WorkerError) as caught:
+        workers.run_jobs("subprocess:run", [{"args": ["sh", "-c", f"echo x >> {marker}; false"], "check": True}] * 2,
+                         workers=2)
+    assert not isinstance(caught.value, workers.WorkerStoppedError)
+    assert len(marker.read_text().split()) <= 2
 
 
 def test_workers_report_the_peak_of_each_job(monkeypatch):

@@ -192,6 +192,11 @@ class WorkerNotImplementedError(WorkerError, NotImplementedError):
         self.remote_traceback = remote_traceback
 
 
+class WorkerStoppedError(WorkerError):
+    """The memory guard stopped the job's worker: the job did not fail, the machine ran short of memory while
+    it ran. :func:`run_jobs` and :func:`submit_jobs` run such a job again once memory allows."""
+
+
 class SharedRef:
     """Placeholder for a shared object in a job: the worker substitutes its cached copy."""
 
@@ -270,6 +275,14 @@ GUARD_UNKNOWN_FACTOR = 2.0
 GUARD_MARGIN = 1.25
 #: Environment variable turning the memory guard off (``0``).
 GUARD_ENV = "VLBIPY_MEMORY_GUARD"
+#: Times jobs the memory guard stopped are run again (in a fresh pool, once memory allows) before their step
+#: fails: in V589C (2026-11-13) a split stopped while it had grown by nothing cost a phase calibrator its
+#: self-calibration, and the target its interpolation between two phase calibrators.
+GUARD_RETRIES = 1
+#: Longest wait, in seconds, for the memory to come back before such a retry (it is tried anyway afterwards).
+GUARD_RETRY_WAIT = 600.0
+#: A stopped job that had grown by less than this did not cause the shortage (said so in the message).
+GUARD_SMALL_GROWTH = 256 << 20
 
 
 def _hard_available() -> Optional[int]:
@@ -278,6 +291,18 @@ def _hard_available() -> Optional[int]:
         return available_memory(hard=True)
     except TypeError:                         # replaced by a stand-in that takes no argument (tests)
         return available_memory()
+
+
+def _wait_for_memory(timeout: Optional[float] = None) -> None:
+    """Wait (at most ``timeout`` s, default :data:`GUARD_RETRY_WAIT`) until the memory a job needs is back:
+    the reserve kept for the machine plus one worker's worth, below the hard limits."""
+    deadline = time.monotonic() + (GUARD_RETRY_WAIT if timeout is None else timeout)
+    needed = memory_reserve() + worker_memory()
+    while True:
+        free = _hard_available()
+        if free is None or free >= needed or time.monotonic() >= deadline:
+            return
+        time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
 
 
 class MemoryGuard:
@@ -296,8 +321,10 @@ class MemoryGuard:
       expected to grow, and :func:`vlbipy.resources.memory_reserve` for the rest of the machine — but one job
       always runs, so the work never stalls;
     * should the available memory still fall below half the reserve (a job far larger than anything learnt),
-      the worker that grew most is stopped: its job fails with a clear error (the pipeline step can be resumed)
-      instead of the operating system picking a victim — possibly the terminal — for us.
+      the worker that grew most is stopped instead of the operating system picking a victim — possibly the
+      terminal — for us. Its job raises :class:`WorkerStoppedError`, and :func:`run_jobs` / :func:`submit_jobs`
+      run it again (:data:`GUARD_RETRIES`) once memory allows: the shortage is often passing, and need not be
+      the job's doing (a split stopped while it had grown by nothing, V589C 2026-11-13).
     """
 
     def __init__(self, processes: list, connections: Optional[list] = None) -> None:
@@ -389,10 +416,12 @@ class MemoryGuard:
             index, job = max(self.running.items(), key=lambda item: item[1]["growth"])
             if index in self.stopped:
                 return
+            elsewhere = (" (the memory went to another process: the pipeline itself, another job's children or "
+                         "another program)" if job["growth"] < GUARD_SMALL_GROWTH else "")
             reason = (f"stopped by the vlbipy memory guard: {free / 2**30:.1f} GB of memory left (less than half "
                       f"of the {self.reserve / 2**30:.1f} GB kept free for the machine) while this job had grown "
-                      f"by {job['growth'] / 2**30:.1f} GB; resume the run (the step re-runs), or set "
-                      f"{WORKERS_ENV} lower")
+                      f"by {job['growth'] / 2**30:.1f} GB{elsewhere}; it runs again once memory allows, else "
+                      f"resume the run (the step re-runs) or set {WORKERS_ENV} lower")
             self.stopped[index] = reason
             self._stop(index)
         logger.error("memory guard: stopped worker {} ({}): {}", index, _job_desc(job["function"]), reason)
@@ -490,7 +519,8 @@ class WorkerPool:
         if self.closed and self.guard is not None and self.guard.stopped:
             # A worker of this pool was stopped: no new job goes to a pool that may hold dead workers.
             self._idle.put(index)
-            raise WorkerError(f"worker job {job[0]} not started: {next(iter(self.guard.stopped.values()))}")
+            raise WorkerStoppedError(f"worker job {job[0]} not started: "
+                                     f"{next(iter(self.guard.stopped.values()))}")
         if self.guard is not None:
             try:
                 self.guard.admit(index, job[0])
@@ -516,8 +546,9 @@ class WorkerPool:
             # The worker died (out of memory, a crash in a C library): the pool cannot be trusted any more.
             self.closed = True
             stopped = self.guard.stopped.get(index) if self.guard is not None else None
-            raise WorkerError(f"worker process running {job[0]} "
-                              f"{stopped if stopped else f'died: {exc!r}'}") from exc
+            if stopped:
+                raise WorkerStoppedError(f"worker process running {job[0]} {stopped}") from exc
+            raise WorkerError(f"worker process running {job[0]} died: {exc!r}") from exc
         finally:
             if self.guard is not None:
                 self.guard.release(index, peak)
@@ -627,7 +658,18 @@ def run_jobs(function_path: str, jobs: list[dict], workers: Optional[int] = None
                 advance()
             return results
     with track_jobs(desc or _job_desc(function_path), len(jobs)) as advance:
-        return get_pool(workers).map(function_path, jobs, on_done=advance)
+        for attempt in range(GUARD_RETRIES + 1):
+            try:
+                # The progress bar counts the first attempt only: a retry would count jobs twice.
+                return get_pool(workers).map(function_path, jobs, on_done=advance if attempt == 0 else None)
+            except WorkerStoppedError as exc:
+                if attempt == GUARD_RETRIES:
+                    raise
+                # The jobs of one call are a step's parts, written to fresh outputs or idempotent (flags, columns
+                # rewritten whole): all of them run again, in a new pool (the stopped one is closed).
+                logger.warning("memory guard: a {} job was stopped; running the {} job(s) again once memory allows "
+                               "({})", _job_desc(function_path), len(jobs), str(exc).splitlines()[0][:200])
+                _wait_for_memory()
 
 
 def submit_jobs(function_path: str, jobs: list[dict], workers: int) -> list[Future]:
@@ -643,9 +685,24 @@ def submit_jobs(function_path: str, jobs: list[dict], workers: int) -> list[Futu
         return [_run_here(function_path, kwargs) for kwargs in jobs]
     pool = get_pool()
     executor = ThreadPoolExecutor(max_workers=max(1, min(int(workers), pool.size)))
-    futures = [executor.submit(pool.run, function_path, kwargs) for kwargs in jobs]
+    futures = [executor.submit(_run_retrying, pool, function_path, kwargs) for kwargs in jobs]
     executor.shutdown(wait=False)       # the submitted jobs still run; the threads end with the last one
     return futures
+
+
+def _run_retrying(pool: "WorkerPool", function_path: str, kwargs: dict) -> object:
+    """``pool.run``, run again (in the shared pool, restarted) up to :data:`GUARD_RETRIES` times when the memory
+    guard stops it."""
+    for attempt in range(GUARD_RETRIES + 1):
+        try:
+            return pool.run(function_path, kwargs)
+        except WorkerStoppedError as exc:
+            if attempt == GUARD_RETRIES:
+                raise
+            logger.warning("memory guard: a {} job was stopped; running it again once memory allows ({})",
+                           _job_desc(function_path), str(exc).splitlines()[0][:200])
+            _wait_for_memory()
+            pool = get_pool()
 
 
 def _run_here(function_path: str, kwargs: dict) -> Future:
