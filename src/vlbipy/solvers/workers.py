@@ -503,17 +503,26 @@ class WorkerPool:
             self._idle.put(index)
         # Digests of the shared objects each worker holds (mirrors the worker's LRU cache).
         self._held: list[OrderedDict] = [OrderedDict() for _ in range(self.size)]
-        self._digests: dict = {}
         self._threads = ThreadPoolExecutor(max_workers=self.size)
-        self._job_threads = 1
         self.closed = False
         self.guard = (MemoryGuard(self._processes, self._connections)
                       if os.environ.get(GUARD_ENV, "1").strip().lower() not in ("0", "false", "no", "off") else None)
 
-    def _run(self, job: tuple, digests: Optional[dict] = None) -> object:
+    @property
+    def busy(self) -> bool:
+        """True while any worker is running a job (the pool must not be closed under it)."""
+        return self._idle.qsize() < self.size
+
+    def threads_for(self, together: int) -> int:
+        """Threads each of ``together`` jobs running at once may use for its array work (its share of the cores)."""
+        return max(1, _cpus() // max(1, min(int(together), self.size)))
+
+    def _run(self, job: tuple, digests: Optional[dict] = None, threads: int = 1) -> object:
         """Send one job to an idle worker and return its result (raises :class:`WorkerError` on failure).
 
-        ``digests`` caches shared-object digests by object id; it defaults to the one of the running map call.
+        ``digests`` caches shared-object digests by object id for one call (:meth:`run` or :meth:`map`): two
+        maps running at once (two threads of the main process) must not share it. ``threads`` is the job's share
+        of the cores (:func:`job_threads` in the worker), passed by each call rather than kept on the pool.
         """
         index = self._idle.get()
         if self.closed and self.guard is not None and self.guard.stopped:
@@ -532,14 +541,14 @@ class WorkerPool:
             connection = self._connections[index]
             function_path, kwargs = job
             held, outgoing = self._held[index], {}
-            kwargs = _share(kwargs, self._digests if digests is None else digests, held, outgoing)
+            kwargs = _share(kwargs, {} if digests is None else digests, held, outgoing)
             for digest in outgoing:
                 held[digest] = True
             for digest in kwargs_digests(kwargs):
                 held.move_to_end(digest)
             while len(held) > WORKER_CACHE_SIZE:
                 held.popitem(last=False)
-            connection.send((function_path, kwargs, outgoing, self._job_threads))
+            connection.send((function_path, kwargs, outgoing, threads))
             ok, payload, not_implemented, *measured = connection.recv()
             peak = measured[0] if measured else None
         except (EOFError, OSError) as exc:
@@ -561,10 +570,11 @@ class WorkerPool:
 
     def run(self, function_path: str, kwargs: dict) -> object:
         """Run ``function(**kwargs)`` in an idle worker (waiting for one) and return its result."""
-        return self._run((function_path, kwargs), digests={})
+        return self._run((function_path, kwargs), digests={}, threads=self.threads_for(self.size))
 
-    def map(self, function_path: str, jobs: list[dict], on_done=None) -> list:
-        """Run ``function(**kwargs)`` for every kwargs dict of ``jobs``; results come back in job order.
+    def map(self, function_path: str, jobs: list[dict], on_done=None, workers: Optional[int] = None) -> list:
+        """Run ``function(**kwargs)`` for every kwargs dict of ``jobs``, at most ``workers`` (default: the pool
+        size) at a time; results come back in job order.
 
         ``on_done``, when given, is called once per finished job (in completion order), which is what
         drives the progress bars of :func:`run_jobs`. When a job fails, the jobs not started yet are cancelled
@@ -573,12 +583,14 @@ class WorkerPool:
         """
         if self.closed:
             raise RuntimeError("the worker pool is closed")
-        self._digests = {}     # object ids are only stable while the caller holds the jobs
-        # The cores are shared among the jobs that run at the same time (see :func:`thread_map`).
-        self._job_threads = max(1, _cpus() // max(1, min(len(jobs), self.size)))
+        together = max(1, min(int(workers or self.size), self.size, len(jobs)))
+        # The cores are shared among the jobs that run at the same time (see :func:`thread_map`). Object ids are
+        # only stable while the caller holds the jobs: each map has its own digest cache.
+        threads, digests = self.threads_for(together), {}
+        executor = self._threads if together >= self.size else ThreadPoolExecutor(max_workers=together)
         futures: list[Future] = []
         try:
-            futures = [self._threads.submit(self._run, (function_path, kwargs)) for kwargs in jobs]
+            futures = [executor.submit(self._run, (function_path, kwargs), digests, threads) for kwargs in jobs]
             results = [None] * len(futures)
             positions = {future: index for index, future in enumerate(futures)}
             for future in as_completed(positions):
@@ -592,7 +604,8 @@ class WorkerPool:
             wait(futures)
             raise
         finally:
-            self._digests = {}
+            if executor is not self._threads:
+                executor.shutdown(wait=False)
 
     def close(self) -> None:
         """Stop the workers (closing a connection ends that worker's loop)."""
@@ -613,11 +626,16 @@ class WorkerPool:
 
 
 def get_pool(workers: Optional[int] = None) -> WorkerPool:
-    """Return the shared pool, starting it (or restarting it with another size) when needed."""
+    """Return the shared pool, starting it (or restarting it with another size) when needed.
+
+    A pool running jobs is never restarted for another size: that would cut off the jobs of another thread (the
+    plot workers of :mod:`vlbipy.plot_jobs`). The caller gets the running pool, and :meth:`WorkerPool.map` then
+    runs at most the ``workers`` it asked for at a time.
+    """
     global _POOL
     size = int(workers) if workers else default_workers()
     with _POOL_LOCK:
-        if _POOL is None or _POOL.closed or (workers and _POOL.size != size):
+        if _POOL is None or _POOL.closed or (workers and _POOL.size != size and not _POOL.busy):
             if _POOL is not None:
                 _POOL.close()
             _POOL = WorkerPool(size)
@@ -661,7 +679,8 @@ def run_jobs(function_path: str, jobs: list[dict], workers: Optional[int] = None
         for attempt in range(GUARD_RETRIES + 1):
             try:
                 # The progress bar counts the first attempt only: a retry would count jobs twice.
-                return get_pool(workers).map(function_path, jobs, on_done=advance if attempt == 0 else None)
+                return get_pool(workers).map(function_path, jobs, on_done=advance if attempt == 0 else None,
+                                             workers=size)
             except WorkerStoppedError as exc:
                 if attempt == GUARD_RETRIES:
                     raise

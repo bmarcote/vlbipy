@@ -137,3 +137,28 @@ def test_workers_report_the_peak_of_each_job(monkeypatch):
         assert pool.guard.learnt["numpy:ones"] >= 100 << 20
     finally:
         workers.close_pool()
+
+
+def test_a_busy_pool_is_not_restarted_for_another_size():
+    # Restored from 5049252 (lost in 922b145): a resize closed the pool under the plot jobs of another thread.
+    try:
+        pool = workers.get_pool(1)
+        future = workers.submit_jobs("subprocess:run", [{"args": ["sleep", "2"]}], workers=1)[0]
+        deadline = time.monotonic() + 30
+        while not pool.busy and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert workers.get_pool(2) is pool                               # not closed under the running job
+        assert future.result(timeout=60).returncode == 0
+        assert workers.get_pool(2) is not pool and pool.closed            # idle again: resized
+    finally:
+        workers.close_pool()
+
+
+def test_map_runs_at_most_the_workers_asked_for():
+    pool = workers.WorkerPool(2)
+    try:
+        # One at a time, the last-freed (LIFO) worker takes every job.
+        assert len(set(pool.map("os:getpid", [{}] * 6, workers=1))) == 1
+        assert pool.map("builtins:dict", [{"index": i} for i in range(5)]) == [{"index": i} for i in range(5)]
+    finally:
+        pool.close()
