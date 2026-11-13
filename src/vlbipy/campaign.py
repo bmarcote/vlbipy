@@ -103,8 +103,9 @@ def flux_scale_outliers(fluxes: dict[str, dict[str, Optional[float]]], *, tolera
                         agreement: float = FLUX_SCALE_AGREEMENT) -> dict[str, dict[str, float]]:
     """Epochs whose calibrators are all brighter (or all fainter) than in the other epochs by the same factor.
 
-    One calibrator changing between epochs is variability; every calibrator of one epoch changing together, by
-    the same factor, is that epoch's amplitude scale (a-priori DPFU/Tsys, which the self-calibration only levels
+    Calibrators do change between epochs, in flux density and in structure (components appear, move and fade):
+    one calibrator changing is variability, and even two can vary together by chance. Every calibrator of one epoch
+    changing together, by the same factor, is most likely that epoch's amplitude scale (a-priori DPFU/Tsys, which the self-calibration only levels
     between stations, never as a whole). V589D (LBA, 8.4 GHz): J1346-6024 and J1355-6326 both x2.1 against the
     three other epochs - with DPFUs in the FITS-IDI that disagree between epochs by up to x10 for one station.
 
@@ -138,6 +139,84 @@ def flux_scale_outliers(fluxes: dict[str, dict[str, Optional[float]]], *, tolera
     return outliers
 
 
+#: A station whose a-priori SEFD (median Tsys / DPFU) in one epoch is this factor away from its median over the
+#: epochs has a sensitivity record to check (:func:`sefd_outliers`).
+APRIORI_SEFD_FACTOR = 3.0
+
+
+def sefd_outliers(sefds: dict[str, dict[str, float]], *, factor: float = APRIORI_SEFD_FACTOR) -> dict[str, dict]:
+    """Stations whose a-priori SEFD changes between epochs by more than ``factor``.
+
+    A station's sensitivity does not change ten-fold between epochs of a campaign; its a-priori record does when a
+    DPFU is typed wrong. V589 (LBA): AT DPFU 0.1 in V589D against 1.0 in V589B/C with the same Tsys (SEFD 640
+    against 65 Jy), PA DPFU 4.186 / 1 / 0.1 / 0.1 (SEFD 4 / 15 / 162 / 170 Jy; the raw data give ~40 Jy in every
+    epoch, i.e. 0.4186 with the decimal point slipped in V589A).
+
+    Parameters
+    ----------
+    sefds : dict
+        ``{station: {epoch: a-priori SEFD in Jy}}``.
+
+    Returns
+    -------
+    dict
+        ``{station: {"sefd": {epoch: Jy}, "off": {epoch: ratio to the median of the station}}}`` for the stations
+        with an epoch more than ``factor`` from their median (with two epochs: when they differ by more than it).
+    """
+    found = {}
+    for station, per_epoch in sefds.items():
+        values = {code: float(v) for code, v in per_epoch.items() if v and np.isfinite(v) and v > 0}
+        if len(values) < 2:
+            continue
+        median = float(np.median(list(values.values())))
+        off = {code: v / median for code, v in values.items() if v / median > factor or v / median < 1.0 / factor}
+        if len(values) == 2 and max(values.values()) / min(values.values()) > factor:
+            off = {code: v / median for code, v in values.items()}
+        if off:
+            found[station] = {"sefd": values, "off": off}
+    return found
+
+
+def apriori_sefds(obs) -> dict[str, float]:
+    """``{station: median Tsys / median DPFU}`` of one epoch, from its Tsys table and gain-curve DPFU record (CASA)."""
+    from .backends.casa import read_gain_curve_dpfu
+    tables = {table.cal_type: table.path for table in obs.gaintables}
+    if "tsys" not in tables or "gc" not in tables:
+        return {}
+    dpfu = read_gain_curve_dpfu(tables["gc"])
+    try:
+        from casacore.tables import table
+        with table(str(tables["tsys"]), ack=False) as tb:
+            values, antennas, flags = tb.getcol("FPARAM"), tb.getcol("ANTENNA1"), tb.getcol("FLAG")
+        with table(str(Path(tables["tsys"]) / "ANTENNA"), ack=False) as tb:
+            names = list(tb.getcol("NAME"))
+    except Exception:  # noqa: BLE001 - no casacore or no table: nothing to compare
+        return {}
+    out = {}
+    for index, name in enumerate(names):
+        good = values[antennas == index][~flags[antennas == index]]
+        good = good[np.isfinite(good) & (good > 0)]
+        sens = [v for per_spw in dpfu.get(name, {}).values() for v in per_spw if v and v > 0]
+        if good.size and sens:
+            out[name] = float(np.median(good) / np.median(sens))
+    return out
+
+
+def check_apriori_sefd(observations: list) -> dict:
+    """Warn about stations whose a-priori SEFD jumps between epochs (:func:`sefd_outliers`); return the record."""
+    sefds: dict[str, dict[str, float]] = {}
+    for obs in observations:
+        for station, value in apriori_sefds(obs).items():
+            sefds.setdefault(station, {})[obs.project_code] = value
+    found = sefd_outliers(sefds)
+    for station, info in found.items():
+        warnings.warn(f"{station}: a-priori SEFD (Tsys/DPFU) {', '.join(f'{c} {v:.3g} Jy' for c, v in info['sefd'].items())}"
+                      f" - off by {', '.join(f'{c} x{r:.2g}' for c, r in info['off'].items())} against its median over "
+                      f"the epochs; a station's sensitivity does not change like that: check its DPFU in the ANTAB "
+                      f"(a decimal or x10 slip is typical) before trusting the flux scale")
+    return {"sefd_jy": sefds, "outliers": found}
+
+
 def check_flux_scale(observations: list, calibrators: list[str]) -> dict:
     """Warn about an epoch whose flux scale is off against the others (:func:`flux_scale_outliers`); return the record."""
     fluxes = {source: {obs.project_code: _epoch_flux(obs, source) for obs in observations if _has_source(obs, source)}
@@ -147,7 +226,8 @@ def check_flux_scale(observations: list, calibrators: list[str]) -> dict:
         factor = float(np.exp(np.mean(np.log(list(per_source.values())))))
         warnings.warn(f"{code}: every phase calibrator is x{factor:.2f} against its flux density in the other epochs "
                       f"({', '.join(f'{s} x{r:.2f}' for s, r in per_source.items())}): the flux scale of this epoch "
-                      f"is likely off (a-priori DPFU/Tsys of its stations), not the calibrators variable; its target "
+                      f"is likely off (a-priori DPFU/Tsys of its stations) - unless the calibrators really varied together, "
+                      f"so check the stations' a-priori SEFDs before rescaling; its target "
                       f"flux densities, and the combined images, carry this factor")
     return {"fluxes_jy": fluxes, "outliers": outliers}
 
@@ -479,6 +559,7 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
             logger.info("campaign {}: imaging {} again before the combination: {}", name, obs.project_code, reason)
             vlbi._image_all(obs, force=True, reimage=True)
     report["images_before"] = {obs.project_code: epoch_image_statistics(obs) for obs in observations}
+    report["apriori_sefd"] = check_apriori_sefd(observations)
     report["flux_scale"] = check_flux_scale(observations, calibrators)
 
     changed: set[str] = set()

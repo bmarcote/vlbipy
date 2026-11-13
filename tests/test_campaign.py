@@ -796,3 +796,14 @@ def test_one_variable_calibrator_or_two_disagreeing_ones_are_not_a_flux_scale_pr
     assert flux_scale_outliers({"P1": {"A": 1.0, "B": 1.1, "C": 3.0}, "P2": {"A": 0.5, "B": 0.52, "C": 0.7}}) == {}
     # Two epochs only: no reference to tell which one is off.
     assert flux_scale_outliers({"P1": {"A": 1.0, "B": 2.0}, "P2": {"A": 0.5, "B": 1.0}}) == {}
+
+
+def test_a_station_whose_apriori_sefd_jumps_between_epochs_is_reported():
+    """V589: AT 45/66/65/640 Jy (DPFU 0.1 instead of 1.0 in D), PA 4/15/162/170 Jy (DPFU slips), MP steady."""
+    from vlbipy.campaign import sefd_outliers
+    found = sefd_outliers({"AT": {"A": 45, "B": 66, "C": 65, "D": 640}, "PA": {"A": 4.25, "B": 15.4, "C": 162, "D": 170},
+                           "MP": {"A": 318, "B": 370, "C": 352, "D": 430}, "TI": {"B": 25, "D": 25}})
+    assert set(found) == {"AT", "PA"}
+    assert set(found["AT"]["off"]) == {"D"}
+    assert set(found["PA"]["off"]) == {"A", "B"}
+    assert sefd_outliers({"HH": {"B": 630, "C": 3000}})["HH"]["off"].keys() == {"B", "C"}
