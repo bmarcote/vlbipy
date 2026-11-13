@@ -1,5 +1,10 @@
 # Diagnostics: symptom -> likely cause -> action
 
+Comparing epochs: calibrators, fringe finders and targets can change a lot between epochs, in flux density and in
+structure (new components, moving or fading ones; V589's fringe finder 1057-797 went 0.8 -> 1.6 -> 3.5 -> 6 Jy in two
+years). A change of one source is not by itself a calibration problem; a change that every source of an epoch shares,
+by the same factor, is. Compare structure with the epoch's own model, not with another epoch's.
+
 | Symptom | Likely cause | Action |
 |---|---|---|
 | No fringes to one station on any scan | station failure, wrong polarisation labels, clock error beyond the window | station feedback, widen the search window, check the autocorrelations |
@@ -11,7 +16,9 @@
 | A station fringes on the fringe finder but never on the phase calibrators | the calibrators are resolved on its (longest) baselines (V589B/C: HH at 9500 km against 1.7-2.1 mas Gaussians) | flag it for the target (nothing can phase-reference it), but say "resolved calibrator", not "dead station" |
 | A weak station detected in one hand only, at ~10% of the SNR its SEFD predicts, loses its instrumental delay | per-subband SNR on the single instrumental scan too low (V589A: KE RCP SNR ~20 per scan on 0.8 Jy, LCP absent) | usually right to drop it; recovering it would need the subband offsets from several fringe-finder scans together |
 | Images after amplitude self-cal have a beam far smaller than the array's resolution and an rms far below thermal | a station whose baselines see ~0 flux in the model (resolved calibrator) was amplitude-solved: its gain ran to ~0, its weights went up by 1/g^2 and its baselines dominate the image (V589B J1346-6024: 0.76 x 0.29 mas beam, peak 98 mJy of a 1.4 Jy source, rms 3.8 uJy) | do not solve (or hold at their level) stations the model does not constrain; make sure the imaged data use the table that is exported |
-| Every calibrator of one epoch brighter (or fainter) by the same factor than in the other epochs | that epoch's a-priori flux scale (DPFU/Tsys), not variability: self-calibration levels stations against each other but never the epoch as a whole (V589D: both phase calibrators x2.1) | compare the stations' implied SEFDs with their nominal values and between epochs; correct the DPFUs, or rescale the epoch on its calibrators, before combining epochs |
+| Every calibrator of one epoch brighter (or fainter) by the same factor than in the other epochs | most likely that epoch's a-priori flux scale (DPFU/Tsys): self-calibration levels stations against each other but never the epoch as a whole (V589D: both phase calibrators x2.1, from AT's and PA's DPFUs) | compare the stations' a-priori SEFDs between epochs and against the raw data first (next row); rescale an epoch on its calibrators only when no a-priori error explains it, since calibrators can also vary together |
+| A station's a-priori SEFD (Tsys/DPFU) jumps between epochs of one campaign (x3 or more) | a DPFU typed wrong in the ANTAB: a slipped decimal point or a factor 10 (V589: PA 4.186 for 0.4186, AT 0.1 for 1.0) | solve the stations' SEFDs from the raw correlation coefficients of a calibrator (rho_ij = S V_ij / sqrt(SEFD_i SEFD_j), per-subband delay-rate peaks, the calibrator's model for V_ij), anchored on a station whose record is steady across epochs; fix the DPFU in the ANTAB (or GAIN_CURVE) and re-import |
+
 | An antenna's solutions are noise on the phase calibrator but fine on the fringe finders | faint calibrator for that antenna | keep its high-S/N fringe-finder solutions; don't drop the antenna everywhere |
 | A fringe-fit or bandpass table with every solution flagged | wrong scan/source choice, no data in the selection | never apply it; keep the previous table, re-plan the scans |
 | The instrumental delay was solved on a weak source and the fringe fit later finds nothing | scan chosen by coverage before strength | re-choose the scan by source strength first |

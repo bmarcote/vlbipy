@@ -24,8 +24,11 @@
 - **LBA:** `EXP.FITS` plus per-antenna Tsys and flag files; stations without Tsys need nominal values.
   The DPFUs (and so the SEFDs) written into LBA FITS-IDI can be wrong and change between epochs of one campaign:
   V589 (8.4 GHz, 2020-2022) implied SEFDs of 4/15/164/168 Jy for PA and 45/66/66/640 Jy for AT in four epochs, and
-  every GAIN_CURVE was flat (1.0). Check each station's implied SEFD against its nominal value before trusting the
-  flux scale, and compare the calibrators' flux densities between epochs.
+  every GAIN_CURVE was flat (1.0). The raw data gave PA ~40 Jy and AT ~55-65 Jy in every epoch: the ANTAB DPFUs were
+  typed wrong (PA 4.186 for 0.4186 in V589A, 1.0 and 0.1 in the others; AT 0.1 for 1.0 in V589D), and some nominal
+  SEFDs of stations without Tsys were far off (WA 8000 Jy for ~1000, TI 25 for ~55). Check each station's implied SEFD
+  against its nominal value and between epochs before trusting the flux scale (vlbipy's campaign stage warns when a
+  station's a-priori SEFD jumps by more than x3).
 - Dish diameters and axis offsets are absent from EVN/LBA FITS-IDI; only primary-beam work needs them.
 
 ## Naming of passes
