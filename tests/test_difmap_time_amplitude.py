@@ -63,3 +63,57 @@ def test_the_difmap_state_follows_the_normalised_table_and_a_runaway_station_is_
     assert np.allclose(phs, 0.3)
     assert not bad.any()
     assert set(report["runaway"]) == {"HH"}
+
+
+def test_the_phase_ladder_runs_again_after_the_amplitude_calibration(monkeypatch, tmp_path):
+    """V589D 1057-797: with a-priori amplitude errors dominating (AT x0.39, TI x2.5) no phase step showed a gain; once
+    the amplitudes are levelled the ladder must run again, and the exported phase table must contain that retry."""
+    events = []
+
+    class Obs:
+        antennas = ["AT", "PA"]
+        source = "1057-797"
+        model = []
+
+        def gain_snapshot(self):
+            return {}
+
+        def modelfit(self, **kwargs):
+            events.append("modelfit")
+            return {"converged": True, "rchisq": 1.0, "components": []}
+
+        def savecaltable(self, path, **kwargs):
+            return {"path": path}
+
+        def auto_mapsize(self, **kwargs):
+            pass
+
+        def station_gains(self):
+            return {}
+
+    obs = Obs()
+
+    def phase(o, ladder, **kwargs):
+        events.append("phase")
+        accepted = events.count("phase") == 2          # only the retry improves the fit
+        return o, [{"solint": "30min", "accepted": accepted}]
+
+    monkeypatch.setattr(difmap, "load", lambda *a, **k: obs)
+    monkeypatch.setattr(difmap, "locate_source", lambda *a, **k: ({}, (0.0, 0.0)))
+    monkeypatch.setattr(difmap, "fit_starting_model", lambda o: {"components": [], "rchisq": 1.0})
+    monkeypatch.setattr(difmap, "phase_selfcal", phase)
+    monkeypatch.setattr(difmap, "_checked_modelfit", lambda result: result)
+    monkeypatch.setattr(difmap, "amplitude_calibration", lambda *a, **k: events.append("amplitude") or {"caltable": ""})
+    monkeypatch.setattr(difmap, "write_gain_record", lambda *a, **k: {"gain_per_if": {}})
+    monkeypatch.setattr(difmap, "export_phase_table", lambda *a, **k: events.append("export_phase") or {"path": "p"})
+    def time_amplitude(o, *args, **kwargs):
+        events.append("time_amp")
+        return o, {"accepted": False, "table": ""}
+
+    monkeypatch.setattr(difmap, "time_amplitude_selfcal", time_amplitude)
+    monkeypatch.setattr(difmap, "image_all_robust", lambda *a, **k: {})
+    monkeypatch.setattr(difmap, "measure_structure", lambda *a, **k: {})
+    report = difmap.calibrate_source("split.ms", "parent.ms", str(tmp_path / "x"), solints=["30min"])
+    assert events.index("amplitude") < [i for i, e in enumerate(events) if e == "phase"][1] < events.index("export_phase")
+    assert report["phase_table"] == "p"
+    assert [r.get("stage") for r in report["rounds"]] == [None, "after amplitude"]

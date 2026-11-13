@@ -400,8 +400,16 @@ def write_gain_record(obs, path: str, amplitude: Optional[dict] = None) -> dict:
 
 
 def export_phase_table(obs, path: str, parent_ms: str, since) -> dict:
-    """Write the gains accumulated since ``since`` (the phase self-cal) as a CASA table for ``parent_ms``."""
-    info = obs.savecaltable(str(path), outformat="CASA", ms=str(parent_ms), since=since, quiet=False, verbose=False)
+    """Write the phase corrections accumulated since ``since`` as a CASA table for ``parent_ms``.
+
+    Only the phases: the amplitudes accumulated meanwhile (the Bayesian gscale, when the phase ladder ran again
+    after it) have their own table, and would be applied twice.
+    """
+    from difmapy.io.solutions import from_gain_table
+    solutions = from_gain_table(obs, since=since)
+    solutions.amp = np.ones_like(solutions.amp)
+    info = obs.savecaltable(str(path), outformat="CASA", ms=str(parent_ms), solutions=solutions, quiet=False,
+                            verbose=False)
     logger.info("difmapy: phase self-cal table {} ({} rows)", info.get("path", path), info.get("nrows"))
     return dict(info)
 
@@ -649,7 +657,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                      time_amplitude: str = "scan",
                      time_amplitude_min_improvement: float = 0.01, model_components: int = 1,
                      structure_components: int = 0, **imaging_kwargs) -> dict:
-    """Full difmapy calibrator sequence: model, phase ladder, amplitude gains, images, tables.
+    """Full difmapy calibrator sequence: model, phase ladder, amplitude gains, phase ladder again, images, tables.
 
     Products (``prefix`` is a path stem, e.g. ``<work_dir>/selfcal/<code>.<source>``):
     ``<prefix>.phase.G`` (CASA table of the phase self-cal), ``<prefix>.amp.G`` (+``.json``,
@@ -715,12 +723,24 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
         rounds += stage3
         logger.info("difmapy: self-calibrated against a {}-component model (rchisq {:.4g})",
                     len(obs.model), float(structured["rchisq"]))
-    phase_table = export_phase_table(obs, f"{prefix}.phase", parent_ms, snapshot) if any(r["accepted"] for r in rounds) \
-        else {}
     amplitude = amplitude_calibration(obs, f"{prefix}.amp", parent_ms, models=bayes_models, prior_sigma=prior_sigma,
                                       workers=workers, allow_clean=imaging_kwargs.get("method", "modelfit") == "clean",
                                       per_if=bayes_per_if, if_sigma=bayes_if_sigma, fixed=fixed)
     gains = write_gain_record(obs, f"{prefix}.gains.json", amplitude)
+    # The phase ladder always runs again once the station amplitudes are levelled: while a-priori amplitude errors
+    # dominate the chi-squared, a phase step cannot show its gain (V589D 1057-797: AT x0.39, TI x2.5, reduced
+    # chi-squared 1.4e4; the 30-min phase step gained 0.2% and the ladder stopped without any phase correction).
+    try:
+        _checked_modelfit(obs.modelfit(quiet=False, verbose=False))
+    except BackendError as exc:
+        logger.warning("difmapy: model refit after the amplitude calibration failed ({}); phases retried against the "
+                       "previous model", exc)
+    obs, retry = phase_selfcal(obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction)
+    for r in retry:
+        r["stage"] = "after amplitude"
+    rounds += retry
+    phase_table = export_phase_table(obs, f"{prefix}.phase", parent_ms, snapshot) if any(r["accepted"] for r in rounds) \
+        else {}
     # One accumulated table (phase + amplitude corrections since the first model) is what
     # gets transferred to the targets and check sources.
     accumulated = ""
@@ -897,6 +917,10 @@ def refine_against_model(split_ms: str, parent_ms: str, prefix: str, model_path:
             obs = trial
             gains = {row["station"]: float(row["correction"]) for row in result.station_table()
                      if row.get("has_data") and math.isfinite(float(row.get("correction", math.nan)))}
+            # As in calibrate_source: once the amplitudes are levelled the phase ladder runs again.
+            obs, retry = phase_selfcal(obs, ladder, min_improvement=min_improvement,
+                                       max_bad_fraction=max_bad_fraction, refit=False)
+            rounds += [dict(r, stage="after amplitude") for r in retry]
     table = ""
     if gains or any(r["accepted"] for r in rounds):
         info = obs.savecaltable(f"{prefix}", outformat="CASA", ms=str(parent_ms), since=snapshot, quiet=False,
