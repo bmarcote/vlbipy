@@ -771,8 +771,10 @@ def _cmd_report(obs: VLBIObs, args: argparse.Namespace) -> int:
             observation.flag.statistics()
         except Exception:  # noqa: BLE001 - without the MS there are no flags to count
             logger.debug("report: flag statistics unavailable for {}", observation.project_code)
-    index = serve_dashboard(obs) if args.open else build_dashboard(obs)
-    print(index)
+    # Every project of a campaign has its own dashboard and summary.md (build_dashboard reads one observation).
+    for observation in obs.observations:
+        index = serve_dashboard(observation) if args.open else build_dashboard(observation)
+        print(index)
     return 0
 
 
