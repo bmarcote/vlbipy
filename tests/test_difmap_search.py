@@ -115,3 +115,26 @@ class OneBaselineObservation(StubObservation):
 def test_the_search_map_keeps_the_longest_baseline():
     result = difmap.find_peak(OneBaselineObservation(0.0, 0.0, flux=50.0, resolution=228.0), fov_mas=1000.0)
     assert result["npix"] == 64 and result["detected"]
+
+
+def test_a_recentred_image_keeps_the_sky_position_of_its_pixels(tmp_path):
+    """difmapy puts CRPIX on the original phase centre after a shift; recording the shift must not move CRVAL
+    too (V589C: the re-centred target came out labelled twice as far from the phase centre)."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    cell_mas, n, east, north = 0.1, 256, -5.0, 3.0                 # source 5 mas west, 3 mas north
+    header = fits.Header()
+    header.update({"CTYPE1": "RA---SIN", "CRVAL1": 211.31, "CDELT1": -cell_mas / 3.6e6,
+                   "CRPIX1": n / 2.0 + east / cell_mas,          # difmapy: nx/2 - total_shift_east / cell
+                   "CTYPE2": "DEC--SIN", "CRVAL2": -61.3, "CDELT2": cell_mas / 3.6e6,
+                   "CRPIX2": n / 2.0 + 1.0 - north / cell_mas})
+    path = tmp_path / "image.fits"
+    fits.PrimaryHDU(np.zeros((n, n), np.float32), header).writeto(path)
+    difmap._record_shift(str(path), east, north)
+    written = fits.getheader(path)
+    assert (written["CRVAL1"], written["CRVAL2"]) == (211.31, -61.3)
+    centre = WCS(written).pixel_to_world(n / 2.0 - 1.0, n / 2.0)    # 0-based map centre: where the source is
+    origin = WCS(written).pixel_to_world(written["CRPIX1"] - 1.0, written["CRPIX2"] - 1.0)
+    d_east, d_north = origin.spherical_offsets_to(centre)
+    assert abs(d_east.to_value("mas") - east) < 0.01 and abs(d_north.to_value("mas") - north) < 0.01
+    assert "phase centre moved" in str(written["HISTORY"])

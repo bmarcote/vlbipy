@@ -986,19 +986,17 @@ def find_peak(obs, *, fov_mas: float = 1000.0, threshold_sigma: float = 8.0, fit
 
 
 def _record_shift(fits_path: str, east_mas: float, north_mas: float) -> None:
-    """Move the reference coordinate of a FITS image to the shifted phase centre.
+    """Note in a FITS image's history that its phase centre was moved by (``east_mas``, ``north_mas``).
 
-    difmapy writes the original phase centre into the header whatever the
-    shift, so the image of a re-centred source would be labelled with the
-    position it was moved away from.
+    The coordinates are left alone: difmapy (since 45b5690) writes the original phase centre as CRVAL and puts
+    CRPIX on it wherever ``shift`` moved it, so the header is already right. Moving CRVAL as well, as was done
+    for the older difmapy that left CRPIX at the map centre, counted the shift twice: the re-centred target
+    of V589C and of the V589 combined image came out labelled twice as far from the phase centre (2026-11-13).
     """
     from astropy.io import fits
     with fits.open(str(fits_path), mode="update") as hdul:
-        header = hdul[0].header
-        dec = float(header.get("CRVAL2", 0.0))
-        header["CRVAL1"] = float(header.get("CRVAL1", 0.0)) + east_mas / 3.6e6 / max(math.cos(math.radians(dec)), 1e-6)
-        header["CRVAL2"] = dec + north_mas / 3.6e6
-        header["HISTORY"] = f"vlbipy: phase centre moved {east_mas:+.3f} mas east, {north_mas:+.3f} mas north"
+        hdul[0].header["HISTORY"] = (f"vlbipy: phase centre moved {east_mas:+.3f} mas east, {north_mas:+.3f} mas "
+                                     f"north (CRPIX marks the original one)")
         hdul.flush()
 
 
