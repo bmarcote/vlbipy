@@ -10,6 +10,7 @@ smallest of what the machine has and what every cgroup above this process allows
 - :func:`available_memory`: memory new work can take without swapping: the system's (Linux
   ``MemAvailable``; macOS ``psutil`` when installed, else ``vm_stat``) and, under a cgroup, the room left
   below its limit (page cache it could drop counts as room).
+- :func:`memory_limit`: memory this process could ever use: the physical memory, capped by a cgroup limit.
 
 Nothing here raises: an unreadable file or an unknown platform gives the machine-wide figure, or None
 for memory when even that is unknown (callers then plan by CPUs alone).
@@ -199,6 +200,30 @@ def total_memory() -> Optional[int]:
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return None
+
+
+def cgroup_memory_limit() -> Optional[int]:
+    """The tightest memory limit of this process's cgroups in bytes (v2 ``memory.max`` / ``memory.high``, v1
+    ``memory.limit_in_bytes``), or None when no cgroup above it has one."""
+    limit = None
+    for directory in _cgroup_dirs("memory"):
+        if (directory / "memory.max").exists():                         # v2
+            values = [_int(_read(directory / name)) for name in ("memory.max", "memory.high")]
+        else:                                                            # v1
+            values = [_int(_read(directory / "memory.limit_in_bytes"))]
+            values = [value for value in values if value is not None and value < _V1_UNLIMITED]
+        for value in values:
+            if value is not None:
+                limit = value if limit is None else min(limit, value)
+    return limit
+
+
+def memory_limit() -> Optional[int]:
+    """Bytes this process could ever use: the physical memory, capped by any cgroup limit above it (a container,
+    a batch job, a ``systemd-run -p MemoryMax=`` unit), or None when unknown. What other programs hold now does
+    not count: that is :func:`available_memory`, at the moment it is asked."""
+    figures = [value for value in (total_memory(), cgroup_memory_limit()) if value is not None]
+    return min(figures) if figures else None
 
 
 def available_memory(hard: bool = False) -> Optional[int]:

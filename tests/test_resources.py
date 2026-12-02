@@ -110,6 +110,8 @@ def test_macos_vm_stat_available_memory():
 
 
 def test_pool_size_follows_cpus_and_memory(fake_host, monkeypatch):
+    """Without the memory guard, the memory available at start-up sizes the pool."""
+    monkeypatch.setenv(workers.GUARD_ENV, "0")
     monkeypatch.setattr(workers, "_CPUS", 20)
     monkeypatch.setattr(workers, "available_memory", lambda: 64 * GB)
     assert workers.default_workers() == 20                              # a workstation: CPU-bound, capped
@@ -126,7 +128,32 @@ def test_pool_size_follows_cpus_and_memory(fake_host, monkeypatch):
     assert workers.default_workers() == 8                                # a laptop with plenty of memory
 
 
+def test_guarded_pool_size_follows_the_memory_limit_not_what_is_free_at_start_up(fake_host, monkeypatch):
+    """With the guard on, a pool started while other programs held memory still grows into it once they free it:
+    the guard, not the pool size, keeps the jobs within the memory available when each one starts."""
+    monkeypatch.delenv(workers.GUARD_ENV, raising=False)
+    monkeypatch.setattr(workers, "_CPUS", 10)
+    monkeypatch.setattr(workers, "available_memory", lambda: 6 * GB)    # a laptop busy with other programs
+    monkeypatch.setattr(workers, "memory_limit", lambda: 32 * GB)
+    assert workers.default_workers() == 10                               # was 4 (6 x 0.75 at 1 GB each)
+    monkeypatch.setattr(workers, "memory_limit", lambda: 4 * GB)         # a small container
+    assert workers.default_workers() == 3
+    monkeypatch.setattr(workers, "memory_limit", lambda: None)
+    assert workers.default_workers() == 10                               # memory unknown: by CPUs
+
+
+def test_memory_limit_is_the_physical_memory_capped_by_a_cgroup(fake_host, monkeypatch):
+    proc, cgroup = fake_host
+    monkeypatch.setattr(resources, "total_memory", lambda: 32 * GB)
+    _write(proc, {"self/cgroup": "0::/user.slice/job.service\n"})
+    assert resources.memory_limit() == 32 * GB                           # no cgroup limit
+    _write(cgroup, {"user.slice/job.service/memory.max": "max\n", "user.slice/job.service/memory.high": "max\n",
+                    "user.slice/memory.max": f"{12 * GB}\n", "user.slice/memory.high": f"{10 * GB}\n"})
+    assert resources.cgroup_memory_limit() == 10 * GB and resources.memory_limit() == 10 * GB
+
+
 def test_pool_size_overrides(fake_host, monkeypatch):
+    monkeypatch.setenv(workers.GUARD_ENV, "0")
     monkeypatch.setattr(workers, "_CPUS", 20)
     monkeypatch.setattr(workers, "available_memory", lambda: 12 * GB)
     monkeypatch.setenv(workers.WORKER_MEMORY_ENV, "3G")

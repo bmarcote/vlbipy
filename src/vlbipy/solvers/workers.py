@@ -52,7 +52,7 @@ from typing import Optional
 import numpy as np
 
 from ..logging_utils import get_logger
-from ..resources import available_memory, memory_reserve, parse_size, process_rss, usable_cpus
+from ..resources import available_memory, memory_limit, memory_reserve, parse_size, process_rss, usable_cpus
 
 logger = get_logger()
 
@@ -103,22 +103,32 @@ def worker_memory() -> int:
     return max(1, parse_size(configured)) if configured else WORKER_MEMORY
 
 
+def guard_enabled() -> bool:
+    """True unless ``$VLBIPY_MEMORY_GUARD`` turns the :class:`MemoryGuard` off."""
+    return os.environ.get(GUARD_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def default_workers() -> int:
     """Number of worker processes to use: ``$VLBIPY_WORKERS``, else as many as the machine can run.
 
-    That is every CPU this process may use (its affinity and any cgroup CPU quota), and no more than
-    fit in :data:`POOL_MEMORY_FRACTION` of the available memory (the system's, or what a container,
-    batch job or ``systemd-run -p MemoryMax=`` unit leaves) at :func:`worker_memory` each — the memory
-    budget, not a hard cap, keeps a large machine from overspawning.
+    That is every CPU this process may use (its affinity and any cgroup CPU quota), and no more than fit in
+    :data:`POOL_MEMORY_FRACTION` of the memory at :func:`worker_memory` each — the memory budget, not a hard
+    cap, keeps a large machine from overspawning. With the memory guard on (the default) that memory is
+    :func:`~vlbipy.resources.memory_limit`, what the machine or a container / batch-job / ``systemd-run``
+    limit could ever give: the guard starts each job only once the memory then available covers it, so jobs run
+    in parallel whenever memory allows, also memory other programs free after the pool started (V589 on a
+    laptop, 2026-12-02: 5.8 GB free at start-up made a pool of 4 workers on 10 CPUs for the whole run). An
+    idle worker holds ~0.13 GB, and the one freed last is reused first, so workers the memory never lets run
+    together stay small. Without the guard, the memory available at start-up sizes the pool.
     """
     configured = os.environ.get(WORKERS_ENV, "").strip()
     if configured:
         return max(1, int(configured))
     by_cpu = _cpus()
-    free = available_memory()
-    if free is None:
+    memory = memory_limit() if guard_enabled() else available_memory()
+    if memory is None:
         return max(1, by_cpu)
-    return max(1, min(by_cpu, int(free * POOL_MEMORY_FRACTION // worker_memory())))
+    return max(1, min(by_cpu, int(memory * POOL_MEMORY_FRACTION // worker_memory())))
 
 
 def job_threads() -> int:
@@ -505,8 +515,7 @@ class WorkerPool:
         self._held: list[OrderedDict] = [OrderedDict() for _ in range(self.size)]
         self._threads = ThreadPoolExecutor(max_workers=self.size)
         self.closed = False
-        self.guard = (MemoryGuard(self._processes, self._connections)
-                      if os.environ.get(GUARD_ENV, "1").strip().lower() not in ("0", "false", "no", "off") else None)
+        self.guard = MemoryGuard(self._processes, self._connections) if guard_enabled() else None
 
     @property
     def busy(self) -> bool:
