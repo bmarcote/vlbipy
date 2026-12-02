@@ -122,6 +122,27 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   flagged: load channel-averaged (`freqavg="all"`, as the imaging and self-cal paths do) or select the
   unflagged channels.
 
+## Calibration lessons (V589 rerun on a laptop, 2026-12-02)
+
+- Weak-hand flagging from the scalar bandpass (`FlagNamespace.weak_polarizations_from_gains`): a hand solved in at
+  most `WEAK_HAND_SOLVED_FRACTION` (1/4) of the solutions its other hand has is judged on the few pairs it has. V589A's
+  CD LCP, 14x weaker in the 1 of 16 solutions it had, stayed in for one pass because the rule asked for 3 pairs.
+- The "detected, so weak not dead" exemption (`_hand_detections`) also counts the instrumental fringe-fit solutions
+  (`sbd`, `sbd2`, on disk): the second/third pass clears `obs._snr_surveys` and does not survey the flagged data again,
+  so the exemption had no evidence and flagged V589C's KE LCP (level with RCP the pass before; SNR ~45 in all 8
+  subbands of the instrumental fit).
+- Worker pool (`workers.default_workers`): with the memory guard on, sized by CPUs capped by
+  `resources.memory_limit()` (physical memory or cgroup limit), not by the memory free at start-up; the guard admits
+  each job against the memory available then. On the Mac, 5.8 GB free at start (Xcode, Safari, a simulator) made a
+  pool of 4 for the whole run; now 10, with up to 9 jobs running together. macOS "available" (psutil: free + inactive)
+  matches Activity Monitor; `kern.memorystatus_level` counts active pages too and is not a substitute.
+- `time` phase referencing self-calibrates its references in turn, like `sequential`, so `PhaseRefPlan.apply_to`
+  now keeps a later reference's tables off the earlier ones (it returned None = every field): V589A's J1355-6326
+  had J1346-6024's residual self-cal applied back, rms 0.97 -> 2.2 mJy/beam (DR 278 -> ~125). The epoch summary
+  quoted the self-cal session image (before), hiding it; the campaign's per-epoch DR before/after showed it.
+- `[sources]` names are checked against the data: a declared name one or two characters off an observed source
+  without a role warns as a likely typo (`--phasecal J346-6024` ran with J1346-6024's role inferred).
+
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
 - `vlbipy flag smart-outliers [--field F --column data|corrected --sigma --antenna-sigma --no-phases --dry-run]`,
