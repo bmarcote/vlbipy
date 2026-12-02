@@ -39,6 +39,9 @@ logger = get_logger()
 _HIGH_FLAG_FRACTION = 0.3
 #: Surveyed scans in which a hand is detected that keep it from being flagged as dead on the scalar bandpass alone.
 HAND_DETECTED_SCANS = 2
+#: A hand solved in at most this share of the scalar-bandpass solutions of its antenna's other hand is judged on
+#: the few it has (:meth:`FlagNamespace._weak_hand_evidence`).
+WEAK_HAND_SOLVED_FRACTION = 0.25
 
 TargetLike = Union[str, Source, Image, None]
 
@@ -2486,10 +2489,15 @@ class FlagNamespace(Namespace):
                 hand, how = "LL", "has no amplitude solution in any subband while its RCP has"
             elif solved.get("RR", 0) == 0 and solved.get("LL", 0) >= 3:
                 hand, how = "RR", "has no amplitude solution in any subband while its LCP has"
-            elif value and level.get("pairs", 0) >= 3 and (value >= ratio or value <= 1.0 / ratio):
+            elif value and (value >= ratio or value <= 1.0 / ratio) and \
+                    self._weak_hand_evidence(level, "LL" if value >= ratio else "RR"):
                 hand = "LL" if value >= ratio else "RR"
+                other = "RR" if hand == "LL" else "LL"
                 how = f"is {max(value, 1.0 / value):.1f} times weaker than its " \
                       f"{'RCP' if hand == 'LL' else 'LCP'} in amplitude (scalar bandpass)"
+                if level.get("pairs", 0) < 3:
+                    how += f", solved in only {solved.get(hand, 0)} of the {solved.get(other, 0)} solutions " \
+                           f"its {'RCP' if hand == 'LL' else 'LCP'} has"
             else:
                 continue
             # The scalar bandpass is solved on the phase calibrators, where a weak station may solve a hand in
@@ -2498,15 +2506,30 @@ class FlagNamespace(Namespace):
             # survey detects is weak on these sources, not dead.
             seen = self._hand_detections(antenna, hand)
             if seen >= HAND_DETECTED_SCANS and "no amplitude solution" in how:
-                logger.info("flag[weak_polarization]: {} {} {}, but the fringe survey detects it in {} scan(s): weak "
-                            "on the phase calibrators, not dead; left unflagged", antenna,
+                logger.info("flag[weak_polarization]: {} {} {}, but the fringe survey or the instrumental fringe fit "
+                            "detects it ({} scans or subband solutions): weak on the phase calibrators, not dead; "
+                            "left unflagged", antenna,
                             "LCP" if hand == "LL" else "RCP", how, seen)
                 continue
             flagged[antenna] = self._flag_hand(antenna, hand, how)
         return flagged
 
+    @staticmethod
+    def _weak_hand_evidence(level: dict, hand: str) -> bool:
+        """Whether the solutions back a ``hand`` that the hand ratio puts beyond the threshold: three or more
+        (subband, calibrator) pairs, or fewer while the hand solves in at most :data:`WEAK_HAND_SOLVED_FRACTION`
+        of the solutions its other hand has (3 or more). A weak hand solves rarely because it is weak, so asking
+        it for three pairs left the weakest ones unflagged: V589A's CD LCP, 14 times weaker in the one solution it
+        had of the 16 its RCP solved, went into Stokes I and halved the amplitudes on CD baselines."""
+        solved = level.get("solved", {})
+        if level.get("pairs", 0) >= 3:
+            return True
+        other = solved.get("RR" if hand == "LL" else "LL", 0)
+        return level.get("pairs", 0) >= 1 and other >= 3 and solved.get(hand, 0) <= WEAK_HAND_SOLVED_FRACTION * other
+
     def _hand_detections(self, antenna: str, hand: str) -> int:
-        """Most scans in which one hand of ``antenna`` reaches the detection SNR, over the fringe surveys already made."""
+        """Most scans in which one hand of ``antenna`` reaches the detection SNR, over the fringe surveys already made,
+        or else the instrumental fringe-fit solutions (:meth:`_instrumental_detections`)."""
         detection = float(self._obs.config.get("calibration", {}).get("detection_snr", 7.0))
         best = 0
         for survey in list(getattr(self._obs, "_snr_surveys", {}).values()):
@@ -2514,6 +2537,40 @@ class FlagNamespace(Namespace):
                 continue
             column = survey.antennas.index(antenna)
             best = max(best, sum(1 for row in survey.snr[hand] if row[column] == row[column] and row[column] >= detection))
+        return max(best, self._instrumental_detections(antenna, hand, detection))
+
+    def _instrumental_detections(self, antenna: str, hand: str, detection: float) -> int:
+        """Solutions (scan x subband) of the instrumental fringe fit (``sbd``, ``sbd2``) in which one hand of
+        ``antenna`` reaches ``detection``, the most of either table; 0 when no table can be read.
+
+        The fringe surveys are dropped by every re-solve pass (and are not in memory after a resume), which does not
+        survey the flagged data again; the instrumental tables stay in the chain. V589C (2026-12-02): the third pass
+        found KE's LCP without a scalar-bandpass solution, no survey left to show it alive, and flagged it - while
+        the instrumental fit had it at SNR ~900 in every subband, and the earlier pass level with its RCP."""
+        hand_index = {"RR": 0, "LL": 1}.get(hand)
+        paths = [t.path for t in self._obs.gaintables if t.cal_type in ("sbd", "sbd2") and t.path]
+        if hand_index is None or not paths:
+            return 0
+        try:
+            from ..solvers.apply import load_caltable
+        except ImportError:
+            return 0
+        best = 0
+        for path in paths:
+            try:
+                table = load_caltable(path)
+            except Exception as exc:  # noqa: BLE001 - only evidence; a synthetic or unreadable table gives none
+                logger.debug("weak-hand check: cannot read {} ({})", path, exc)
+                continue
+            names = [str(name) for name in table.antenna_names]
+            npar = table.snr.shape[-1]
+            if antenna not in names or npar < 2:
+                continue
+            rows = table.antenna1 == names.index(antenna)
+            column = hand_index * (npar // 2)              # the first parameter of that hand (phase)
+            snr = table.snr[rows][:, :, column]
+            good = ~table.flag[rows][:, :, column] & np.isfinite(snr) & (snr >= detection)
+            best = max(best, int(good.any(axis=1).sum()))
         return best
 
     def _flag_hand(self, antenna: str, hand: str, why: str) -> str:

@@ -103,3 +103,39 @@ def test_a_hand_the_fringe_survey_detects_is_not_flagged_for_lacking_scalar_band
     # Not detected in the survey either: flagged as before.
     obs._snr_surveys["FF"] = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 2.0, 45.0]] * 3)
     assert obs.flag.weak_polarizations_from_gains(levels) == {"BB": "LL"}
+
+
+def test_a_hand_too_weak_to_solve_but_once_is_flagged_on_that_solution(monkeypatch):
+    """V589A: CD's LCP solved in 1 of the 16 (subband, calibrator) solutions its RCP solved, 14 times weaker there.
+    Asking for three pairs left it in: Stokes I on CD baselines came out at about half of RR."""
+    obs, calls = _observation(monkeypatch)
+    obs._snr_surveys["FF"] = _survey([[NAN, 110.0, 50.0]] * 3, [[NAN, 25.0, 45.0]] * 3)   # detected, weakly
+    levels = {"CD": {"ratio": 14.0, "pairs": 1, "solved": {"RR": 16, "LL": 1}},
+              "KE": {"ratio": 6.0, "pairs": 2, "solved": {"RR": 4, "LL": 2}},     # half solved: two pairs prove little
+              "WA": {"ratio": 1.1, "pairs": 1, "solved": {"RR": 16, "LL": 1}}}    # rarely solved, yet as strong
+    assert obs.flag.weak_polarizations_from_gains(levels) == {"CD": "LL"}
+    assert calls == [("manual", {"antenna": "CD", "correlation": "LL,RL,LR"})]
+
+
+def test_the_instrumental_fringe_fit_keeps_a_hand_alive_once_the_surveys_are_gone(monkeypatch):
+    """V589C: the third pass drops the fringe surveys and does not survey the flagged data again; KE's LCP then had no
+    scalar-bandpass solution and was flagged, while the instrumental (sbd) fit had it at SNR ~45 in all 8 subbands."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import vlbipy.solvers.apply as apply_module
+    from vlbipy.models import CalTable
+
+    obs, calls = _observation(monkeypatch)
+    obs._snr_surveys.clear()
+    obs.gaintables[:] = [CalTable(cal_type="sbd", path="/nowhere/TS01.sbd")]
+    snr = np.full((16, 1, 8), 45.0)                     # 2 antennas x 8 subbands; params: 4 per hand
+    snr[8:, :, 4:] = 2.0                                # BB's LCP: noise only
+    table = SimpleNamespace(antenna_names=np.array(["AA", "BB"]), antenna1=np.repeat([0, 1], 8), snr=snr,
+                            flag=np.zeros_like(snr, dtype=bool))
+    monkeypatch.setattr(apply_module, "load_caltable", lambda path: table)
+    levels = {"AA": {"ratio": None, "pairs": 0, "solved": {"RR": 8, "LL": 0}},
+              "BB": {"ratio": None, "pairs": 0, "solved": {"RR": 8, "LL": 0}}}
+    assert obs.flag.weak_polarizations_from_gains(levels) == {"BB": "LL"}     # AA's LCP: detected, left alone
+    assert calls == [("manual", {"antenna": "BB", "correlation": "LL,RL,LR"})]
