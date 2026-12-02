@@ -10,6 +10,7 @@ touches (sources, gaintables, namespaces, state).
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from vlbipy import campaign
@@ -444,18 +445,30 @@ def test_target_max_components_is_the_imaging_default(rig):
         assert job["max_components"] == 5          # imaging default, not the joint one
 
 
-def test_epoch_model_scaled_by_fitted_model_flux(rig):
-    """The epoch model keeps the epoch's flux density: scaled by epoch_flux / model_flux, not / reference.
-
-    Normalising the inputs to a common level does not guarantee the deep fit's total
-    flux lands on it — the fit can put flux into structure a single epoch never
-    constrained. Epochs 1/2/4 Jy, reference 2 Jy, fitted model 1.5 Jy.
-    """
+def test_epoch_model_scaled_back_by_the_level_its_data_were_divided_by(rig):
+    """The joint model fits the concatenated data, each epoch divided by its level: scaled by that level it
+    predicts the epoch's visibilities, whatever the model's total flux (the deep fit can put flux into broad
+    components no baseline constrains). Without levels measured on the visibilities (the rig's splits are not
+    measurement sets), each epoch's own model flux makes them: epochs 1/2/4 Jy, reference 2 Jy."""
     rig.knobs["model_flux"] = 1.5
     vlbi, _ = make_campaign(rig)
-    campaign.combine_epochs(vlbi)
+    report = campaign.combine_epochs(vlbi)
     factors = [c["factor"] for c in rig.calls["scale_model"]]
-    assert factors == [pytest.approx(1 / 1.5), pytest.approx(2 / 1.5), pytest.approx(4 / 1.5)]
+    assert factors == [pytest.approx(0.5), pytest.approx(1.0), pytest.approx(2.0)]
+    record = next(iter(report["calibrators"].values()))
+    assert record["levels_from"] == "model flux"
+
+
+def test_measured_levels_replace_the_model_flux(rig, monkeypatch):
+    levels = {}
+    monkeypatch.setattr(campaign, "check_variability", lambda observations, sources: {
+        "sources": {s: {"factors": levels} for s in sources}, "common": {}, "variable": {}, "structure": {},
+        "calibration": {}, "messages": []})
+    vlbi, observations = make_campaign(rig)
+    levels.update({obs.project_code: value for obs, value in zip(observations, (0.8, 1.0, 1.25))})
+    report = campaign.combine_epochs(vlbi)
+    assert [c["factor"] for c in rig.calls["scale_model"]] == [pytest.approx(0.8), 1.0, pytest.approx(1.25)]
+    assert next(iter(report["calibrators"].values()))["levels_from"] == "visibilities"
 
 
 # --------------------------------------------------------------------------- #
@@ -778,24 +791,58 @@ def test_deleted_joint_table_invalidates_cache(rig):
     assert len(rig.calls["joint_model"]) == 2
 
 
-def test_an_epoch_whose_calibrators_all_moved_together_is_a_flux_scale_outlier():
-    """V589 (model fluxes of the 12-Nov-2026 run): D has both phase calibrators x2.1, the others are within 20%."""
-    from vlbipy.campaign import flux_scale_outliers
-    fluxes = {"J1346-6024": {"A": 1.075, "B": 1.385, "C": 1.16, "D": 2.376},
-              "J1355-6326": {"A": 0.611, "B": 0.6945, "C": 0.743, "D": 1.549}}
-    outliers = flux_scale_outliers(fluxes)
-    assert set(outliers) == {"D"}
-    assert 1.9 < outliers["D"]["J1346-6024"] < 2.2 and 2.0 < outliers["D"]["J1355-6326"] < 2.4
+def _amplitudes(level: dict, *, structure=None, short_extra=None, seed=0):
+    """{epoch: baseline amplitudes} of a source: ``level`` per epoch times a fixed structure per baseline,
+    with the short baselines (uv < 20 Mlambda) of the epochs in ``short_extra`` scaled further."""
+    rng = np.random.default_rng(seed)
+    bases = [(f"S{i}-S{j}", 5.0 * (i + j)) for i in range(5) for j in range(i + 1, 6)]
+    structure = structure or {b: float(np.exp(-uv / 60.0)) for b, uv in bases}
+    out = {}
+    for epoch, value in level.items():
+        out[epoch] = {}
+        for base, uv in bases:
+            amp = value * structure[base] * float(np.exp(rng.normal(0, 0.02)))
+            if short_extra and epoch in short_extra and uv < 20:
+                amp *= short_extra[epoch]
+            out[epoch][base] = (amp, uv, 10)
+    return out
 
 
-def test_one_variable_calibrator_or_two_disagreeing_ones_are_not_a_flux_scale_problem():
-    from vlbipy.campaign import flux_scale_outliers
-    # Only one calibrator moved: variability.
-    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 1.1, "C": 2.5}, "P2": {"A": 0.5, "B": 0.52, "C": 0.5}}) == {}
-    # Both moved, but by very different factors.
-    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 1.1, "C": 3.0}, "P2": {"A": 0.5, "B": 0.52, "C": 0.7}}) == {}
-    # Two epochs only: no reference to tell which one is off.
-    assert flux_scale_outliers({"P1": {"A": 1.0, "B": 2.0}, "P2": {"A": 0.5, "B": 1.0}}) == {}
+def test_epoch_factors_measure_the_level_whatever_the_structure():
+    from vlbipy.campaign import epoch_factors
+    info = epoch_factors(_amplitudes({"A": 1.0, "B": 2.0, "C": 0.5, "D": 1.0}))
+    assert info["factors"]["B"] / info["factors"]["A"] == pytest.approx(2.0, rel=0.03)
+    assert info["factors"]["C"] / info["factors"]["A"] == pytest.approx(0.5, rel=0.03)
+    assert all(abs(np.log(t)) < 0.05 for t in info["trend"].values())
+    shaped = epoch_factors(_amplitudes({"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0}, short_extra={"D": 1.8}))
+    assert shaped["trend"]["D"] > 1.4 and all(shaped["trend"][e] < 1.15 for e in "ABC")
+    assert epoch_factors({"A": {}, "B": {}}) is None
+
+
+def test_a_change_common_to_independent_sources_is_calibration_one_alone_is_variability():
+    """V589 (2026-12-02, visibilities): D x1.27 in both phase calibrators and the fringe finder, whose short
+    baselines were x1.35-1.72 brighter against the long ones in all three; the fringe finder alone varied x2.8."""
+    from vlbipy.campaign import epoch_factors, variability_findings
+    per_source = {
+        "FF": epoch_factors(_amplitudes({"A": 0.5, "B": 0.8, "C": 1.5, "D": 2.2}, short_extra={"D": 1.6}, seed=1)),
+        "P1": epoch_factors(_amplitudes({"A": 0.9, "B": 0.9, "C": 0.9, "D": 1.2}, short_extra={"D": 1.4}, seed=2)),
+        "P2": epoch_factors(_amplitudes({"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.3}, short_extra={"D": 1.7}, seed=3)),
+    }
+    found = variability_findings(per_source)
+    assert set(found["calibration"]) == {"D"}
+    assert found["calibration"]["D"]["flux_scale"] > 1.15
+    assert set(found["calibration"]["D"]["short_long"]) == {"FF", "P1", "P2"}
+    assert set(found["variable"]) == {"FF"} and found["structure"] == {}
+    assert any("flux scale" in m for m in found["messages"]) and any("FF varies" in m for m in found["messages"])
+
+
+def test_one_source_changing_shape_alone_is_its_structure():
+    from vlbipy.campaign import epoch_factors, variability_findings
+    per_source = {"P1": epoch_factors(_amplitudes({e: 1.0 for e in "ABC"}, short_extra={"B": 1.6}, seed=4)),
+                  "P2": epoch_factors(_amplitudes({e: 1.0 for e in "ABC"}, seed=5))}
+    found = variability_findings(per_source)
+    assert found["calibration"] == {} and found["variable"] == {}
+    assert list(found["structure"]) == ["P1"] and list(found["structure"]["P1"]) == ["B"]
 
 
 def test_a_station_whose_apriori_sefd_jumps_between_epochs_is_reported():

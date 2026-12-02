@@ -179,6 +179,29 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   past the first only at 5 sigma and 1 % lower reduced chi-squared: V589's phase calibrators had structure one
   Gaussian left in residual sidelobes (J1346-6024: reduced chi-squared 24-237, emission 50-60 mas SW).
 
+## Multi-epoch joint models (V589 combine, 2026-12-02)
+
+- `combine` levelled the epochs by the total flux of each epoch's own model before concatenating them, and scaled
+  the joint model back by own-model / joint-model total. With multi-component fits, broad components that only the
+  shortest baselines constrain held 0-1.7 Jy of J1346-6024 (totals 1.3-4.8 Jy, x3.6; the visibilities x1.6): the
+  joint model was built from epochs mis-scaled by up to x2. Levels now come from the visibilities
+  (`campaign.baseline_amplitudes` -> `epoch_factors`: robust fit log a(epoch, baseline) = log f(epoch) + log
+  S(baseline) over baselines shared by two epochs or more), and the joint model goes back to each epoch scaled by
+  the level its data were divided by. Read Stokes I from the parallel hands only: averaging all four
+  correlations halves the amplitudes except where a hand is flagged (an artefact that looked like a station error).
+- `check_variability` (replaces `check_flux_scale`) splits each source's epoch factors into a part common to all
+  sources (median; calibration) and the source's own (variability), and per epoch the short/long-baseline trend.
+  Warnings: an epoch's flux scale (V589A x0.77, V589D x1.31 in both phase calibrators and the fringe finder); an
+  epoch's short- vs long-baseline calibration when two sources show the same trend (V589D x1.30 / x1.55 - which
+  the multi-component models had taken as extended flux); a variable source (1057-797 x0.54-1.74, J1346-6024
+  x0.89-1.23; J1355-6326 within 5 %); a structure change of one source alone.
+- One joint structure degrades a variable calibrator: refitting the same data, J1346-6024 fits worse in every epoch
+  with its joint refinement than without (reduced chi-squared x1.3-2.3, DR r2 330 -> 111 in A), while the steady
+  J1355-6326 gains (C: DR 991 -> 1169). Only the warning for now (time-variable models to come).
+- Per-epoch DR in the campaign record also moves with the modelfit path: on an 8192-px map the 5th component of
+  V589C J1355-6326 was seeded on a sidelobe of its unmodelled halo (a point there fits to zero flux) and rejected,
+  leaving the halo in the residuals (DR 149 vs 1169 for a fit that captured it). Compare fits, not only images.
+
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
 - `vlbipy flag smart-outliers [--field F --column data|corrected --sigma --antenna-sigma --no-phases --dry-run]`,

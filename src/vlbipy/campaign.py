@@ -93,52 +93,6 @@ def _epoch_flux(obs, source: str) -> Optional[float]:
     return float(np.median(fluxes)) if fluxes else None
 
 
-#: An epoch whose phase calibrators are all this factor (or its inverse) away from their flux density in the other
-#: epochs, and agree with each other within :data:`FLUX_SCALE_AGREEMENT`, has its own flux scale off.
-FLUX_SCALE_TOLERANCE = 1.3
-FLUX_SCALE_AGREEMENT = 1.25
-
-
-def flux_scale_outliers(fluxes: dict[str, dict[str, Optional[float]]], *, tolerance: float = FLUX_SCALE_TOLERANCE,
-                        agreement: float = FLUX_SCALE_AGREEMENT) -> dict[str, dict[str, float]]:
-    """Epochs whose calibrators are all brighter (or all fainter) than in the other epochs by the same factor.
-
-    Calibrators do change between epochs, in flux density and in structure (components appear, move and fade):
-    one calibrator changing is variability, and even two can vary together by chance. Every calibrator of one epoch
-    changing together, by the same factor, is most likely that epoch's amplitude scale (a-priori DPFU/Tsys, which the self-calibration only levels
-    between stations, never as a whole). V589D (LBA, 8.4 GHz): J1346-6024 and J1355-6326 both x2.1 against the
-    three other epochs - with DPFUs in the FITS-IDI that disagree between epochs by up to x10 for one station.
-
-    Parameters
-    ----------
-    fluxes : dict
-        ``{source: {epoch: flux density (Jy) or None}}``.
-    tolerance, agreement : float
-        Factor an epoch has to be off by on every calibrator, and the largest spread between its calibrators.
-
-    Returns
-    -------
-    dict
-        ``{epoch: {source: ratio to the median of the other epochs}}`` for the epochs that are off; a source counts
-        when at least two other epochs measured it, and an epoch needs two such sources.
-    """
-    ratios: dict[str, dict[str, float]] = {}
-    for source, per_epoch in fluxes.items():
-        known = {code: float(value) for code, value in per_epoch.items() if value and value > 0}
-        for code, value in known.items():
-            others = [flux for other, flux in known.items() if other != code]
-            if len(others) >= 2:
-                ratios.setdefault(code, {})[source] = value / float(np.median(others))
-    outliers = {}
-    for code, per_source in ratios.items():
-        values = np.array(list(per_source.values()))
-        if values.size < 2 or values.max() / values.min() > agreement:
-            continue
-        if (values > tolerance).all() or (values < 1.0 / tolerance).all():
-            outliers[code] = per_source
-    return outliers
-
-
 #: A station whose a-priori SEFD (median Tsys / DPFU) in one epoch is this factor away from its median over the
 #: epochs has a sensitivity record to check (:func:`sefd_outliers`).
 APRIORI_SEFD_FACTOR = 3.0
@@ -217,19 +171,239 @@ def check_apriori_sefd(observations: list) -> dict:
     return {"sefd_jy": sefds, "outliers": found}
 
 
-def check_flux_scale(observations: list, calibrators: list[str]) -> dict:
-    """Warn about an epoch whose flux scale is off against the others (:func:`flux_scale_outliers`); return the record."""
-    fluxes = {source: {obs.project_code: _epoch_flux(obs, source) for obs in observations if _has_source(obs, source)}
-              for source in calibrators}
-    outliers = flux_scale_outliers(fluxes)
-    for code, per_source in outliers.items():
-        factor = float(np.exp(np.mean(np.log(list(per_source.values())))))
-        warnings.warn(f"{code}: every phase calibrator is x{factor:.2f} against its flux density in the other epochs "
-                      f"({', '.join(f'{s} x{r:.2f}' for s, r in per_source.items())}): the flux scale of this epoch "
-                      f"is likely off (a-priori DPFU/Tsys of its stations) - unless the calibrators really varied together, "
-                      f"so check the stations' a-priori SEFDs before rescaling; its target "
-                      f"flux densities, and the combined images, carry this factor")
-    return {"fluxes_jy": fluxes, "outliers": outliers}
+# ----------------------------------------------------------------------------------------------------------------
+# Variability between epochs, from the visibilities (no model)
+# ----------------------------------------------------------------------------------------------------------------
+#: Largest change of a source between epochs, once the changes common to every source are taken out, that is not
+#: reported as variability (max / min of its epoch factors).
+VARIABILITY_TOLERANCE = 1.3
+#: An epoch whose sources all change by more than this factor, together, has its own calibration off.
+COMMON_FACTOR_TOLERANCE = 1.15
+#: Largest change of the short- against the long-baseline amplitudes of a source in one epoch (relative to the
+#: other epochs) that is not reported: beyond it the structure changed - or, in every source of that epoch, the
+#: amplitude calibration of its short (or long) baselines.
+STRUCTURE_TOLERANCE = 1.25
+#: Speed of light [m/s].
+_SPEED_OF_LIGHT = 299792458.0
+_PARALLEL_HANDS = (5, 8, 9, 12)            # RR, LL, XX, YY
+
+
+def baseline_amplitudes(ms_path, *, scan_gap: float = 60.0) -> dict:
+    """Stokes I amplitude of every baseline of a calibrated single-source measurement set.
+
+    The parallel hands of each row are averaged over its channels with their weights, the rows of a scan of a
+    baseline as vectors (the phases of a calibrated calibrator are flat over a scan), and the amplitudes of the
+    scans of a baseline give its median. No model is involved.
+
+    Returns
+    -------
+    dict
+        ``{"A1-A2": (median amplitude [Jy], median uv distance [Mlambda], number of scans)}``, the antenna names
+        sorted.
+    """
+    from .casacore_format.table import Table
+
+    with Table(ms_path) as table:
+        first = table.parts[0] if table.parts else table
+
+        def sub(name):
+            return Table(first.subtable(name))
+
+        with sub("ANTENNA") as handle:
+            names = [str(n) for n in handle.getcol("NAME")]
+        with sub("DATA_DESCRIPTION") as handle:
+            spw_of = np.asarray(handle.getcol("SPECTRAL_WINDOW_ID"))
+            pol_of = np.asarray(handle.getcol("POLARIZATION_ID"))
+        with sub("SPECTRAL_WINDOW") as handle:
+            freq = np.array([np.mean(np.asarray(f, dtype=np.float64)) for f in handle.getcol("CHAN_FREQ")])
+        with sub("POLARIZATION") as handle:
+            corr = [np.asarray(c).reshape(-1) for c in handle.getcol("CORR_TYPE")]
+        ant1, ant2 = np.asarray(table.getcol("ANTENNA1")), np.asarray(table.getcol("ANTENNA2"))
+        time = np.asarray(table.getcol("TIME"), dtype=np.float64)
+        uvw = np.asarray(table.getcol("UVW"), dtype=np.float64)
+        ddid = np.asarray(table.getcol("DATA_DESC_ID"))
+        data = np.asarray(table.getcol("DATA"))
+        flag = np.asarray(table.getcol("FLAG"), dtype=bool)
+        weight = np.asarray(table.getcol("WEIGHT"), dtype=np.float64)
+        if "FLAG_ROW" in table.colnames():
+            flag |= np.asarray(table.getcol("FLAG_ROW"), dtype=bool)[:, None, None]
+    hands = np.zeros((ddid.size, data.shape[-1]), dtype=bool)
+    for dd in np.unique(ddid):
+        types = corr[int(pol_of[dd])]
+        hands[ddid == dd, :types.size] = np.isin(types, _PARALLEL_HANDS)
+    w = np.where(flag | ~hands[:, None, :], 0.0, np.broadcast_to(weight[:, None, :], data.shape))
+    w = np.where(np.isfinite(data), w, 0.0)
+    row_w = w.sum(axis=(1, 2))
+    row_v = (np.where(w > 0, data, 0).astype(np.complex128) * w).sum(axis=(1, 2))
+    uvd = np.hypot(uvw[:, 0], uvw[:, 1]) * freq[spw_of[ddid]] / _SPEED_OF_LIGHT / 1e6
+    times = np.unique(time)
+    scan_of_time = np.concatenate([[0], np.cumsum(np.diff(times) > scan_gap)])
+    scan = scan_of_time[np.searchsorted(times, time)]
+    out = {}
+    good = row_w > 0
+    for a, b in set(zip(ant1[good].tolist(), ant2[good].tolist())):
+        rows = good & (ant1 == a) & (ant2 == b)
+        amps, dist = [], []
+        for number in np.unique(scan[rows]):
+            k = rows & (scan == number)
+            amps.append(abs(row_v[k].sum()) / row_w[k].sum())
+            dist.append(np.median(uvd[k]))
+        key = "-".join(sorted((names[a], names[b])))
+        out[key] = (float(np.median(amps)), float(np.median(dist)), len(amps))
+    return out
+
+
+def epoch_factors(per_epoch: dict) -> Optional[dict]:
+    """How a source changed between epochs, from :func:`baseline_amplitudes` of each: a robust fit of
+    ``log a(epoch, baseline) = log f(epoch) + log S(baseline)`` over the baselines seen in two epochs or more.
+
+    ``f`` is the epoch's flux density relative to the others (geometric mean 1), whatever the structure ``S``
+    the baselines see; the residuals tell whether the structure changed: ``trend`` is, per epoch, the
+    short-baseline residual over the long-baseline one (split at the median uv distance of the source), 1 when the
+    epoch has the shape of the others.
+
+    Returns
+    -------
+    dict or None
+        ``factors``, ``trend``, ``scatter`` (x/ of the residuals) per epoch, ``baselines`` (number used) and
+        ``split_mlambda``; None without two epochs sharing a baseline.
+    """
+    epochs = [code for code, amps in per_epoch.items() if amps]
+    rows = [(code, base, float(np.log(amp)), uv) for code in epochs for base, (amp, uv, _) in per_epoch[code].items()
+            if amp > 0]
+    shared = sorted({base for _, base, _, _ in rows if sum(base in per_epoch[c] for c in epochs) >= 2})
+    rows = [row for row in rows if row[1] in shared]
+    used = sorted({row[0] for row in rows})
+    if len(used) < 2 or not shared:
+        return None
+    ne, nb = len(used), len(shared)
+    design = np.zeros((len(rows) + 1, ne + nb))
+    values = np.zeros(len(rows) + 1)
+    for index, (code, base, value, _) in enumerate(rows):
+        design[index, used.index(code)] = 1.0
+        design[index, ne + shared.index(base)] = 1.0
+        values[index] = value
+    design[-1, :ne] = 1.0                                       # geometric mean of the epoch factors: 1
+    weight = np.ones(values.size)
+    for _ in range(10):                                         # Cauchy-like reweighting: robust to odd baselines
+        solution, *_ = np.linalg.lstsq(design * weight[:, None], values * weight, rcond=None)
+        residual = values - design @ solution
+        sigma = 1.4826 * float(np.median(np.abs(residual[:-1]))) + 1e-3
+        weight[:-1] = 1.0 / np.sqrt(1.0 + (residual[:-1] / (2.0 * sigma)) ** 2)
+    uv = np.array([row[3] for row in rows])
+    split = float(np.median(uv))
+    factors, trend, scatter = {}, {}, {}
+    for position, code in enumerate(used):
+        mine = np.array([row[0] == code for row in rows])
+        factors[code] = float(np.exp(solution[position]))
+        scatter[code] = float(np.exp(np.std(residual[:-1][mine])))
+        short, long_ = residual[:-1][mine & (uv < split)], residual[:-1][mine & (uv >= split)]
+        trend[code] = float(np.exp(np.median(short) - np.median(long_))) if short.size >= 2 and long_.size >= 2 \
+            else float("nan")
+    return {"factors": factors, "trend": trend, "scatter": scatter, "baselines": nb, "split_mlambda": split}
+
+
+def variability_findings(per_source: dict, *, tolerance: float = VARIABILITY_TOLERANCE,
+                         common_tolerance: float = COMMON_FACTOR_TOLERANCE,
+                         structure_tolerance: float = STRUCTURE_TOLERANCE) -> dict:
+    """Tell apart sources that changed between epochs from epochs whose calibration changed.
+
+    Calibrators vary (flux density, structure), and a joint model of one assumes they did not, beyond a scale.
+    Independent sources do not vary together: what all of them show in one epoch is that epoch's calibration.
+    From the :func:`epoch_factors` of every source:
+
+    * the *common factor* of an epoch is the median over the sources of their factors (needs two sources); an
+      epoch beyond ``common_tolerance`` has its flux scale off (V589D: x1.27 in two phase calibrators and the
+      fringe finder - with a-priori DPFUs that disagree between epochs);
+    * a source whose factors, once divided by the common ones, span more than ``tolerance`` varied (V589: the
+      fringe finder 1057-797 x2.8; J1346-6024 x1.4, its epoch B +23 %);
+    * a source whose short/long-baseline ``trend`` in an epoch is beyond ``structure_tolerance`` changed shape -
+      unless two sources or more show it in the same epoch, the same way: then it is that epoch's amplitude
+      calibration of its short or long baselines (V589D: x1.35-1.72 in all three calibrators; the multi-component
+      models had taken it as extended flux).
+
+    Returns
+    -------
+    dict
+        ``common`` {epoch: factor}, ``variable`` {source: {epoch: own factor}}, ``structure`` {source: {epoch:
+        trend}}, ``calibration`` {epoch: {"flux_scale": factor, "short_long": {source: trend}}} and ``messages``.
+    """
+    usable = {source: info for source, info in per_source.items() if info}
+    epochs = sorted({code for info in usable.values() for code in info["factors"]})
+    common = {}
+    for code in epochs:
+        values = [np.log(info["factors"][code]) for info in usable.values() if code in info["factors"]]
+        if len(values) >= 2:
+            common[code] = float(np.median(values))
+    if common:
+        offset = float(np.mean(list(common.values())))
+        common = {code: float(np.exp(value - offset)) for code, value in common.items()}
+    findings = {"common": common, "variable": {}, "structure": {}, "calibration": {}, "messages": []}
+    for code, factor in common.items():
+        if max(factor, 1.0 / factor) > common_tolerance:
+            findings["calibration"].setdefault(code, {})["flux_scale"] = factor
+            findings["messages"].append(
+                f"{code}: every source is x{factor:.2f} against the other epochs (" + ", ".join(
+                    f"{s} x{info['factors'][code]:.2f}" for s, info in usable.items() if code in info["factors"])
+                + "): a change common to independent sources is this epoch's flux scale (a-priori DPFU/Tsys), not "
+                  "variability; the joint models take it out, the targets' flux densities carry it")
+    for source, info in usable.items():
+        own = {code: value / common.get(code, 1.0) for code, value in info["factors"].items()}
+        if len(own) >= 2 and max(own.values()) / min(own.values()) > tolerance:
+            findings["variable"][source] = own
+            findings["messages"].append(
+                f"{source} varies between epochs beyond their common calibration factors (" + ", ".join(
+                    f"{code} x{value:.2f}" for code, value in own.items()) + "): its joint model is the same "
+                "structure at every epoch, scaled to each - a time-variable source may not be one model")
+    for code in epochs:
+        shapes = {source: info["trend"][code] for source, info in usable.items()
+                  if code in info["trend"] and np.isfinite(info["trend"][code])}
+        off = {source: t for source, t in shapes.items() if max(t, 1.0 / t) > structure_tolerance}
+        brighter = {s: t for s, t in off.items() if t > 1}
+        fainter = {s: t for s, t in off.items() if t < 1}
+        for same in (brighter, fainter):
+            if len(same) >= 2:
+                findings["calibration"].setdefault(code, {})["short_long"] = same
+                findings["messages"].append(
+                    f"{code}: the short baselines are " + ("brighter" if same is brighter else "fainter")
+                    + " against the long ones than in the other epochs in " + ", ".join(
+                        f"{s} (x{t:.2f})" for s, t in same.items()) + ": the same change in independent sources "
+                    "is this epoch's amplitude calibration of its short or long baselines, not structure (a "
+                    "multi-component model takes it as extended flux)")
+            elif len(same) == 1:
+                source, value = next(iter(same.items()))
+                findings["structure"].setdefault(source, {})[code] = value
+                findings["messages"].append(
+                    f"{source} in {code}: short against long baselines x{value:.2f} relative to its other epochs, "
+                    "alone among the sources: its structure changed; the joint model does not describe this epoch")
+    return findings
+
+
+def check_variability(observations: list, sources: list[str]) -> dict:
+    """Measure every ``source`` observed in two epochs or more (:func:`epoch_factors` from the visibilities of its
+    split) and warn about what changed between epochs (:func:`variability_findings`); return the record."""
+    per_source = {}
+    for source in sources:
+        having = [obs for obs in observations if _has_source(obs, source)]
+        if len(having) < 2:
+            continue
+        amplitudes = {}
+        for obs in having:
+            try:
+                amplitudes[obs.project_code] = baseline_amplitudes(obs.clean.split_ms(source))
+            except Exception as exc:  # noqa: BLE001 - one unreadable split leaves the others
+                logger.warning("campaign: cannot read the amplitudes of {} in {} ({})", source, obs.project_code, exc)
+        per_source[source] = epoch_factors(amplitudes)
+    findings = variability_findings(per_source)
+    for source, info in per_source.items():
+        if info:
+            logger.info("campaign: {} between epochs (visibilities, {} baselines): {}; short/long {}", source,
+                        info["baselines"], ", ".join(f"{c} x{v:.2f}" for c, v in info["factors"].items()),
+                        ", ".join(f"{c} x{v:.2f}" for c, v in info["trend"].items()))
+    for message in findings["messages"]:
+        warnings.warn(f"campaign: {message}")
+    return {"sources": per_source, **{k: v for k, v in findings.items() if k != "messages"},
+            "messages": findings["messages"]}
 
 
 def _own_model_sigma(obs, source: str) -> dict:
@@ -366,8 +540,16 @@ def _reimage_reason(obs, steps: set[str], settings: dict) -> str:
     return ""
 
 
-def refine_calibrator(observations: list, source: str, root: Path, name: str, config: dict) -> dict:
+def refine_calibrator(observations: list, source: str, root: Path, name: str, config: dict,
+                      factors: Optional[dict] = None) -> dict:
     """Model ``source`` from all the epochs that observed it and refine each epoch against that model.
+
+    The epochs are brought to one flux level before they are concatenated, and the joint model is scaled back to
+    each epoch's level for its refinement. ``factors`` ({epoch: factor}, :func:`epoch_factors`) are those levels,
+    measured on the visibilities; without them, the total flux density of each epoch's own model is used - which
+    a multi-component model makes unreliable: broad components that only the shortest baselines constrain held
+    0-1.7 Jy of V589's J1346-6024 from epoch to epoch (totals 1.3-4.8 Jy, x3.6, against x1.4 in the
+    visibilities), and the joint model was built from epochs mis-scaled by up to x2.
 
     Returns the per-source record of the campaign report; ``tables`` maps the
     project codes that gained a ``joint_<source>`` table to its path.
@@ -387,9 +569,13 @@ def refine_calibrator(observations: list, source: str, root: Path, name: str, co
     known = [flux for flux in fluxes if flux]
     reference = float(np.median(known)) if known else 1.0
     fluxes = [flux or reference for flux in fluxes]
-    scales = [reference / flux for flux in fluxes]
-    logger.info("joint model of {}: epochs {} with {} Jy; modelled at {:.3f} Jy", source, ", ".join(codes),
-                ", ".join(f"{flux:.3f}" for flux in fluxes), reference)
+    measured = bool(factors) and all(factors.get(code, 0) > 0 for code in codes)
+    levels = [float(factors[code]) for code in codes] if measured else [flux / reference for flux in fluxes]
+    scales = [1.0 / level for level in levels]
+    logger.info("joint model of {}: epochs {} at x{} ({}; own models {} Jy)", source, ", ".join(codes),
+                ", x".join(f"{level:.2f}" for level in levels),
+                "from the visibilities" if measured else "from the total flux of each epoch's own model",
+                ", ".join(f"{flux:.3f}" for flux in fluxes))
     combined = backend.export.merge(codes, [source], inputs=splits, scales=scales,
                                     outputvis=str(root / "data" / f"{name}_{source}.joint.ms"))
     (root / "selfcal").mkdir(parents=True, exist_ok=True)
@@ -400,19 +586,21 @@ def refine_calibrator(observations: list, source: str, root: Path, name: str, co
     if not np.isfinite(model_flux) or model_flux <= 0:
         raise ValueError(f"joint model of {source} has invalid total flux {model_flux}")
     record = {"epochs": codes, "flux_jy": dict(zip(codes, fluxes)), "reference_flux_jy": reference,
+              "epoch_levels": dict(zip(codes, levels)), "levels_from": "visibilities" if measured else "model flux",
               "model": model["model"], "model_flux_jy": model["model_flux"], "joint_rounds": model["rounds"],
               "joint_images": {str(robust): info for robust, info in model["images"].items()},
               "joint_model": model.get("image_model", {}),
               "refinement": {}, "tables": {}, "failed_epochs": []}
     step = _joint_step(source)
-    for obs, split, flux in zip(observations, splits, fluxes):
+    for obs, split, level in zip(observations, splits, levels):
         code = obs.project_code
         try:
             out_dir = Path(obs.work_dir) / "selfcal"
             out_dir.mkdir(parents=True, exist_ok=True)
             prefix = out_dir / f"{code}.{source}.joint"
-            # The joint model carries the structure; the flux density is this epoch's own.
-            epoch_model = difmap.scale_model_file(model["model"], f"{prefix}.mod", flux / model_flux)
+            # The joint model carries the structure; the flux density is this epoch's own: the concatenated data
+            # were divided by the epoch's level.
+            epoch_model = difmap.scale_model_file(model["model"], f"{prefix}.mod", level)
             report = difmap.refine_against_model(split, str(obs._backend.ms_path(code)), str(prefix), epoch_model,
                                                  solints=solints, amplitude=bool(cfg.get("joint_amplitude", False)),
                                                  prior_sigma=float(cfg.get("prior_sigma", 0.1)),
@@ -560,7 +748,15 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
             vlbi._image_all(obs, force=True, reimage=True)
     report["images_before"] = {obs.project_code: epoch_image_statistics(obs) for obs in observations}
     report["apriori_sefd"] = check_apriori_sefd(observations)
-    report["flux_scale"] = check_flux_scale(observations, calibrators)
+    # Every calibrator-like source (phase references, fringe finders, check sources), the more independent
+    # sources the better the split between what one source did and what an epoch's calibration did.
+    compared = list(calibrators)
+    for obs in observations:
+        for source in [s.name for s in obs.sources.fringe_finders] + \
+                [s.name for s in getattr(obs.sources, "check_sources", [])]:
+            if source not in compared:
+                compared.append(source)
+    report["variability"] = check_variability(observations, compared)
 
     changed: set[str] = set()
     for source in calibrators:
@@ -576,7 +772,8 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
                 obs.calibrate.apply(force=True, field=source)
                 obs.clean.split_ms(source, force=True)
         try:
-            record = refine_calibrator(having, source, root, name, config)
+            measured = (report["variability"]["sources"].get(source) or {}).get("factors")
+            record = refine_calibrator(having, source, root, name, config, factors=measured)
         except Exception as exc:  # noqa: BLE001 - one calibrator failing must not lose the rest
             warnings.warn(f"campaign {name}: joint model of {source} failed ({exc})")
             report["failed"].append(f"joint model of {source}")
