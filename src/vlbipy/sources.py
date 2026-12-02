@@ -400,7 +400,12 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
     2. The remaining, repeatedly-visited sources are paired up into
        phase-referencing cycles (interleaved in time and within
        :data:`PAIR_MAX_SEPARATION_DEG`); :func:`_calibrator_of_pair` says which
-       member is the calibrator. An unpaired one is a target.
+       member is the calibrator. An unpaired one is a target - unless the
+       configuration names the targets: then every other revisited source is a
+       check source (V589A: J1417-5950, observed in the cycle of the declared
+       target J1405-6118 and its two declared phase calibrators, became a
+       second "target"). With both the targets and the phase calibrators
+       declared, nothing is paired: the cycle is known.
     3. An observation where no source is revisited at all (a snapshot survey)
        makes its best-detected source the fringe finder and the rest targets.
     4. A single source is its own target: it is self-calibrated, and the
@@ -442,6 +447,8 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
 
     roles: dict[str, SourceType] = {}
     phaseref: dict[str, list[str]] = {}
+    targets_named = any(role is SourceType.TARGET for role in fixed.values())
+    calibrators_named = any(role is SourceType.PHASE_CALIBRATOR for role in fixed.values())
     if many:
         for name in few:
             detected = array_snr.get(name, None)
@@ -450,17 +457,24 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
                 logger.info("source roles: {} was observed {} time(s) but no antenna detects it; "
                             "not used as a fringe finder", name, len(per_source.get(name, [])))
         waiting = list(many)
+        if targets_named and calibrators_named:
+            for name in waiting:
+                roles[name] = fixed.get(name, SourceType.CHECK_SOURCE)
+            waiting = []
         while waiting:
             name = waiting.pop(0)
             partner = next((other for other in waiting if _is_pair(metadata, name, other)), None)
             if partner is None:
-                roles[name] = SourceType.TARGET
+                roles[name] = SourceType.CHECK_SOURCE if targets_named and name not in fixed else SourceType.TARGET
                 continue
             waiting.remove(partner)
             calibrator, target = _declared_pair_roles(fixed, name, partner)
             if calibrator is None:
                 calibrator, target = _calibrator_of_pair(metadata, survey, name, partner)
             roles[calibrator] = SourceType.PHASE_CALIBRATOR
+            if targets_named and target not in fixed:
+                roles[target] = SourceType.CHECK_SOURCE
+                continue
             roles[target] = SourceType.TARGET
             phaseref[target] = [calibrator]
     elif len(ordered) == 1:
@@ -469,6 +483,10 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
         roles[ordered[0]] = SourceType.FRINGE_FINDER
         for name in ordered[1:]:
             roles[name] = SourceType.TARGET
+    checks = [name for name, role in roles.items() if role is SourceType.CHECK_SOURCE and name not in fixed]
+    if checks:
+        logger.info("source roles: {} observed in the phase-referencing cycle but not declared, while the "
+                    "configuration names the target(s): check source(s)", ", ".join(checks))
     inferred = {name: role for name, role in roles.items() if name not in fixed}
     phaseref = {target: cals for target, cals in phaseref.items() if target in inferred or target in fixed}
     if inferred:

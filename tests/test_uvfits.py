@@ -106,3 +106,47 @@ def test_rsm07_split_exports_like_casa(tmp_path, monkeypatch):
                     assert our_card.image == card.image, card.keyword
             for name in casa[index].data.columns.names:
                 assert np.array_equal(np.asarray(ours[index].data[name]), np.asarray(casa[index].data[name])), name
+
+
+def _main_with_jittered_centroids(nif=4, times=(100.0, 110.0), baselines=((0, 1), (0, 2), (1, 2)), seed=1):
+    """Rows of a time-averaged split: TIME is the bin centre in every IF, TIME_CENTROID moves per IF (flags)."""
+    rng = np.random.default_rng(seed)
+    rows = [(t, a1, a2, spw) for t in times for a1, a2 in baselines for spw in range(nif)]
+    rng.shuffle(rows)
+    time, ant1, ant2, spw = (np.array(col) for col in zip(*rows))
+    return {"TIME": time.astype(float), "TIME_CENTROID": time + rng.uniform(-1.5, 1.5, time.size),
+            "INTERVAL": np.full(time.size, 10.0), "ANTENNA1": ant1, "ANTENNA2": ant2,
+            "FIELD_ID": np.zeros(time.size, int), "ARRAY_ID": np.zeros(time.size, int)}, spw
+
+
+def test_combinespw_groups_never_mix_baselines():
+    """V589 (2026-12-02): casacore groups on TIME_CENTROID, which differs per spectral window after averaging, and
+    copied other baselines' rows into the IFs of a group (26-28 % of the samples). Each group must hold the rows
+    of one baseline and one integration, every IF once."""
+    from vlbipy.solvers.uvfits import _output_rows, _sorted_rows
+    main, if_of_row = _main_with_jittered_centroids()
+    index, first, ngroups = _output_rows(main, _sorted_rows(main, True), if_of_row, 4, True, True)
+    assert ngroups == index.shape[0] == 6 and not np.any(index < 0)
+    for out_row, lead in zip(index, first):
+        assert np.all(if_of_row[out_row] == np.arange(4))
+        for name in ("ANTENNA1", "ANTENNA2", "TIME"):
+            assert np.unique(main[name][out_row]).size == 1, name
+        assert lead == out_row[0]
+    lead_time = main["TIME_CENTROID"][first]
+    assert np.all(np.diff(main["TIME"][first]) >= 0) and lead_time.size == 6   # time-baseline order
+    assert sorted(index.ravel().tolist()) == list(range(main["TIME"].size))     # every row exactly once
+
+
+def test_combinespw_pads_a_missing_if_and_splits_a_repeated_one():
+    from vlbipy.solvers.uvfits import UvfitsExportError, _output_rows, _sorted_rows
+    main, if_of_row = _main_with_jittered_centroids(times=(100.0,), baselines=((0, 1),))
+    keep = if_of_row != 2                                         # IF 2 flagged out of the split
+    sub = {k: v[keep] for k, v in main.items()}
+    index, first, ngroups = _output_rows(sub, _sorted_rows(sub, True), if_of_row[keep], 4, True, True)
+    assert ngroups == 1 and index[0, 2] == -1 and np.all(index[0, [0, 1, 3]] >= 0)
+    with pytest.raises(UvfitsExportError):
+        _output_rows(sub, _sorted_rows(sub, True), if_of_row[keep], 4, True, False)
+    twice = {k: np.concatenate([v, v[if_of_row == 1]]) for k, v in main.items()}
+    ifs = np.concatenate([if_of_row, [1]])
+    index, _, ngroups = _output_rows(twice, _sorted_rows(twice, True), ifs, 4, True, True)
+    assert ngroups == 2 and sorted(index[index >= 0].tolist()) == list(range(ifs.size))

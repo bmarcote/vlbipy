@@ -8,7 +8,9 @@ The settings live in ``[phase_referencing]``, next to the optional target -> cal
     brightness_ratio = 3.0   # "auto": sequential when the brightest reference is this many times brighter
     order = []               # "sequential": solve order (default: brightest first)
     max_extrapolation = 1.0  # "interpolate": furthest beyond either reference, in units of their separation
-    max_gap = 600.0          # "interpolate": both references observed within this many seconds of a receiver time
+    max_gap = 600.0          # "interpolate": furthest a reference is carried in time to meet the other one
+    rates = "connect"        # "connect" | "extrapolate": how the fringe rates reach the receivers
+    differential_window = 1200.0  # "interpolate" + "connect": smoothing of the phase difference of the references [s]
 
 The *reference sources* are the ones the phases are solved on and transferred from: the phase calibrators,
 or, with ``inverse``, the targets (inverse phase referencing, for a target bright enough to self-calibrate).
@@ -40,9 +42,36 @@ With several reference sources:
     with one calibrator).
 
 The strategy decides how the references are solved (fringe fit, self-calibration) and how their tables are
-applied: ``sequential`` and ``interpolate`` need a re-run from the fringe fit when changed. The receivers of
-``interpolate`` get *derived* tables (:func:`interpolated_table`), built when the chain is applied
-(:func:`transfer_chain`), so both backends and CASA's own applycal apply them like any other table.
+applied: ``sequential`` and ``interpolate`` need a re-run from the fringe fit when changed. The receivers
+get *derived* tables (:func:`interpolated_table`), built when the chain is applied (:func:`transfer_chain`),
+so both backends and CASA's own applycal apply them like any other table.
+
+``rates`` decides what the fringe rates do between the scans of a reference:
+
+``connect`` (default)
+    A rate corrects the phase of its own scan: every field with fringe solutions of its own (the references,
+    the fringe finders) takes only those. Between the solutions the phase is *connected* - interpolated as a
+    vector, the rates not extrapolated - and that is what a receiver gets: at X band, an atmospheric rate
+    measured over a 100-s scan predicts the phase 3 to 6 min later worse than no rate at all, even at a fringe
+    SNR above 1000 (V589, 2026-12-02: 46-76 deg rms change between two scans of a calibrator without the
+    rates, 57-74 deg with them; on a bright fringe finder 3 min apart the rates do help, 32 -> 19 deg). With
+    ``interpolate`` the phase difference of the two references is measured at every solution of either
+    (the other one connected to it), unwrapped across the whole observation, put on the branch whose median
+    is in (-pi, pi] and smoothed over ``differential_window``; each solution of either reference is moved to
+    the receiver's direction with it, and the receiver's phase is connected through all of them. Every
+    calibrator scan is then a sample of the receiver's phase, so no receiver time needs both references
+    nearby, and the difference never changes branch between scans (with the branch picked per receiver scan,
+    V589's difference - 230 to 1600 deg over the track - flipped 2 to 13 times per antenna, each flip a
+    ~180 deg jump of the target phase at x = 0.5).
+``extrapolate``
+    CASA's rate-aware interpolation (``CTRateAwareTimeInterp1``) everywhere: each solution's phase is advanced
+    by its own rate to the time it is applied at, and a field takes the solutions of every listed reference.
+    ``interpolate`` then combines each reference's extrapolated phase, branch picked per receiver scan, and
+    falls back to the time interpolation beyond ``max_gap``.
+
+The absolute branch of the difference stays a convention: at ``x`` = 0.5 one turn more or less is a constant
+~180 deg on that antenna, which the two references cannot tell (their group delays are 0.06-0.2 ns noisy per
+scan at X band on V589, several turns).
 """
 from __future__ import annotations
 
@@ -62,8 +91,13 @@ from .models import CalTable
 logger = get_logger()
 
 #: Keys of ``[phase_referencing]`` that are settings, not target names of the target -> calibrator map.
-SETTING_KEYS = ("inverse", "strategy", "brightness_ratio", "order", "max_extrapolation", "max_gap")
+SETTING_KEYS = ("inverse", "strategy", "brightness_ratio", "order", "max_extrapolation", "max_gap", "rates",
+                "differential_window")
 STRATEGIES = ("auto", "sequential", "interpolate", "time")
+RATE_MODES = ("connect", "extrapolate")
+#: Settings that only change how the solutions reach the receivers, not how the references are solved: a plan
+#: already decided keeps its strategy when only these change (:meth:`vlbipy.observation.Observation.phaseref_plan`).
+TRANSFER_KEYS = ("max_extrapolation", "max_gap", "rates", "differential_window")
 #: Self-calibration tables registered once per reference source, as ``<kind>_<source>``.
 PER_SOURCE_KINDS = ("selfcal", "selfamp", "selfphase", "joint")
 #: Spacing of the rows of a derived table inside each scan of its field [s].
@@ -81,6 +115,8 @@ class PhaseRefSettings:
     order: tuple = ()
     max_extrapolation: float = 1.0
     max_gap: float = 600.0
+    rates: str = "connect"
+    differential_window: float = 1200.0
 
     @classmethod
     def from_config(cls, section: Optional[dict]) -> "PhaseRefSettings":
@@ -104,12 +140,20 @@ class PhaseRefSettings:
         inverse = section.get("inverse", False)
         if not isinstance(inverse, bool):
             raise ConfigError(f"[phase_referencing] inverse must be true or false, got {inverse!r}")
+        rates = str(section.get("rates", "connect")).strip().lower()
+        if rates not in RATE_MODES:
+            raise ConfigError(f"[phase_referencing] rates = {section.get('rates')!r}; use one of "
+                              f"{', '.join(RATE_MODES)}")
+        window = float(section.get("differential_window", 1200.0))
+        if window < 0:
+            raise ConfigError(f"[phase_referencing] differential_window must be >= 0 (seconds), got {window}")
         return cls(inverse=inverse, strategy=strategy, brightness_ratio=ratio, order=order,
-                   max_extrapolation=extrapolation, max_gap=max_gap)
+                   max_extrapolation=extrapolation, max_gap=max_gap, rates=rates, differential_window=window)
 
     def to_dict(self) -> dict:
         return {"inverse": self.inverse, "strategy": self.strategy, "brightness_ratio": self.brightness_ratio,
-                "order": list(self.order), "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap}
+                "order": list(self.order), "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap,
+                "rates": self.rates, "differential_window": self.differential_window}
 
 
 def target_map(section: Optional[dict]) -> dict:
@@ -136,7 +180,7 @@ class PhaseRefPlan:
         Fringe SNR of each reference that the decision used (empty when unknown).
     reason : str
         Why this strategy, for the log and the report.
-    max_extrapolation, max_gap : float
+    max_extrapolation, max_gap, rates, differential_window
         As in the settings.
     """
 
@@ -148,11 +192,14 @@ class PhaseRefPlan:
     reason: str = ""
     max_extrapolation: float = 1.0
     max_gap: float = 600.0
+    rates: str = "connect"
+    differential_window: float = 1200.0
 
     def to_dict(self) -> dict:
         return {"strategy": self.strategy, "references": list(self.references), "receivers": list(self.receivers),
                 "inverse": self.inverse, "brightness": dict(self.brightness), "reason": self.reason,
-                "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap}
+                "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap, "rates": self.rates,
+                "differential_window": self.differential_window}
 
     @classmethod
     def from_dict(cls, data: dict) -> "PhaseRefPlan":
@@ -160,7 +207,8 @@ class PhaseRefPlan:
                    receivers=list(data.get("receivers", [])), inverse=bool(data.get("inverse", False)),
                    brightness=dict(data.get("brightness", {})), reason=str(data.get("reason", "")),
                    max_extrapolation=float(data.get("max_extrapolation", 1.0)),
-                   max_gap=float(data.get("max_gap", 600.0)))
+                   max_gap=float(data.get("max_gap", 600.0)), rates=str(data.get("rates", "connect")),
+                   differential_window=float(data.get("differential_window", 1200.0)))
 
     def apply_to(self, source: str, others: Iterable[str]) -> Optional[str]:
         """The fields the self-calibration tables of reference ``source`` go to; None = the default ones.
@@ -197,7 +245,7 @@ def resolve_plan(settings: PhaseRefSettings, references: list, receivers: list,
     order = listed + [name for name in ranked if name not in listed]
     common = dict(references=order, receivers=list(receivers), inverse=settings.inverse,
                   brightness=brightness, max_extrapolation=settings.max_extrapolation,
-                  max_gap=settings.max_gap)
+                  max_gap=settings.max_gap, rates=settings.rates, differential_window=settings.differential_window)
     if len(order) <= 1:
         return PhaseRefPlan("single", reason="one reference source", **common)
     if settings.strategy != "auto":
@@ -213,7 +261,9 @@ def resolve_plan(settings: PhaseRefSettings, references: list, receivers: list,
         reason = f"{ranked[0]} is only {ratio:.1f}x brighter than {ranked[1]} (< {settings.brightness_ratio:g})"
     else:
         reason = "brightness of the references unknown"
-    if sampling is not None and sampling > settings.max_gap:
+    # Connected, a receiver takes every reference solution moved to its direction, so it needs no scan of both
+    # references around each of its own: the sampling only matters when the rates extrapolate the phases.
+    if settings.rates == "extrapolate" and sampling is not None and sampling > settings.max_gap:
         return PhaseRefPlan("time", reason=f"{reason}; but the references bracket the receiver scans only "
                                            f"within {sampling / 60:.0f} min (median; max_gap "
                                            f"{settings.max_gap / 60:.0f} min), too sparse to interpolate", **common)
@@ -407,15 +457,182 @@ def _combine(first: dict, second: dict, x: float, kind: str, group, times) -> di
     return out
 
 
-def interpolated_table(first: tuple, second: tuple, x: float, receiver: str, times: np.ndarray,
-                       out_path, max_gap: Optional[float] = None) -> dict:
-    """Write the table ``receiver`` takes between two references, and return a summary of it.
+# ----------------------------------------------------------------------------------------------------------------
+# Connected transfer (rates = "connect")
+# ----------------------------------------------------------------------------------------------------------------
+def connect_phases(solution_times, phases, times) -> tuple:
+    """Phases [rad] at ``times`` connected between solutions, without extrapolating any rate.
+
+    Between two solutions the phase is the argument of their unit phasors weighted linearly in time (the
+    shorter way round); before the first and after the last it is the nearest one. Returns ``(phase, gap)``,
+    ``gap`` [s] the larger of the distances to the solutions used (:func:`bracket_gaps` inside, the distance to
+    the end solution outside); both are NaN/inf without solutions.
+    """
+    solution_times = np.asarray(solution_times, dtype=np.float64)
+    phases = np.asarray(phases, dtype=np.float64)
+    times = np.asarray(times, dtype=np.float64)
+    if not solution_times.size:
+        return np.full(times.shape, np.nan), np.full(times.shape, np.inf)
+    order = np.argsort(solution_times, kind="stable")
+    solution_times, phases = solution_times[order], phases[order]
+    last = solution_times.size - 1
+    i1 = np.clip(np.searchsorted(solution_times, times, side="left"), 0, last)
+    i0 = np.clip(np.searchsorted(solution_times, times, side="right") - 1, 0, last)
+    span = solution_times[i1] - solution_times[i0]
+    weight = np.where(span > 0, np.clip((times - solution_times[i0]) / np.where(span > 0, span, 1.0), 0, 1), 0.0)
+    phase = np.angle((1.0 - weight) * np.exp(1j * phases[i0]) + weight * np.exp(1j * phases[i1]))
+    gap = np.maximum(np.abs(times - solution_times[i0]), np.abs(solution_times[i1] - times))
+    return phase, gap
+
+
+def unwrap_robust(times, phases, nback: int = 3) -> np.ndarray:
+    """A slowly varying phase [rad] made continuous in time, robust to isolated noisy points.
+
+    Each point (in time order) goes to the branch nearest the median of the ``nback`` unwrapped points before
+    it, where ``numpy.unwrap`` would follow every point, an outlier included, and shift the rest by a turn.
+    """
+    times = np.asarray(times, dtype=np.float64)
+    order = np.argsort(times, kind="stable")
+    out = np.asarray(phases, dtype=np.float64)[order].copy()
+    for index in range(1, out.size):
+        reference = np.median(out[max(0, index - nback):index])
+        out[index] += TWO_PI * np.round((reference - out[index]) / TWO_PI)
+    result = np.empty_like(out)
+    result[order] = out
+    return result
+
+
+def running_mean(times, values, window: float) -> np.ndarray:
+    """Mean of ``values`` within +-``window``/2 of each time (``window`` <= 0: unchanged)."""
+    times = np.asarray(times, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64)
+    if window <= 0 or values.size < 2:
+        return values.copy()
+    order = np.argsort(times, kind="stable")
+    t, v = times[order], values[order]
+    cumulative = np.concatenate([[0.0], np.cumsum(v)])
+    lo = np.searchsorted(t, t - window / 2.0, side="left")
+    hi = np.searchsorted(t, t + window / 2.0, side="right")
+    out = np.empty_like(v)
+    out[order] = (cumulative[hi] - cumulative[lo]) / (hi - lo)
+    return out
+
+
+def reference_solutions(table, field_ids, antenna: int, spw: int, hand: int) -> tuple:
+    """``(time, phase)`` of the unflagged fringe solutions of ``field_ids`` for one antenna, spw and hand, in time
+    order (the rows of several fields pooled)."""
+    column = 4 * hand
+    rows = np.flatnonzero((table.antenna1 == antenna) & (table.spw_id == spw)
+                          & np.isin(table.field_id, list(field_ids)) & ~table.flag[:, 0, column])
+    rows = rows[np.argsort(table.time[rows], kind="stable")]
+    return table.time[rows].astype(np.float64), np.real(table.param[rows, 0, column]).astype(np.float64)
+
+
+def differential_phase(first: tuple, second: tuple, max_gap: Optional[float], window: float) -> Optional[tuple]:
+    """The phase difference ``second - first`` of two references, continuous in time.
+
+    It is measured at every solution of either, the other one connected to that time when it has solutions
+    within ``max_gap`` on both sides (:func:`connect_phases`); unwrapped across the whole observation
+    (:func:`unwrap_robust`), put on the branch whose median lies in (-pi, pi] and smoothed over ``window``
+    seconds (:func:`running_mean`). Returns ``(times, difference)`` sorted in time, or None with fewer than two
+    samples.
+    """
+    (ta, pa), (tb, pb) = first, second
+    if ta.size == 0 or tb.size == 0:
+        return None
+    limit = np.inf if max_gap is None else float(max_gap)
+    pa_at_b, gap_b = connect_phases(ta, pa, tb)
+    pb_at_a, gap_a = connect_phases(tb, pb, ta)
+    times = np.concatenate([ta, tb])
+    raw = np.concatenate([pb_at_a - pa, pb - pa_at_b])
+    keep = np.concatenate([gap_a, gap_b]) <= limit
+    if keep.sum() < 2:
+        return None
+    times, raw = times[keep], raw[keep]
+    order = np.argsort(times, kind="stable")
+    times, raw = times[order], np.angle(np.exp(1j * raw[order]))
+    unwrapped = unwrap_robust(times, raw)
+    unwrapped -= TWO_PI * np.round(np.median(unwrapped) / TWO_PI)
+    return times, running_mean(times, unwrapped, window)
+
+
+def connected_receiver_phase(first: tuple, second: Optional[tuple], x: float, times, max_gap: Optional[float],
+                             window: float) -> np.ndarray:
+    """A receiver's phase [rad] at ``times`` from the solutions ``(time, phase)`` of one or two references.
+
+    With one, the phase is connected through its solutions. With two, each solution of either is moved to the
+    receiver's direction with the smoothed difference ``d`` (:func:`differential_phase`): ``a + x d`` for the
+    first, ``b - (1 - x) d`` for the second; the phase is connected through all of them. A reference without
+    solutions leaves the other; without both the difference, each keeps its own solutions (x clipped). NaN
+    where there is nothing.
+    """
+    times = np.asarray(times, dtype=np.float64)
+    if second is None or second[0].size == 0:
+        return connect_phases(*first, times)[0]
+    if first[0].size == 0:
+        return connect_phases(*second, times)[0]
+    delta = differential_phase(first, second, max_gap, window)
+    if delta is None:
+        nearer = first if x <= 0.5 else second
+        return connect_phases(*nearer, times)[0]
+    dt, dd = delta
+    moved_t = np.concatenate([first[0], second[0]])
+    moved_p = np.concatenate([first[1] + x * np.interp(first[0], dt, dd),
+                              second[1] - (1.0 - x) * np.interp(second[0], dt, dd)])
+    return connect_phases(moved_t, moved_p, times)[0]
+
+
+def connection_rates(phase, times, group, f_ref, max_gap: float = 3 * DERIVED_CADENCE) -> np.ndarray:
+    """The rate [s/s] of a derived table's rows: the slope of the connected phase between them, so that applying
+    the rows with CASA's rate-aware interpolation reproduces the connected phase. Zero for a lone row."""
+    rates = np.zeros(np.shape(phase))
+    order = np.lexsort((times, group))
+    breaks = (np.diff(group[order]) != 0) | (np.diff(times[order]) > max_gap)
+    for rows in np.split(order, np.flatnonzero(breaks) + 1):
+        if rows.size < 2 or not np.all(np.isfinite(phase[rows])):
+            continue
+        slope = np.gradient(np.unwrap(phase[rows]), times[rows])
+        rates[rows] = slope / (TWO_PI * f_ref[rows])
+    return rates
+
+
+def _connected_fringe(ta, tb, ids_a, ids_b, x: Optional[float], antenna, spw, t, out: dict, max_gap, window) -> dict:
+    """Replace the phases and rates of ``out`` (from :func:`_combine` or :func:`_evaluate`) by the connected ones.
+
+    ``tb``/``ids_b`` None: one reference (the fields ``ids_a`` pooled). The delay and dispersive terms stay the
+    linear time interpolation of ``out``; a point keeps its flag.
+    """
+    phase = np.array(out["phase"], dtype=np.float64)
+    group = antenna * (int(spw.max(initial=0)) + 1) + spw
+    f_ref = ta.spw_chan_freq[spw, ta.spw_chan_freq.shape[1] // 2].astype(np.float64)
+    for key in np.unique(group):
+        points = np.flatnonzero(group == key)
+        ant, sp = int(antenna[points[0]]), int(spw[points[0]])
+        for hand in range(2):
+            first = reference_solutions(ta, ids_a, ant, sp, hand)
+            second = None if tb is None else reference_solutions(tb, ids_b, ant, sp, hand)
+            value = connected_receiver_phase(first, second, 0.0 if x is None else x, t[points], max_gap, window)
+            usable = np.isfinite(value)
+            phase[points[usable], hand] = value[usable]
+    rates = np.zeros_like(phase)
+    for hand in range(2):
+        rates[:, hand] = connection_rates(phase[:, hand], t, group, f_ref)
+    out = dict(out)
+    out["phase"], out["rate"] = phase, rates
+    return out
+
+
+def interpolated_table(first: tuple, second: Optional[tuple], x: float, receiver: str, times: np.ndarray,
+                       out_path, max_gap: Optional[float] = None, rates: str = "connect",
+                       window: float = PhaseRefSettings.differential_window) -> dict:
+    """Write the table ``receiver`` takes between two references (or from one), and return a summary of it.
 
     Parameters
     ----------
     first, second : tuple
         ``(table path, field name)`` of the solutions of each reference (the same table for a fringe fit
-        solved on both, two tables for two self-calibrations).
+        solved on both, two tables for two self-calibrations). ``second`` None: the receiver takes ``first``
+        alone, whose field name may list several fields (comma-separated) pooled in time - a fringe table only.
     x : float
         Weight of ``second`` (0 = only ``first``; outside [0, 1] extrapolates the phases).
     receiver : str
@@ -425,36 +642,53 @@ def interpolated_table(first: tuple, second: tuple, x: float, receiver: str, tim
     out_path : path
         The table to write; it is a copy of ``first`` (keywords, subtables, column layout) with new rows.
     max_gap : float, optional
-        A time either reference has no solution within this many seconds of, before and after
-        (:func:`bracket_gaps`), takes the time interpolation instead: of both references' solutions together
-        when they are one table (what the ``time`` strategy applies), of the reference observed closer in time
-        otherwise.
+        ``rates="connect"``, fringe tables: the furthest a reference is connected in time to meet a solution of
+        the other (:func:`differential_phase`). Otherwise: a time either reference has no solution within this
+        many seconds of, before and after (:func:`bracket_gaps`), takes the time interpolation instead: of
+        both references' solutions together when they are one table (what the ``time`` strategy applies), of
+        the reference observed closer in time otherwise.
+    rates : {"connect", "extrapolate"}
+        How the fringe phases reach the receiver (module docstring); gain tables are combined alike either way.
+    window : float
+        ``rates="connect"``: smoothing of the phase difference of the references [s].
 
     Returns
     -------
     dict
         ``rows``, ``flagged`` (fraction of rows neither reference could give), ``one_sided`` (fraction only
-        one could), ``time_interpolated`` (fraction beyond ``max_gap``) and ``kind``.
+        one could), ``time_interpolated`` (fraction beyond ``max_gap``), ``rates`` and ``kind``.
     """
     import casatools
     from .solvers.apply import load_caltable
+    if rates not in RATE_MODES:
+        raise ValueError(f"rates must be one of {RATE_MODES}, got {rates!r}")
+    single = second is None
     tables = {}
-    for path, _ in (first, second):
+    for path, _ in ((first,) if single else (first, second)):
         if path not in tables:
             tables[path] = load_caltable(path)
-    ta, tb_ = tables[first[0]], tables[second[0]]
+    ta = tables[first[0]]
+    tb_ = ta if single else tables[second[0]]
     if ta.kind != tb_.kind:
         raise ValueError(f"cannot interpolate a {ta.kind} table with a {tb_.kind} one")
     if ta.kind not in ("Fringe Jones", "G Jones", "T Jones") or ta.nchan_t != 1:
         raise ValueError(f"{ta.path}: only Fringe Jones and channel-less G/T Jones tables can be interpolated")
+    if single and ta.kind != "Fringe Jones":
+        raise ValueError(f"{ta.path}: a table from one reference is derived for fringe tables only")
     if list(ta.antenna_names) != list(tb_.antenna_names):
         raise ValueError("the two tables have different antennas")
     names_a, names_b = [str(n) for n in ta.field_names], [str(n) for n in tb_.field_names]
-    if first[1] not in names_a or second[1] not in names_b or receiver not in names_a:
-        raise ValueError(f"field {first[1]!r}, {second[1]!r} or {receiver!r} missing from the tables' FIELD")
-    id_a, id_b, id_out = names_a.index(first[1]), names_b.index(second[1]), names_a.index(receiver)
-    rows_a = ta.field_id == id_a
-    rows_b = tb_.field_id == id_b
+    wanted_a = [name.strip() for name in str(first[1]).split(",") if name.strip()]
+    wanted_b = [] if single else [str(second[1])]
+    if any(name not in names_a for name in wanted_a) or any(name not in names_b for name in wanted_b) \
+            or receiver not in names_a:
+        raise ValueError(f"field {first[1]!r}, {None if single else second[1]!r} or {receiver!r} missing from "
+                         "the tables' FIELD")
+    ids_a = [names_a.index(name) for name in wanted_a]
+    ids_b = [names_b.index(name) for name in wanted_b]
+    id_out = names_a.index(receiver)
+    rows_a = np.isin(ta.field_id, ids_a)
+    rows_b = np.isin(tb_.field_id, ids_b)
     antennas = np.union1d(ta.antenna1[rows_a], tb_.antenna1[rows_b])
     spws = np.union1d(ta.spw_id[rows_a], tb_.spw_id[rows_b])
     antennas, spws = antennas[antennas >= 0], spws[spws >= 0]
@@ -462,16 +696,20 @@ def interpolated_table(first: tuple, second: tuple, x: float, receiver: str, tim
     grid_a, grid_s, grid_t = np.meshgrid(antennas, spws, times, indexing="ij")
     antenna, spw, t = grid_a.ravel(), grid_s.ravel(), grid_t.ravel()
     group = antenna * (int(spws.max(initial=0)) + 1) + spw
-    va = _evaluate(ta, [id_a], antenna, t, spw)
-    vb = _evaluate(tb_, [id_b], antenna, t, spw)
-    out = _combine(va, vb, x, ta.kind, group, t)
+    va = _evaluate(ta, ids_a, antenna, t, spw)
+    vb = va if single else _evaluate(tb_, ids_b, antenna, t, spw)
+    out = {key: np.array(value) for key, value in va.items()} if single else _combine(va, vb, x, ta.kind, group, t)
+    connected = ta.kind == "Fringe Jones" and rates == "connect"
+    if connected:
+        out = _connected_fringe(ta, None if single else tb_, ids_a, None if single else ids_b,
+                                None if single else x, antenna, spw, t, out, max_gap, window)
     sparse = np.zeros(t.shape, dtype=bool)
-    if max_gap is not None:
+    if max_gap is not None and not connected and not single:
         gap_a, gap_b = bracket_gaps(ta.time[rows_a], t), bracket_gaps(tb_.time[rows_b], t)
         sparse = (gap_a > max_gap) | (gap_b > max_gap)
         if sparse.any():
             if first[0] == second[0]:
-                fallback = _evaluate(ta, [id_a, id_b], antenna[sparse], t[sparse], spw[sparse])
+                fallback = _evaluate(ta, ids_a + ids_b, antenna[sparse], t[sparse], spw[sparse])
             else:
                 closer = (gap_b < gap_a)[sparse][:, None]
                 fallback = {key: np.where(closer, vb[key][sparse], va[key][sparse]) for key in va}
@@ -534,14 +772,21 @@ def interpolated_table(first: tuple, second: tuple, x: float, receiver: str, tim
         handle.putcol("FLAG", flags.transpose(2, 1, 0))
     finally:
         handle.close()
-    one_sided = float(np.mean((va["flag"] ^ vb["flag"]))) if nrow else 0.0
+    one_sided = float(np.mean((va["flag"] ^ vb["flag"]))) if nrow and not single else 0.0
     summary = {"rows": int(nrow), "kind": ta.kind, "flagged": float(np.mean(flag)) if nrow else 0.0,
-               "one_sided": one_sided, "time_interpolated": float(np.mean(sparse)) if nrow else 0.0}
-    logger.info("phaseref: {} -> {} ({} rows, x = {:.3f} between {} and {}; {:.0%} beyond max_gap, so time "
-                "interpolated; {:.0%} from one reference only, {:.0%} from none)",
-                Path(first[0]).name if first[0] == second[0] else f"{Path(first[0]).name} + {Path(second[0]).name}",
-                receiver, nrow, x, first[1], second[1], summary["time_interpolated"], summary["one_sided"],
-                summary["flagged"])
+               "one_sided": one_sided, "time_interpolated": float(np.mean(sparse)) if nrow else 0.0,
+               "rates": rates if ta.kind == "Fringe Jones" else ""}
+    if single:
+        logger.info("phaseref: {} -> {} ({} rows, phases of {} {}; {:.0%} without solutions)", Path(first[0]).name,
+                    receiver, nrow, first[1], "connected" if connected else "rate-extrapolated", summary["flagged"])
+    else:
+        logger.info("phaseref: {} -> {} ({} rows, x = {:.3f} between {} and {}, {}; {:.0%} beyond max_gap, so "
+                    "time interpolated; {:.0%} from one reference only, {:.0%} from none)",
+                    Path(first[0]).name if first[0] == second[0]
+                    else f"{Path(first[0]).name} + {Path(second[0]).name}",
+                    receiver, nrow, x, first[1], second[1],
+                    "connected" if connected else ("rate-extrapolated" if ta.kind == "Fringe Jones" else "gains"),
+                    summary["time_interpolated"], summary["one_sided"], summary["flagged"])
     return summary
 
 
@@ -555,47 +800,100 @@ def _signature(paths, extra) -> str:
     return hashlib.md5(json.dumps(payload, default=str).encode()).hexdigest()
 
 
-def _derive_cached(sources: tuple, x: float, receiver: str, times: np.ndarray, out_path: Path,
-                   max_gap: Optional[float] = None) -> bool:
-    """Build a derived table unless the one on disk was made from exactly these inputs; True when usable."""
+def _derive_cached(sources: tuple, x: Optional[float], receiver: str, times: np.ndarray, out_path: Path,
+                   max_gap: Optional[float] = None, rates: str = "connect",
+                   window: float = PhaseRefSettings.differential_window) -> bool:
+    """Build a derived table unless the one on disk was made from exactly these inputs; True when usable.
+
+    ``sources`` holds one ``(path, fields)`` (a receiver taking one reference, or several pooled) or two
+    (interpolated between them with weight ``x``).
+    """
     stamp = out_path.with_name(out_path.name + ".json")
     signature = _signature(sorted({path for path, _ in sources}),
-                           [sources, round(x, 9), receiver, times.size, float(times[0]), float(times[-1]), max_gap])
+                           [sources, None if x is None else round(x, 9), receiver, times.size, float(times[0]),
+                            float(times[-1]), max_gap, rates, window])
     if out_path.is_dir() and stamp.is_file() and json.loads(stamp.read_text()).get("signature") == signature:
         return True
+    second = sources[1] if len(sources) > 1 else None
     try:
-        summary = interpolated_table(sources[0], sources[1], x, receiver, times, out_path, max_gap=max_gap)
+        summary = interpolated_table(sources[0], second, 0.0 if x is None else x, receiver, times, out_path,
+                                     max_gap=max_gap, rates=rates, window=window)
     except Exception as exc:  # noqa: BLE001 - the receiver keeps the tables it had
-        logger.warning("phaseref: could not interpolate {} to {} ({}); it keeps the time-interpolated "
-                       "solutions", ", ".join(f"{Path(p).name}[{f}]" for p, f in sources), receiver, exc)
+        logger.warning("phaseref: could not derive {} for {} ({}); it keeps the solutions as solved",
+                       ", ".join(f"{Path(p).name}[{f}]" for p, f in sources), receiver, exc)
         return False
-    stamp.write_text(json.dumps({"signature": signature, "x": x, "sources": sources, "summary": summary},
-                                indent=1))
+    stamp.write_text(json.dumps({"signature": signature, "x": x, "sources": sources, "rates": rates,
+                                 "summary": summary}, indent=1))
     return True
 
 
-def _without(apply_to: str, every: list, dropped: str) -> str:
-    """``apply_to`` (empty = every field) with ``dropped`` removed."""
+def _without(apply_to: str, every: list, dropped) -> str:
+    """``apply_to`` (empty = every field) with ``dropped`` (a name or a collection of names) removed."""
+    dropped = {dropped} if isinstance(dropped, str) else set(dropped)
     names = [name for name in (apply_to.split(",") if apply_to else every) if name]
-    return ",".join(name for name in names if name != dropped)
+    return ",".join(name for name in names if name not in dropped)
+
+
+def _applies_to(table: CalTable, name: str) -> bool:
+    return not table.apply_to or name in table.apply_to.split(",")
+
+
+def _solved_fields(path: str) -> tuple:
+    """``(kind, names of the fields with solutions)`` of a calibration table."""
+    from .solvers.apply import load_caltable
+    table = load_caltable(path)
+    names = [str(name) for name in table.field_names]
+    used = {int(f) for f in np.unique(table.field_id) if 0 <= int(f) < len(names)}
+    return table.kind, [names[f] for f in sorted(used)]
+
+
+def _transfer_tables(chain: list, refs: set) -> list:
+    """The fringe tables of ``chain`` that carry the phase reference: solved on references only (``gainfield``)."""
+    found = []
+    for table in chain:
+        solved = {name.strip() for name in table.gainfield.split(",") if name.strip()}
+        if not solved or not solved <= refs:
+            continue
+        try:
+            kind, fields = _solved_fields(table.path)
+        except Exception as exc:  # noqa: BLE001 - a table that cannot be read stays as it is
+            logger.warning("phaseref: cannot read {} ({}); it is applied as solved", table.path, exc)
+            continue
+        if kind == "Fringe Jones":
+            found.append((table, solved, fields))
+    return found
 
 
 def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
-    """The apply chain with the receivers' solutions interpolated between two references (``interpolate``).
+    """The apply chain with the phase-reference transfer resolved: what every field takes from the references.
 
-    Two kinds of tables are interpolated: a table solved on several references (a fringe fit: its
-    ``gainfield`` names them) and the per-reference self-calibration tables (``selfcal_<source>``,
-    ``selfamp_<source>``, ``selfphase_<source>``, ``joint_<source>``), paired by kind. For every receiver a derived table
-    (:func:`interpolated_table`) is appended with ``apply_to`` that receiver, and the receiver is removed from
-    the ``apply_to`` of the tables it replaces. Any other strategy returns ``tables`` unchanged, and so does a
-    receiver whose derived table could not be made.
+    ``rates = "connect"`` (default, see the module docstring):
+
+    * a field with fringe solutions of its own in a table that carries the phase reference (solved on the
+      references: a fringe fit) takes only those: an entry ``<cal_type>@<field>`` applied to it alone;
+    * every receiver without solutions of its own takes a derived table (:func:`interpolated_table`) with the
+      phases connected: ``interpolate`` between the two references nearest to it on the sky, any other
+      strategy from the references the table was solved on, pooled in time;
+    * the table as solved keeps the fields left (none: it leaves the chain).
+
+    ``interpolate`` also pairs the per-reference self-calibration tables (``selfcal_<source>``,
+    ``selfamp_<source>``, ``selfphase_<source>``, ``joint_<source>``) by kind into a derived table per
+    receiver, whatever ``rates`` says. With ``rates = "extrapolate"`` only ``interpolate`` changes the chain
+    (its receivers' derived tables); any other strategy returns ``tables`` unchanged, as does a receiver whose
+    derived table could not be made.
     """
-    if plan.strategy != "interpolate" or metadata is None or len(plan.references) < 2:
+    connect = getattr(plan, "rates", "connect") == "connect"
+    if metadata is None or not plan.references:
+        return list(tables)
+    interpolate = plan.strategy == "interpolate" and len(plan.references) >= 2
+    if not connect and not interpolate:
         return list(tables)
     coords = dict(getattr(metadata, "source_coords", {}) or {})
     every = list(getattr(metadata, "source_names", []) or [])
     refs = set(plan.references)
     out_dir = Path(out_dir)
+    window = float(getattr(plan, "differential_window", PhaseRefSettings.differential_window))
+    rates = "connect" if connect else "extrapolate"
     chain = [replace(table) for table in tables]
     added: list = []
     per_kind: dict = {}
@@ -604,40 +902,81 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
             source = table.cal_type[len(kind) + 1:] if table.cal_type.startswith(f"{kind}_") else ""
             if source in refs and table.gainfield == source:
                 per_kind.setdefault(kind, {})[source] = table
+    transfer = _transfer_tables(chain, refs) if connect else []
+    own: dict = {}
+    for table, _, fields in transfer:
+        mine = [name for name in fields if name in every and _applies_to(table, name)]
+        for name in mine:
+            added.append(CalTable(cal_type=f"{table.cal_type}@{name}", path=table.path, field=name, gainfield=name,
+                                  interp=table.interp, spwmap=list(table.spwmap), step=table.step,
+                                  calwt=table.calwt, apply_to=name))
+        own[id(table)] = set(mine)
+    if own:
+        logger.info("phaseref: fields with fringe solutions of their own take only those ({})",
+                    "; ".join(f"{t.cal_type}: {', '.join(sorted(own[id(t)]))}" for t, _, _ in transfer
+                              if own.get(id(t))))
+    replaced: dict = {id(table): set(names) for table, names in ((t, own.get(id(t), set())) for t, _, _ in transfer)}
     for receiver in plan.receivers:
         if receiver not in every:
-            continue
-        try:
-            a, b, x, offset = interpolation_pair(plan.references, coords, receiver, plan.max_extrapolation)
-        except ValueError as exc:
-            logger.warning("phaseref: {}", exc)
             continue
         times = receiver_times(metadata.scans, receiver)
         if not times.size:
             continue
-        logger.info("phaseref: {} at x = {:.3f} between {} and {} ({:.2f} deg off their line)", receiver, x, a,
-                    b, offset)
-        for table in chain:
-            solved = {name.strip() for name in table.gainfield.split(",") if name.strip()}
-            if not ({a, b} <= solved and solved <= refs):
+        if interpolate:
+            try:
+                a, b, x, offset = interpolation_pair(plan.references, coords, receiver, plan.max_extrapolation)
+            except ValueError as exc:
+                logger.warning("phaseref: {}", exc)
                 continue
-            if table.apply_to and receiver not in table.apply_to.split(","):
+            logger.info("phaseref: {} at x = {:.3f} between {} and {} ({:.2f} deg off their line)", receiver, x,
+                        a, b, offset)
+            for table in chain:
+                solved = {name.strip() for name in table.gainfield.split(",") if name.strip()}
+                if not ({a, b} <= solved and solved <= refs) or not _applies_to(table, receiver):
+                    continue
+                if receiver in replaced.get(id(table), set()):
+                    continue                                        # it has solutions of its own
+                path = out_dir / f"{Path(table.path).name}.{receiver}"
+                if _derive_cached(((table.path, a), (table.path, b)), x, receiver, times, path, plan.max_gap,
+                                  rates, window):
+                    replaced.setdefault(id(table), set()).add(receiver)
+                    added.append(CalTable(cal_type=f"{table.cal_type}>{receiver}", path=str(path), field=f"{a},{b}",
+                                          gainfield=receiver, interp=table.interp, spwmap=list(table.spwmap),
+                                          step=table.step, calwt=table.calwt, apply_to=receiver))
+            for kind, by_source in per_kind.items():
+                if a not in by_source or b not in by_source:
+                    continue
+                ta, tb_ = by_source[a], by_source[b]
+                path = out_dir / f"{kind}.{a}+{b}.{receiver}"
+                if _derive_cached(((ta.path, a), (tb_.path, b)), x, receiver, times, path, plan.max_gap, rates,
+                                  window):
+                    for table in (ta, tb_):
+                        table.apply_to = _without(table.apply_to, every, receiver)
+                    added.append(CalTable(cal_type=f"{kind}>{receiver}", path=str(path), field=f"{a},{b}",
+                                          gainfield=receiver, interp="linear", step=ta.step, calwt=ta.calwt,
+                                          apply_to=receiver))
+            continue
+        for table, solved, fields in transfer:
+            if not _applies_to(table, receiver) or receiver in replaced.get(id(table), set()):
+                continue
+            pooled = [name for name in plan.references if name in solved and name in fields]
+            if not pooled:
                 continue
             path = out_dir / f"{Path(table.path).name}.{receiver}"
-            if _derive_cached(((table.path, a), (table.path, b)), x, receiver, times, path, plan.max_gap):
-                table.apply_to = _without(table.apply_to, every, receiver)
-                added.append(CalTable(cal_type=f"{table.cal_type}>{receiver}", path=str(path), field=f"{a},{b}",
-                                      gainfield=receiver, interp=table.interp, spwmap=list(table.spwmap),
-                                      step=table.step, calwt=table.calwt, apply_to=receiver))
-        for kind, by_source in per_kind.items():
-            if a not in by_source or b not in by_source:
-                continue
-            ta, tb_ = by_source[a], by_source[b]
-            path = out_dir / f"{kind}.{a}+{b}.{receiver}"
-            if _derive_cached(((ta.path, a), (tb_.path, b)), x, receiver, times, path, plan.max_gap):
-                for table in (ta, tb_):
-                    table.apply_to = _without(table.apply_to, every, receiver)
-                added.append(CalTable(cal_type=f"{kind}>{receiver}", path=str(path), field=f"{a},{b}",
-                                      gainfield=receiver, interp="linear", step=ta.step, calwt=ta.calwt,
+            if _derive_cached(((table.path, ",".join(pooled)),), None, receiver, times, path, plan.max_gap, rates,
+                              window):
+                replaced.setdefault(id(table), set()).add(receiver)
+                added.append(CalTable(cal_type=f"{table.cal_type}>{receiver}", path=str(path),
+                                      field=",".join(pooled), gainfield=receiver, interp=table.interp,
+                                      spwmap=list(table.spwmap), step=table.step, calwt=table.calwt,
                                       apply_to=receiver))
-    return chain + added
+    kept = []
+    for table in chain:
+        gone = replaced.get(id(table), set())
+        if gone:
+            remaining = _without(table.apply_to, every, gone)
+            if not remaining:
+                continue                                            # every field it reached takes another table
+            table.apply_to = remaining
+        kept.append(table)
+    return kept + added

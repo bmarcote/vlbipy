@@ -31,7 +31,10 @@ strategy = "auto"           # auto|single|sequential|interpolate|time (how refer
 order = []                  # sequential: reference-source preference order
 brightness_ratio = 3.0      # auto: sequential only when a reference is this much brighter than the next
 max_extrapolation = 1.0     # interpolate: fraction of a calibrator separation a receiver may extrapolate
-max_gap = 600.0             # seconds; a larger reference gap around a scan counts as unobserved
+max_gap = 600.0             # seconds; furthest a reference is carried in time to meet the other one
+rates = "connect"           # connect: rates correct their own scan, phases connected between scans (receivers);
+                            # extrapolate: CASA's rate-aware interpolation everywhere
+differential_window = 1200.0  # interpolate + connect: smoothing of the references' phase difference (s)
 
 [import]
 scan_gap = 15                # seconds; gap defining a new scan boundary
@@ -322,8 +325,13 @@ time_amplitude = "scan"      # amplitude self-cal interval for the time dependen
 time_amplitude_min_improvement = 0.01   # ... kept only when the model fit improves by this fraction
 structure_components = 3     # after each session, fit up to this many Gaussians (default 3) to measure the
                              # structure (the model pass decides on it); 0 = do not measure
-model_components = 1         # components of the model the calibrators are self-calibrated against (the model
-                             # pass raises it to [calibration.model_mbd].components)
+model_components = 5         # most components of the model the calibrators are self-calibrated against; each
+                             # one past the first only when the data ask for it ([imaging].component_sigma and
+                             # component_improvement)
+check_refine = true          # phase-self-calibrate a check source detected at check_min_snr and apply its
+                             # phases to the targets (its own images stay phase-referenced: the check)
+check_min_snr = 20.0         # peak / thermal noise of the check source's phase-referenced robust-0 image
+check_solint = "30min"       # solution interval of the check source's phase self-calibration
 time_amplitude_transfer = false   # also apply a phase calibrator's time curve to its targets/check sources (off:
                                   # solved against its own model it carries some of its structure; on EB104G it
                                   # made the check source worse)
@@ -336,7 +344,8 @@ LBA = ["Hh"]
 
 [imaging]
 method = "modelfit"
-max_components = 1
+max_components = 5           # each component past the first only when the residual peaks at component_sigma x rms
+                             # and the reduced chi-squared drops by component_improvement
 component_sigma = 5.0
 component_improvement = 0.01
 epoch_workers = "auto"
@@ -374,7 +383,7 @@ model = true                 # add the small model's predictions to the reports 
 
 [export]
 split_per_source = true
-export_uvfits = true
+export_uvfits = false        # true: also write a UVFITS copy of every split measurement set
 time_average = "10s"         # time averaging of the per-source split / UVFITS; empty = none
 channel_average = -1         # calibrators and check sources: -1 = one channel per subband; N = average
                              # N channels (a subband with fewer is left as is); 1 = keep all

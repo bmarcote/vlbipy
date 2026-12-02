@@ -177,3 +177,37 @@ def test_selfcal_amplitudes_are_per_station_and_subband(tmp_path, monkeypatch):
     obs.config = {"selfcal": {"bayes_if_sigma": 0}}
     SelfcalNamespace(obs).calibrator("FF")
     assert seen[-1]["bayes_if_sigma"] is None
+
+
+def _with_check_source(obs):
+    obs.sources.check_sources = [SimpleNamespace(name="CHK")]
+    obs.calibrate = SimpleNamespace(apply=lambda **kw: None)
+    obs._state.mark_failed = lambda *a, **kw: None
+    return obs
+
+
+@pytest.mark.parametrize("snr, used", [(45.0, True), (8.0, False)])
+def test_a_bright_check_source_refines_the_targets_only(tmp_path, monkeypatch, snr, used):
+    """Its self-calibrated phases go to the targets; its own images stay phase-referenced (not applied to it)."""
+    calls = {}
+
+    def refine(split, parent, prefix, **kwargs):
+        calls.update(kwargs, split=split)
+        table = tmp_path / f"{prefix}.check.phase"
+        if snr >= kwargs["min_snr"]:
+            table.mkdir(parents=True)
+        return {"snr": snr, "used": snr >= kwargs["min_snr"], "table": str(table), "solint": kwargs["solint"]}
+
+    monkeypatch.setattr(difmap, "refine_from_check_source", refine)
+    obs = _with_check_source(_obs(tmp_path))
+    reports = SelfcalNamespace(obs)._refine_from_check_sources(set(FIELDS))
+    assert reports["CHK"]["snr"] == snr and calls["split"] == "CHK.ms"
+    assert (calls["min_snr"], calls["solint"], calls["max_components"]) == (20.0, "30min", 5)
+    assert _chain(obs) == ({"selfphase_CHK": ("phase", "TGT")} if used else {})
+
+
+def test_check_refine_false_leaves_the_targets_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(difmap, "refine_from_check_source", lambda *a, **k: pytest.fail("must not run"))
+    obs = _with_check_source(_obs(tmp_path))
+    obs.config = {"selfcal": {"check_refine": False}}
+    assert SelfcalNamespace(obs)._refine_from_check_sources(set(FIELDS)) == {} and obs.gaintables == []

@@ -737,6 +737,17 @@ class CalibrateNamespace(Namespace):
             logger.info("source roles: reusing the roles inferred on an earlier run ({})",
                         ", ".join(f"{n} = {r.value}" for n, r in reusable.items()))
             obs.adopt_source_roles(reusable, stored_phaseref, persist=False)
+        elif getattr(obs, "_stale_source_roles", False):
+            # Stored by an earlier version of the inference: infer again from the scan pattern (and the SNR survey
+            # on record, if any) - no new survey - so a run resumed after the first calibration step still gives
+            # every observed source a role (V589A: J1417-5950, a "target" before, is a check source).
+            from ..sources import infer_source_roles as infer
+            declared = {s.name: s.source_type for s in obs.sources}
+            roles, phaseref = infer(obs.metadata, getattr(obs.metadata, "snr_survey", None), declared=declared)
+            reusable = {name: role for name, role in roles.items() if name in missing}
+            if reusable:
+                obs.adopt_source_roles(reusable, phaseref)
+            obs._stale_source_roles = False
         return reusable
 
     def infer_source_roles(self, *, force: bool = False) -> dict:
@@ -1802,20 +1813,19 @@ class CalibrateNamespace(Namespace):
     def transfer_chain(self, tables: Optional[list] = None) -> list[CalTable]:
         """The apply chain with the phase-reference transfer resolved (:func:`vlbipy.phaseref.transfer_chain`).
 
-        With the ``interpolate`` strategy every receiver (target, check source; the phase calibrators with
-        inverse phase referencing) takes tables interpolated between the two reference sources nearest to it,
-        rebuilt whenever a table they come from changed; otherwise this is the chain as solved.
-        ``tables`` replaces the registered chain (``obs.gaintables``) as the input.
+        With ``[phase_referencing] rates = "connect"`` (default) every field with fringe solutions of its own
+        takes only those, and every receiver (target, check source; the phase calibrators with inverse phase
+        referencing) takes a derived table with the phases connected between the references' solutions -
+        interpolated between the two nearest to it with the ``interpolate`` strategy. Derived tables are
+        rebuilt whenever a table they come from changed. With ``rates = "extrapolate"`` only ``interpolate``
+        changes the chain. ``tables`` replaces the registered chain (``obs.gaintables``) as the input.
         """
         from .. import phaseref
         obs = self._obs
         tables = list(obs.gaintables if tables is None else tables)
         if not self._backend.requires_data_files:
             return tables
-        plan = obs.phaseref_plan()
-        if plan.strategy != "interpolate":
-            return tables
-        return phaseref.transfer_chain(tables, plan, obs.metadata,
+        return phaseref.transfer_chain(tables, obs.phaseref_plan(), obs.metadata,
                                        Path(obs.work_dir) / "caltables" / "phaseref")
 
     def write_corrected(self) -> None:
@@ -3655,7 +3665,8 @@ class SelfcalNamespace(Namespace):
             bayes_if_sigma=float(cfg.get("bayes_if_sigma", 0.1) or 0.0) or None,
             time_amplitude=str(cfg.get("time_amplitude", "scan") or ""),
             time_amplitude_min_improvement=float(cfg.get("time_amplitude_min_improvement", 0.01)),
-            model_components=int(kwargs.pop("model_components", cfg.get("model_components", 1)) or 1),
+            model_components=int(kwargs.pop("model_components",
+                                            cfg.get("model_components", difmap.DEFAULT_MAX_COMPONENTS)) or 1),
             structure_components=int(cfg.get("structure_components", 3) or 0),
             **{**_search_settings(img_cfg), **kwargs})
         _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
@@ -3741,8 +3752,10 @@ class SelfcalNamespace(Namespace):
            that already carry those amplitudes; amplitude + phase tables -> itself and the
            sources it serves (targets, check sources; the phase calibrators when inverse),
            never the fringe finders;
-        3. apply the whole chain to every field, flag the targets' outliers (the smart flagger's ``target``
-           pass, when enabled), then re-split every source (and UVFITS) so imaging sees the final calibration.
+        3. check source(s) bright enough: their phases, self-calibrated, go to the targets
+           (:meth:`_refine_from_check_sources`); their own images stay phase-referenced;
+        4. apply the whole chain to every field, flag the targets' outliers (the smart flagger's ``target``
+           pass, when enabled), then re-split every source so imaging sees the final calibration.
 
         Each calibrator is re-calibrated and re-split on its own just before its
         session, so it sees the gains of the ones before it: its table is then a
@@ -3789,6 +3802,8 @@ class SelfcalNamespace(Namespace):
             warnings.warn(f"{self._code}: {name} could not be self-calibrated ({exc}); "
                           "the self-calibration went on without it")
         if results:
+            self._refine_from_check_sources(with_data, force=force)
+        if results:
             # Deferred where the backend can (dask-ms): the target outliers and the split below, and every plot
             # after them, correct DATA as they read it, which costs the same reads as CORRECTED_DATA would.
             # Writing the column cost an EVN experiment 20 min (35 GB read, 23 GB written) that nothing used;
@@ -3802,6 +3817,60 @@ class SelfcalNamespace(Namespace):
                 obs.calibrate.emerlin_check(stage="selfcal")
         return results
 
+
+    def _refine_from_check_sources(self, with_data: set, *, force: bool = False) -> dict:
+        """Self-calibrate the phases of every check source bright enough and give them to the targets.
+
+        A check source is phase-referenced like the targets, so what its phase self-calibration corrects is what
+        the phase referencing left wrong in its direction (:func:`vlbipy.backends.difmap.refine_from_check_source`).
+        Its table (``selfphase_<source>``) is applied to the targets only: the check source's own images stay
+        phase-referenced, the check of the transfer. ``[selfcal].check_refine`` (true), ``check_min_snr`` (20)
+        and ``check_solint`` ("30min"). Returns ``{source: report}``; a failure warns and leaves the targets as
+        they were.
+        """
+        from ..backends import difmap
+        from ..errors import StaleCalibrationError
+        obs = self._obs
+        cfg = self._config()
+        checks = [s.name for s in getattr(obs.sources, "check_sources", []) if s.name in with_data]
+        targets = [s.name for s in obs.sources.targets if s.name in with_data]
+        if not checks or not targets or not cfg.get("check_refine", True):
+            return {}
+        settings = difmap.imaging_settings(obs.config.get("imaging", {}))
+        out_dir = Path(obs.work_dir) / "selfcal"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        reports = {}
+        for name in checks:
+            # Not "selfcal_<source>": that step is held to the self-calibration image policy, and a check source's
+            # images stay phase-referenced (V589A: the policy guard stopped the epoch at selfcal_J1417-5950).
+            step = f"checkcal_{name}"
+            if not obs._state.should_run(step, force=force):
+                continue
+            try:
+                obs.drop_gaintables({step})
+                obs.calibrate.apply(force=True, field=name, defer=True)
+                split = obs.clean.split_ms(name, force=True)
+                report = difmap.refine_from_check_source(
+                    split, str(self._backend.ms_path(self._code)), str(out_dir / f"{self._code}.{name}"),
+                    solint=str(cfg.get("check_solint", "30min")), min_snr=float(cfg.get("check_min_snr", 20.0)),
+                    max_components=settings["max_components"], component_sigma=settings["component_sigma"],
+                    component_improvement=settings["component_improvement"])
+            except StaleCalibrationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the targets keep the phase-referenced calibration
+                obs._state.mark_failed(step, str(exc))
+                warnings.warn(f"{self._code}: could not self-calibrate the check source {name} ({exc}); the targets "
+                              "keep their phase-referenced calibration")
+                continue
+            reports[name] = report
+            if report.get("used") and Path(report["table"]).is_dir():
+                obs.add_gaintable(CalTable(cal_type=f"selfphase_{name}", path=report["table"], field=name,
+                                           gainfield=name, interp="linear", apply_to=",".join(targets), snr=0.0),
+                                  step)
+                logger.info("selfcal[{}]: check source at SNR {:.0f}; its phases ({}) go to {}", name, report["snr"],
+                            report["solint"], ", ".join(targets))
+            obs._state.mark_complete(step, outputs=[t.path for t in obs.gaintables if t.step == step])
+        return reports
 
     def _snapshot_preselfcal(self) -> list[str]:
         """Save every source's radplot data as calibrated before self-calibration (drawn grey under the final
@@ -3869,11 +3938,14 @@ class ExportNamespace(Namespace):
         return self.per_source(sources=names, **kwargs)
 
     def per_source(self, *, force: bool = False, sources: Optional[list] = None,
-                   uvfits: bool = True, **kwargs) -> dict[str, str]:
+                   uvfits: Optional[bool] = None, **kwargs) -> dict[str, str]:
         """Split every source with data into its own measurement set.
 
         The split writes the CORRECTED column into the output DATA column, so
         each file is standalone calibrated data — run this after ``calibrate``.
+        Only measurement sets are written unless ``uvfits`` (default
+        ``[export].export_uvfits``, false) asks for a UVFITS copy of each as well;
+        ``obs.export.uvfits(source)`` writes one on demand.
 
         Returns
         -------
@@ -3902,6 +3974,9 @@ class ExportNamespace(Namespace):
             except Exception as exc:  # noqa: BLE001 - one bad field must not lose the others
                 warnings.anomaly(f"{self._code}: could not split {name}: {exc}")
         logger.info("split: wrote {} of {} per-source measurement set(s)", len(products), len(names))
+        if uvfits is None:
+            export_cfg = obs.config.get("export", {})
+            uvfits = bool(export_cfg.get("export_uvfits", export_cfg.get("exportuvfits", False)))
         if uvfits:
             for name, path in list(products.items()):
                 try:

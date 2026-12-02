@@ -435,13 +435,13 @@ def test_joint_model_settings_overrides(rig):
     assert all(call["amplitude"] is True for call in rig.calls["refine"])
 
 
-def test_target_max_components_stays_one(rig):
-    """The deep joint model gets joint_max_components; the per-source imaging keeps max_components=1."""
+def test_target_max_components_is_the_imaging_default(rig):
+    """The deep joint model gets joint_max_components; the per-source imaging keeps the imaging default."""
     vlbi, _ = make_campaign(rig)
     campaign.combine_epochs(vlbi)
     assert joint_merges(rig)[0]["max_components"] == 10
     for job in rig.calls["image_jobs"][0]:
-        assert job["max_components"] == 1          # imaging default, not the joint one
+        assert job["max_components"] == 5          # imaging default, not the joint one
 
 
 def test_epoch_model_scaled_by_fitted_model_flux(rig):

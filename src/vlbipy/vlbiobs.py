@@ -580,11 +580,17 @@ class VLBIObs:
 
     def _run_steps(self, *, force: bool, scratch: bool, from_step: str, restore_flags: bool = False) -> dict:
         """The steps of :meth:`run`, over the projects still running."""
-        if not scratch:
+        # A plain resume keeps the self-calibration and joint-model tables, so it must match the imaging policy they
+        # were made with before anything changes. A --from-step drops them in prepare_run (they are rebuilt from
+        # pre-selfcal data, which is what the check asks for): checked after it, on what is left.
+        if not scratch and not from_step:
             for observation in self._observations:
                 self._require_imaging_policy(observation)
         for observation in self._observations:
             observation.prepare_run(scratch=scratch, from_step=from_step, restore_flags=restore_flags)
+        if not scratch and from_step:
+            for observation in self._observations:
+                self._require_imaging_policy(observation)
 
         # The sequence follows the reduce-vlbi-data procedure step by step.
         self.import_data(force=force)                                  # steps 1-3

@@ -143,6 +143,42 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - `[sources]` names are checked against the data: a declared name one or two characters off an observed source
   without a role warns as a likely typo (`--phasecal J346-6024` ran with J1346-6024's role inferred).
 
+## Image-quality lessons (V589 target images blurred, 2026-12-02)
+
+- UVFITS export (`solvers/uvfits.py`) groups the spectral windows of a time-baseline group by TIME per baseline
+  (`_time_baseline_groups`), deliberately not as casacore: casacore sorts on TIME_CENTROID, which differs between
+  spws after time averaging (0.3 s median on V589's splits), its groups broke into 1-2 IFs and it copied the IFs
+  after a group's last from the next row - another baseline. 26-28 % of the unflagged samples of every V589 UVFITS
+  belonged to another baseline (+37 % "unflagged" data; CD's flagged LCP looked alive). `casatasks.exportuvfits`
+  does the same on such splits. The split now writes measurement sets only (`[export].export_uvfits = false`).
+- Fringe rates and phase referencing (`phaseref.py`, `[phase_referencing].rates = "connect"`): the sign, scale,
+  reference time and frequency of the rates were right (on a bright fringe finder 3 min apart they predict the
+  phase: 32 -> 19 deg), but an atmospheric rate fitted over a 100-s scan does not predict the phase 3-6 min later
+  at X band: between two scans of a calibrator the phase changed by 46-76 deg rms, 57-74 deg after removing the
+  rate-predicted part, even at fringe SNR > 1000. Rates now correct their own scan (a field with its own fringe
+  solutions takes only those: CASA's gainfield list blended the other calibrator's extrapolated phase into each
+  calibrator's scan ends) and receivers take phases *connected* between scans.
+- `interpolate` picked the branch of the references' phase difference per receiver scan; V589's difference
+  (J1346-6024 - J1355-6326, 3 deg apart) drifted 230-1600 deg over the track, so the branch flipped 2-13 times per
+  antenna: each flip a ~180 deg jump of the target (x = 0.497). Rate-aware, the difference jumped 53-173 deg
+  between scans (unwrappable); connected, 5-44 deg. It is now unwrapped across the track (`unwrap_robust`), smoothed
+  (`differential_window`), and every calibrator solution is moved to the receiver's direction, so every calibrator
+  scan samples the receiver (no `max_gap` fallback to one calibrator for a third of the target scans; A no longer
+  needs the `time` strategy). Target natural-weighted SNR: A 9.7 -> 13.6, B 12.8 -> 20.9, C 3.8 -> 5.7,
+  D 14.2 -> 17.1; check source J1417-5950 (phase-referenced, 0.5 Jy): peak 173 -> 302 mJy/beam, 4.1 -> 2.55 mas.
+- The difference is not a calibrator position error (a 2-parameter geometric fit varied -0.3 to +8.6 mas between
+  epochs, residuals 40-200 deg) and its absolute turn count cannot be fixed from the calibrators (differential
+  group delays 0.06-0.2 ns per scan = several turns). At x ~ 0.5 a wrong turn is a constant ~180 deg per antenna:
+  with two equally valid branch conventions V589A's target SNR was 21.8 or 13.6. A whole-track phase self-cal of
+  the target (one phase per antenna) recovers it (SNR x1.5-2.5; 1.2-1.8 at empty positions, the bias control).
+- Source roles: with targets declared, an undeclared revisited source is a check source (`infer_source_roles`;
+  `.source_roles.json` is versioned, `SOURCE_ROLES_VERSION`). A check source at SNR >= `[selfcal].check_min_snr`
+  is phase-self-calibrated (`check_solint`, 30 min) and its phases go to the targets only
+  (`SelfcalNamespace._refine_from_check_sources`): V589A target SNR 13.6 -> 17.5 with J1417-5950's.
+- Modelfit keeps up to 5 Gaussians by default (`[imaging].max_components`, `[selfcal].model_components`), each one
+  past the first only at 5 sigma and 1 % lower reduced chi-squared: V589's phase calibrators had structure one
+  Gaussian left in residual sidelobes (J1346-6024: reduced chi-squared 24-237, emission 50-60 mas SW).
+
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
 - `vlbipy flag smart-outliers [--field F --column data|corrected --sigma --antenna-sigma --no-phases --dry-run]`,

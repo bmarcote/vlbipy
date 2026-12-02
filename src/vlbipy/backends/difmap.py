@@ -414,6 +414,62 @@ def export_phase_table(obs, path: str, parent_ms: str, since) -> dict:
     return dict(info)
 
 
+def refine_from_check_source(split_ms: str, parent_ms: str, prefix: str, *, solint: str = "30min",
+                             min_snr: float = 20.0, robust: float = 0.0, max_components: int = 5,
+                             component_sigma: float = 5.0, component_improvement: float = 0.01) -> dict:
+    """Phase-self-calibrate a phase-referenced check source bright enough, for its phases to refine the targets'.
+
+    The source is fitted (:func:`fit_starting_model`, then :func:`fit_image_model`) on its phase-referenced data;
+    when the peak of its robust-``robust`` image reaches ``min_snr`` times the thermal noise the weights predict, its
+    phases are self-calibrated
+    once at ``solint`` and the corrections written as a CASA table for ``parent_ms``
+    (``<prefix>.check.phase``). They are what the phase referencing left wrong in its direction, close to the
+    target's: V589A (2026-12-02), J1417-5950's phases at 30 min raised the target's natural-weighted SNR from 13.6
+    to 17.5 (by scan or at 90 min alike). Nothing is imaged here: the check source's images stay
+    phase-referenced.
+
+    Returns
+    -------
+    dict
+        ``snr`` (peak / thermal noise), ``peak``, ``rms``, ``thermal_noise``, ``dynamic_range``, ``used`` (the
+        table was written), ``table``, ``rchisq_before`` /
+        ``rchisq_after`` and ``components`` (also written to ``<prefix>.check.json``).
+    """
+    obs = load(split_ms, robust=robust, average_channels=True)
+    fit_starting_model(obs)
+    obs, model = fit_image_model(obs, max_components=max_components, component_sigma=component_sigma,
+                                 component_improvement=component_improvement)
+    obs.uvweight(robust=float(robust))
+    thermal = float((obs.invert(verbose=False, quiet=False) or {}).get("noise", 0.0))
+    rms = float(obs.noise_stats().get("rms", 0.0))
+    obs.restore(verbose=False)
+    peak = float(np.nanmax(np.asarray(obs.restored_map)[obs.valid_slice]))
+    # Brightness against the noise the weights predict: the rms of a bright phase-referenced source's image is
+    # its phase errors, so peak/rms is a dynamic range (V589A: J1417-5950, 0.3 Jy/beam, read 19.6 and 22.6 in two
+    # passes either side of the cut) and says nothing about whether self-calibration can solve.
+    noise = thermal if thermal > 0 else rms
+    snr = peak / noise if noise > 0 else 0.0
+    report = {"source": obs.source, "split_ms": str(split_ms), "snr": snr, "peak": peak, "rms": rms,
+              "thermal_noise": thermal, "dynamic_range": peak / rms if rms > 0 else 0.0,
+              "min_snr": float(min_snr), "solint": str(solint), "used": False, "table": "",
+              "rchisq_before": float(model["rchisq"]), "components": list(model["components"])}
+    if snr >= float(min_snr):
+        snapshot = obs.gain_snapshot()
+        obs.selfcal(phase=True, solint=solint, verbose=False)
+        after = _checked_modelfit(obs.modelfit(quiet=False, verbose=False))
+        info = export_phase_table(obs, f"{prefix}.check.phase", parent_ms, snapshot)
+        report.update(used=True, table=str(info.get("path", f"{prefix}.check.phase")),
+                      rchisq_after=float(after["rchisq"]))
+        logger.info("difmapy: check source {} detected at SNR {:.0f} (>= {:g}); phases self-calibrated at {}, "
+                    "rchisq {:.4g} -> {:.4g}: they refine the targets", obs.source, snr, min_snr, solint,
+                    report["rchisq_before"], report["rchisq_after"])
+    else:
+        logger.info("difmapy: check source {} at SNR {:.1f} (< {:g}): too faint to refine the targets", obs.source,
+                    snr, min_snr)
+    Path(f"{prefix}.check.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    return report
+
+
 def clean_image(obs, fits_path: str, *, robust: float, niter: int = 4000, gain: float = 0.05,
                 threshold_sigma: float = 3.0, batch: int = 100) -> tuple[object, dict]:
     """CLEAN the current (calibrated) data at one robust value and write a restored FITS image.
@@ -1073,7 +1129,14 @@ def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0
 
 
 #: Revision tag recorded in the image report with the modelfit settings (bump when the defaults change).
-MODELFIT_REVISION = 3
+MODELFIT_REVISION = 4
+
+#: Most Gaussians a source's model takes by default (``[imaging].max_components``, ``[selfcal].model_components``).
+#: Each one past the first is kept only when the data ask for it (:func:`fit_image_model`): a residual peak of
+#: ``component_sigma`` times the rms and a reduced chi-squared ``component_improvement`` lower. One Gaussian left
+#: the structure of V589's phase calibrators (J1346-6024: emission 50-60 mas south-west, reduced chi-squared
+#: 24-237; J1355-6326: a halo the long baselines see 6-20x above the model) in residual sidelobes and rings.
+DEFAULT_MAX_COMPONENTS = 5
 #: Peak memory of one imaging job per map pixel: 3.5 GB measured for an 8192-pixel map (the map, its beam and
 #: the FFT grid, plus the double-precision copies the noise statistics make).
 IMAGE_BYTES_PER_PIXEL = 52
@@ -1086,7 +1149,7 @@ def imaging_settings(img_cfg: dict) -> dict:
     return {"method": str(img_cfg.get("method", "modelfit")).strip().lower(),
             "niter": int(img_cfg.get("niter", 4000)), "gain": float(img_cfg.get("clean_gain", 0.05)),
             "threshold_sigma": float(img_cfg.get("threshold_sigma", 3.0)),
-            "max_components": int(img_cfg.get("max_components", 1)),
+            "max_components": int(img_cfg.get("max_components", DEFAULT_MAX_COMPONENTS)),
             "component_sigma": float(img_cfg.get("component_sigma", 5.0)),
             "component_improvement": float(img_cfg.get("component_improvement", 0.01))}
 

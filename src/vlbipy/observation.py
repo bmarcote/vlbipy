@@ -22,7 +22,7 @@ from .models import CalTable, ObsMetadata
 from .namespaces import (CalibrateNamespace, CleanNamespace, ExportNamespace, FlagNamespace,
                          ImportDataNamespace, PlotNamespace, SelfcalNamespace)
 from .observatories import get_observatory_handler
-from .phaseref import PhaseRefPlan, PhaseRefSettings, median_sampling, resolve_plan
+from .phaseref import TRANSFER_KEYS, PhaseRefPlan, PhaseRefSettings, median_sampling, resolve_plan
 from .sources import SourceSet
 from .state import StepState
 
@@ -36,6 +36,10 @@ CALTABLES_FILENAME = ".caltables.json"
 CAL_SELECTION_FILENAME = ".cal_selection.json"
 #: Source roles inferred from the data, so a resumed run does not survey every source again.
 SOURCE_ROLES_FILENAME = ".source_roles.json"
+#: Revision of the role inference (:func:`vlbipy.sources.infer_source_roles`); roles stored by another one are
+#: inferred again. 2: a revisited source the configuration does not declare is a check source when it names the
+#: targets (it used to become a second target).
+SOURCE_ROLES_VERSION = 2
 #: Cached observation metadata, so reporting works without reopening the data.
 METADATA_FILENAME = ".metadata.json"
 #: File listing the project codes of a run (written by ``VLBIObs``, which owns the name as ``PROJECT_FILENAME``).
@@ -58,8 +62,21 @@ STEP_ORDER = [
 
 #: Steps recorded per source after the split (``selfcal_<source>``, ``joint_<source>``, ``clean_<source>``) and the
 #: products made from them: not in :data:`STEP_ORDER`, but after every step in it.
-PER_SOURCE_STEP_PREFIXES = ("selfcal_", "joint_", "clean_")
+PER_SOURCE_STEP_PREFIXES = ("selfcal_", "joint_", "clean_", "checkcal_")
 PER_SOURCE_STEPS = ("epoch_products", "final_plots")
+
+
+def _transfer_only_change(stored: dict, key: dict) -> Optional[list]:
+    """The transfer settings (:data:`vlbipy.phaseref.TRANSFER_KEYS`) that alone separate a stored phase-referencing
+    decision from ``key``; None when the sources or any other setting changed (the plan is decided again)."""
+    old = stored.get("key") or {}
+    if "plan" not in stored or old.get("references") != key["references"] or old.get("receivers") != key["receivers"]:
+        return None
+    before, after = dict(old.get("settings") or {}), dict(key["settings"])
+    changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+    if not changed or any(name not in TRANSFER_KEYS for name in changed):
+        return None
+    return changed
 
 
 class Observation:
@@ -341,6 +358,19 @@ class Observation:
                     plan = PhaseRefPlan.from_dict(stored["plan"])
                     self._phaseref = (key, plan)
                     return plan
+                kept = _transfer_only_change(stored, key)
+                if kept is not None:
+                    # The strategy says how the references were solved (the fringe fit, the self-calibration): a
+                    # change of how the solutions reach the receivers must not decide it again. V589 (2026-12-02):
+                    # the fringe SNR survey known by then made "auto" pick sequential for two epochs whose fringe
+                    # fits had solved both references on their own.
+                    plan = PhaseRefPlan.from_dict({**stored["plan"], **{k: settings.to_dict()[k]
+                                                                        for k in TRANSFER_KEYS}})
+                    logger.info("phase referencing: {} kept from {} (only {} changed)", plan.strategy, path.name,
+                                ", ".join(kept))
+                    self._phaseref = (key, plan)
+                    path.write_text(json.dumps({"key": key, "plan": plan.to_dict()}, indent=1))
+                    return plan
         needs_brightness = len(references) > 1 and (
             settings.strategy == "auto" or (settings.strategy == "sequential"
                                             and not set(references) <= set(settings.order)))
@@ -421,6 +451,12 @@ class Observation:
             return {}, {}
         try:
             data = json.loads(path.read_text())
+            if data.get("version") != SOURCE_ROLES_VERSION:
+                logger.info("[{}] {} was written by an earlier role inference (version {}, now {}); the source "
+                            "roles will be inferred again", self.project_code, path.name, data.get("version"),
+                            SOURCE_ROLES_VERSION)
+                self._stale_source_roles = True
+                return {}, {}
             roles = {}
             for name, value in (data.get("roles") or {}).items():
                 try:
@@ -488,7 +524,7 @@ class Observation:
                         ", ".join(f"{name} = {roles[name].value}" for name in added))
         path = self._source_roles_path
         if added and persist and path is not None:
-            stored = {"roles": {name: roles[name].value for name in added},
+            stored = {"version": SOURCE_ROLES_VERSION, "roles": {name: roles[name].value for name in added},
                       "phase_referencing": {t: list(c) for t, c in (phase_referencing or {}).items()}}
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)

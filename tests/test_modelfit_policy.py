@@ -12,12 +12,14 @@ from vlbipy.namespaces import CleanNamespace, SelfcalNamespace, _require_current
 
 
 def test_default_policy():
-    """The shipped policy starts with one component and no CLEAN candidates."""
+    """The shipped policy fits up to five components, each kept only when the data ask for it; no CLEAN."""
     path = Path(__file__).parents[1] / "src/vlbipy/templates/defaults.toml"
     config = tomllib.loads(path.read_text())
     settings = difmap.imaging_settings(config["imaging"])
     assert settings["method"] == "modelfit"
-    assert settings["max_components"] == 1
+    assert settings["max_components"] == difmap.DEFAULT_MAX_COMPONENTS == 5
+    assert (settings["component_sigma"], settings["component_improvement"]) == (5.0, 0.01)
+    assert config["selfcal"]["model_components"] == 5
     assert config["selfcal"]["bayes_models"] == ["current", "gauss1", "gauss2", "gauss3"]
 
 
@@ -214,3 +216,28 @@ def test_stale_policy_is_not_swallowed_by_selfcal_handler(tmp_path, monkeypatch)
     monkeypatch.setattr(obs.selfcal, "run_all", stale)
     with pytest.raises(StaleCalibrationError):
         run._selfcal_all(obs)
+
+
+def test_from_step_rebuilds_legacy_selfcal_instead_of_refusing(tmp_path, monkeypatch):
+    """A --from-step at or before the split drops the self-cal and joint tables it re-derives (prepare_run), so
+    legacy ones no longer block the run; what is left is checked (V589, modelfit revision 3 -> 4)."""
+    from vlbipy import VLBIObs
+    from vlbipy.models import CalTable
+    run = VLBIObs("test", backend="dummy", work_dir=tmp_path)
+    obs = run.observations[0]
+    obs._state.mark_complete("selfcal_source")
+    obs._state.mark_complete("joint_source")
+    obs.add_gaintable(CalTable("selfcal_source", path=str(tmp_path / "s.all"), step="selfcal_source"), "selfcal_source")
+    obs.add_gaintable(CalTable("joint_source", path=str(tmp_path / "s.joint"), field="source", step="joint_source"),
+                      "joint_source")
+    monkeypatch.setattr(obs._backend, "requires_data_files", True)
+    reached = []
+    def stop(**kwargs):
+        reached.append("import")
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(type(run), "import_data", property(lambda self: stop))
+    with pytest.raises(RuntimeError, match="stop here"):
+        run._run_steps(force=False, scratch=False, from_step="split")
+    assert reached == ["import"]
+    assert not [t for t in obs.gaintables if t.step.startswith(("selfcal_", "joint_"))]

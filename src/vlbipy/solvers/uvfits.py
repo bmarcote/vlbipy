@@ -11,12 +11,13 @@ keywords that casacore takes from its measures tables (see below). The rules, al
   UU, VV, WW = UVW * (1 / c) in seconds; DATE, DATE = Julian day number and day fraction of TIME_CENTROID;
   BASELINE = 256 * ant1 + ant2 + 0.01 * ARRAY_ID (antennas numbered from 1, or by their names when every
   name is an integer), or SUBARRAY, ANTENNA1, ANTENNA2 when an antenna number exceeds 255; FREQSEL.
-* ``combinespw``: the spectral windows become the IFs of one group. A group ("time-baseline-field") is a run
-  of at most one row per IF of one baseline whose TIME_CENTROID lies within 0.2 INTERVAL of the first; its rows
-  are ordered by IF and copied while the IF numbers increase. With ``padwithflags`` missing IFs are padded
-  with (0, 0, -0.0); CASA's quirks are kept: an IF that the first row of the *next* group fills after the
-  group's last IF is copied from it as well, and a group with a repeated IF spills into extra rows that are
-  cut at the expected row count. Without ``padwithflags`` every group must hold each IF exactly once.
+* ``combinespw``: the spectral windows become the IFs of one group. A group ("time-baseline-field") holds at
+  most one row per IF of one baseline, whose TIMEs lie within 0.2 INTERVAL (:func:`_time_baseline_groups`).
+  With ``padwithflags`` missing IFs are padded with (0, 0, -0.0); without it every group must hold each IF
+  exactly once. **Deliberately not casacore**: casacore groups on TIME_CENTROID, which differs between
+  spectral windows after time averaging, and then copies the IFs after a group's last one from the next
+  row - another baseline's data (26-28 % of the samples of the V589 LBA splits). Where TIME_CENTROID agrees
+  across the spectral windows the output is casacore's.
 * Data (re, im, weight) per IF, channel and correlation, the correlations in FITS Stokes order. The weight is
   WEIGHT_SPECTRUM (WEIGHT / nchan without it); a flagged sample keeps its visibility with weight -w (0 when
   w <= 0); FLAG_ROW makes every weight -|w|. Values pass through float32 additions as in casacore, so -0.0
@@ -440,26 +441,57 @@ def _sorted_rows(main: dict, combinespw: bool) -> np.ndarray:
     return np.lexsort(keys)
 
 
-def _tbf_ends(tc: np.ndarray, width: np.ndarray, ant1: np.ndarray, ant2: np.ndarray, nif: int) -> np.ndarray:
-    """Last sorted position of each time-baseline group, groups formed greedily from position 0.
+def _time_baseline_groups(main: dict, if_of_row: np.ndarray) -> tuple:
+    """The time-baseline groups of ``combinespw``: ``(rows, group, ngroups)``.
 
-    A group starting at ``i`` extends over the following rows of the same baseline whose TIME_CENTROID is at
-    most ``tc[i] + 0.2 * INTERVAL[i]``, ``nif`` rows at most (casacore ``get_tbf_end``).
+    A group is the rows of one baseline, field and array whose TIME lies within 0.2 INTERVAL of the row before,
+    at most one row per IF (a repeated IF starts a further group). ``rows`` are the input row numbers sorted by
+    group and IF inside it, ``group`` (same length) their group number. Groups are numbered in time-baseline
+    order: by the TIME_CENTROID of their lowest IF, then ANTENNA1, ANTENNA2 and FIELD_ID.
+
+    This is where the writer departs from casacore on purpose. ``MSFitsOutput`` sorts on TIME_CENTROID and
+    groups consecutive rows of one baseline; after time averaging, TIME_CENTROID differs between spectral
+    windows (by the flagged samples: 0.3 s median on the LBA splits of V589), so the rows of one integration
+    interleave with other baselines, its groups break into one or two IFs, and casacore reads the IFs after a
+    group's last one from whatever row comes next - another baseline. V589 (2026-12-02): 26-28 % of the
+    unflagged samples of every exported file belonged to another baseline. TIME, the centre of the
+    integration, is the same in every spectral window; on data whose TIME_CENTROID agrees across them the
+    groups, their order and the output are casacore's.
     """
-    nrow = tc.size
-    positions = np.arange(nrow)
-    by_time = np.searchsorted(tc, tc + 0.2 * width, side="right") - 1
-    change = np.flatnonzero((ant1[1:] != ant1[:-1]) | (ant2[1:] != ant2[:-1]))
-    bounds = np.concatenate([change, [nrow - 1]])
-    by_baseline = bounds[np.searchsorted(bounds, positions)]
-    end_from = np.maximum(positions, np.minimum(np.minimum(positions + nif - 1, by_time), by_baseline)).tolist()
-    ends = []
-    position = 0
-    while position < nrow:
-        end = end_from[position]
-        ends.append(end)
-        position = end + 1
-    return np.asarray(ends, dtype=np.int64)
+    nrow = if_of_row.size
+    if not nrow:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), 0
+    ant1, ant2 = np.asarray(main["ANTENNA1"]), np.asarray(main["ANTENNA2"])
+    field, array = np.asarray(main["FIELD_ID"]), np.asarray(main["ARRAY_ID"])
+    time = np.asarray(main["TIME"], dtype=np.float64)
+    width = np.asarray(main["INTERVAL"], dtype=np.float64)
+    order = np.lexsort((if_of_row, time, array, field, ant2, ant1))
+    t = time[order]
+    same = np.zeros(nrow, dtype=bool)
+    same[1:] = ((ant1[order][1:] == ant1[order][:-1]) & (ant2[order][1:] == ant2[order][:-1])
+                & (field[order][1:] == field[order][:-1]) & (array[order][1:] == array[order][:-1])
+                & (t[1:] - t[:-1] <= 0.2 * width[order][:-1]))
+    cluster = np.cumsum(~same) - 1
+    ifs = if_of_row[order]
+    # The n-th row of an IF in a cluster goes to the cluster's n-th group (in time order: the sort is stable).
+    by_if = np.lexsort((np.arange(nrow), ifs, cluster))
+    run = np.ones(nrow, dtype=bool)
+    run[1:] = (cluster[by_if][1:] != cluster[by_if][:-1]) | (ifs[by_if][1:] != ifs[by_if][:-1])
+    position = np.arange(nrow)
+    occurrence = np.empty(nrow, dtype=np.int64)
+    occurrence[by_if] = position - np.maximum.accumulate(np.where(run, position, 0))
+    key = cluster * (int(occurrence.max()) + 1) + occurrence
+    _, local = np.unique(key, return_inverse=True)
+    rows_by_group = np.lexsort((ifs, local))
+    rows, group = order[rows_by_group], local[rows_by_group]
+    starts = np.flatnonzero(np.concatenate([[True], group[1:] != group[:-1]]))
+    lead = rows[starts]                                          # the lowest IF of each group
+    centroid = np.asarray(main["TIME_CENTROID"], dtype=np.float64)[lead]
+    rank = np.empty(starts.size, dtype=np.int64)
+    rank[np.lexsort((field[lead], ant2[lead], ant1[lead], centroid))] = np.arange(starts.size)
+    group = rank[group]
+    resort = np.lexsort((if_of_row[rows], group))
+    return rows[resort], group[resort], int(starts.size)
 
 
 def _output_rows(main: dict, order: np.ndarray, if_of_row: np.ndarray, nif: int, combinespw: bool,
@@ -467,49 +499,21 @@ def _output_rows(main: dict, order: np.ndarray, if_of_row: np.ndarray, nif: int,
     """Which input row fills each (output row, IF), and the row giving each output row's random parameters.
 
     Returns ``(index, first, ngroups)``: ``index`` (nout, nif) input row numbers (-1: padded with flags),
-    ``first`` (nout,) input row numbers, ``ngroups`` the number of time-baseline groups (CASA's row count).
+    ``first`` (nout,) input row numbers (the lowest IF of a group), ``ngroups`` the number of time-baseline
+    groups (:func:`_time_baseline_groups`).
     """
-    nrow = order.size
     if not combinespw or nif < 2:
-        return order[:, None].copy(), order.copy(), nrow
-    sorted_if = if_of_row[order]
-    if not padwithflags:
-        return _rows_without_padding(order, sorted_if, nif)
-    ends = _tbf_ends(main["TIME_CENTROID"][order], np.asarray(main["INTERVAL"], dtype=np.float64)[order],
-                     main["ANTENNA1"][order], main["ANTENNA2"][order], nif)
-    group = np.repeat(np.arange(ends.size), np.diff(np.concatenate([[-1], ends])))
-    stream = np.lexsort((sorted_if, group))                      # IF order inside each group (stable)
-    stream_if = sorted_if[stream]
-    new = np.ones(nrow, dtype=bool)
-    new[1:] = (group[1:] != group[:-1]) | (stream_if[1:] <= stream_if[:-1])
-    chunk = np.cumsum(new) - 1
-    index = np.full((int(chunk[-1]) + 1, nif), -1, dtype=np.int64)
-    index[chunk, stream_if] = order[stream]
-    # casacore reads on into the next group for the IFs after the last one of a group, without consuming it.
-    tail = ends[ends + 1 < nrow]
-    leak = tail[stream_if[tail + 1] > stream_if[tail]]
-    index[chunk[leak], stream_if[leak + 1]] = order[stream[leak + 1]]
-    first = order[np.flatnonzero(new)]
-    if index.shape[0] > ends.size:
-        logger.warning("exportuvfits: repeated IFs in time-baseline groups; {} rows beyond the {} expected are "
-                       "dropped, as CASA does", index.shape[0] - ends.size, ends.size)
-        index, first = index[:ends.size], first[:ends.size]
-    return index, first, int(ends.size)
-
-
-def _rows_without_padding(order: np.ndarray, sorted_if: np.ndarray, nif: int) -> tuple:
-    """``combinespw`` without ``padwithflags``: consecutive blocks of ``nif`` rows, each holding every IF once."""
-    nrow = order.size
-    counts = np.bincount(sorted_if, minlength=nif)
-    if np.any(counts != counts[0]):
-        raise UvfitsExportError(f"exportuvfits: the number of rows per spectral window varies ({counts.tolist()}); "
-                                "the spectral windows cannot be combined without padwithflags")
-    block = np.arange(nrow) // nif
-    stream = np.lexsort((sorted_if, block))
-    if np.any(sorted_if[stream].reshape(-1, nif) != np.arange(nif)):
-        raise UvfitsExportError("exportuvfits: a DATA_DESC_ID appeared out of the expected order; data with "
-                                "varying spectral windows cannot be exported with combinespw")
-    return order[stream].reshape(-1, nif), order[::nif].copy(), nrow // nif
+        return order[:, None].copy(), order.copy(), order.size
+    rows, group, ngroups = _time_baseline_groups(main, if_of_row)
+    index = np.full((ngroups, nif), -1, dtype=np.int64)
+    index[group, if_of_row[rows]] = rows
+    first = rows[np.flatnonzero(np.concatenate([[True], group[1:] != group[:-1]]))] if rows.size else rows
+    if not padwithflags and np.any(index < 0):
+        counts = np.bincount(if_of_row, minlength=nif)
+        raise UvfitsExportError(f"exportuvfits: {int(np.count_nonzero(np.any(index < 0, axis=1)))} of {ngroups} "
+                                f"time-baseline groups lack a spectral window (rows per window: {counts.tolist()}); "
+                                "they cannot be combined without padwithflags")
+    return index, first, ngroups
 
 
 def _random_parameters(main: dict, first: np.ndarray, antnums: np.ndarray, combinespw: bool, setup: dict) -> tuple:

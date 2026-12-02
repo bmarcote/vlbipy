@@ -260,7 +260,7 @@ def test_transfer_chain_gives_the_receiver_interpolated_tables(three_field_ms, t
     metadata = SimpleNamespace(source_names=FIELDS,
                                source_coords={"CAL_A": (10.0, 0.0), "CAL_B": (12.0, 0.0), "TARGET": (10.5, 0.2)},
                                scans=[SimpleNamespace(source="TARGET", time_start=T0 + 100, time_end=T0 + 220)])
-    plan = PhaseRefPlan("interpolate", references=["CAL_A", "CAL_B"], receivers=["TARGET"])
+    plan = PhaseRefPlan("interpolate", references=["CAL_A", "CAL_B"], receivers=["TARGET"], rates="extrapolate")
     out = phaseref.transfer_chain(chain, plan, metadata, tmp_path / "phaseref")
     by_type = {t.cal_type: t for t in out}
     assert by_type["mbd"].apply_to == "CAL_A,CAL_B"
@@ -274,9 +274,9 @@ def test_transfer_chain_gives_the_receiver_interpolated_tables(three_field_ms, t
     stamp = Path(by_type["mbd>TARGET"].path + ".json").stat().st_mtime_ns
     phaseref.transfer_chain(chain, plan, metadata, tmp_path / "phaseref")
     assert Path(by_type["mbd>TARGET"].path + ".json").stat().st_mtime_ns == stamp
-    # Any other strategy keeps the chain as solved.
-    assert phaseref.transfer_chain(chain, PhaseRefPlan("time", ["CAL_A", "CAL_B"], ["TARGET"]), metadata,
-                                   tmp_path / "phaseref") == chain
+    # Extrapolating the rates, any other strategy keeps the chain as solved.
+    assert phaseref.transfer_chain(chain, PhaseRefPlan("time", ["CAL_A", "CAL_B"], ["TARGET"], rates="extrapolate"),
+                                   metadata, tmp_path / "phaseref") == chain
 
 
 def test_transfer_chain_interpolates_the_accumulated_selfcal_tables(three_field_ms, tmp_path):
@@ -371,7 +371,7 @@ def _scan(source, start, length=120.0):
     return SimpleNamespace(source=source, time_start=start, time_end=start + length)
 
 
-def test_auto_interpolates_only_when_both_references_bracket_the_targets():
+def test_auto_interpolates_only_when_both_references_bracket_the_targets_if_rates_extrapolate():
     coords = {"A": (10.0, 0.0), "B": (12.0, 0.0), "T": (11.0, 0.3)}
     # MultiView-like cycle: A T B every 5 minutes.
     cycle = [_scan(name, 300.0 * k + 100.0 * i) for k in range(10) for i, name in enumerate("ATB")]
@@ -383,23 +383,26 @@ def test_auto_interpolates_only_when_both_references_bracket_the_targets():
         paired += [_scan(a, 900.0 * k), _scan("T", 900.0 * k + 150), _scan(a, 900.0 * k + 300)]
     sparse = phaseref.median_sampling(paired, ["A", "B"], ["T"], coords)
     assert dense < 600.0 < sparse
-    settings, bright = PhaseRefSettings(), {"A": 30.0, "B": 20.0}
+    # Connected, every reference solution is a sample of the receiver's phase: no need to bracket its scans.
+    assert resolve_plan(PhaseRefSettings(), ["A", "B"], ["T"], {"A": 30.0, "B": 20.0},
+                        sampling=sparse).strategy == "interpolate"
+    settings, bright = PhaseRefSettings(rates="extrapolate"), {"A": 30.0, "B": 20.0}
     assert resolve_plan(settings, ["A", "B"], ["T"], bright, sampling=dense).strategy == "interpolate"
     plan = resolve_plan(settings, ["A", "B"], ["T"], bright, sampling=sparse)
     assert plan.strategy == "time" and "too sparse" in plan.reason
     # A brighter-by-far reference is sequential whatever the sampling; an explicit strategy is kept.
     assert resolve_plan(settings, ["A", "B"], ["T"], {"A": 90.0, "B": 20.0}, sampling=sparse).strategy == "sequential"
-    assert resolve_plan(PhaseRefSettings(strategy="interpolate"), ["A", "B"], ["T"], bright,
+    assert resolve_plan(PhaseRefSettings(strategy="interpolate", rates="extrapolate"), ["A", "B"], ["T"], bright,
                         sampling=sparse).strategy == "interpolate"
 
 
-def test_times_far_from_a_reference_take_the_time_interpolation(three_field_ms, tmp_path):
+def test_times_far_from_a_reference_take_the_time_interpolation_if_rates_extrapolate(three_field_ms, tmp_path):
     """CAL_A is solved at T0 and T0 + 600 s and CAL_B at the same times; with max_gap = 100 s the derived rows
     between them take the time interpolation of the table across both fields, not the 1-D combination."""
     source = _fringe_table(tmp_path / "mbd", three_field_ms, phase={0: 0.2, 1: 1.2}, delay={0: 1.0, 1: 3.0})
     times = np.array([T0, T0 + 300.0, T0 + 600.0])
     summary = phaseref.interpolated_table((source, "CAL_A"), (source, "CAL_B"), 0.25, "TARGET", times,
-                                          tmp_path / "derived", max_gap=100.0)
+                                          tmp_path / "derived", max_gap=100.0, rates="extrapolate")
     assert summary["time_interpolated"] == pytest.approx(1 / 3)
     table = load_caltable(tmp_path / "derived")
     rows = table.antenna1 == 1
@@ -407,3 +410,149 @@ def test_times_far_from_a_reference_take_the_time_interpolation(three_field_ms, 
     assert delay[0] == pytest.approx(1.5) and delay[2] == pytest.approx(1.5)   # at a solution: interpolated
     assert delay[1] not in (pytest.approx(1.5),)                               # midway: the time interpolation
     assert 1.0 <= delay[1] <= 3.0
+
+
+# -- connected transfer (rates = "connect") ------------------------------------------------------------------------
+
+
+def test_settings_validate_the_rate_mode_and_window():
+    settings = PhaseRefSettings.from_config({})
+    assert (settings.rates, settings.differential_window) == ("connect", 1200.0)
+    assert PhaseRefSettings.from_config({"rates": "Extrapolate"}).rates == "extrapolate"
+    with pytest.raises(ConfigError):
+        PhaseRefSettings.from_config({"rates": "fast"})
+    with pytest.raises(ConfigError):
+        PhaseRefSettings.from_config({"differential_window": -1})
+    plan = resolve_plan(PhaseRefSettings(differential_window=600.0), ["A", "B"], ["T"])
+    assert PhaseRefPlan.from_dict(plan.to_dict()).differential_window == 600.0
+
+
+def test_unwrap_robust_follows_the_trend_and_ignores_one_outlier():
+    times = np.arange(20) * 300.0
+    truth = np.linspace(0, 5 * np.pi, 20)
+    wrapped = np.angle(np.exp(1j * truth))
+    wrapped[7] = np.angle(np.exp(1j * (truth[7] + 2.8)))          # one point far off
+    out = phaseref.unwrap_robust(times, wrapped)
+    good = np.arange(20) != 7
+    assert np.allclose(out[good], truth[good])
+    phase, gap = phaseref.connect_phases([0.0, 100.0], [3.0, -3.0], [50.0, 150.0])
+    assert np.isclose(np.angle(np.exp(1j * (phase[0] - np.pi))), 0, atol=1e-9) and phase[1] == -3.0
+    assert gap.tolist() == [50.0, 50.0]
+
+
+def _fringe_series(path, ms, rows):
+    """A fringe table from ``rows`` of (field, antenna, time, phase, rate), both hands alike."""
+    nrow = len(rows)
+    fparam = np.zeros((nrow, 8))
+    for index, (_, _, _, phase, rate) in enumerate(rows):
+        fparam[index, [0, 4]] = phase
+        fparam[index, [2, 6]] = rate
+    caltable.write_fringe_table(path, ms, times=[r[2] for r in rows], field_ids=[r[0] for r in rows],
+                                spw_ids=np.zeros(nrow, int), antenna_ids=[r[1] for r in rows], refant_id=0,
+                                scan_numbers=np.ones(nrow, int), fparam=fparam, paramerr=np.zeros((nrow, 8)),
+                                flag=np.zeros((nrow, 8), bool), snr=np.full((nrow, 8), 50.0),
+                                spw_chan_freq=CHAN_FREQ[:1], spw_chan_width=np.array([16e6]))
+    return str(path)
+
+
+def _derived_phase(path, antenna=1):
+    table = load_caltable(path)
+    rows = np.flatnonzero(table.antenna1 == antenna)
+    rows = rows[np.argsort(table.time[rows])]
+    return table.time[rows], np.real(table.param[rows, 0, 0]), np.real(table.param[rows, 0, 2])
+
+
+def test_connected_phases_do_not_extrapolate_the_rates(three_field_ms, tmp_path):
+    """A rate that turns the phase by tens of turns over the gap only says how the phase moved inside its scan."""
+    rate = 5e-12                                                    # 8.4 GHz: 0.26 rad/s
+    rows = [(field, antenna, T0 + dt, (0.2 if field == 0 else 1.2) * (antenna > 0), rate * (antenna > 0))
+            for field in (0, 1) for antenna in range(NANT) for dt in (0.0, 600.0)]
+    source = _fringe_series(tmp_path / "mbd", three_field_ms, rows)
+    times = T0 + np.arange(0, 600.1, 60.0)
+    phaseref.interpolated_table((source, "CAL_A"), (source, "CAL_B"), 0.25, "TARGET", times, tmp_path / "derived")
+    _, phase, rates = _derived_phase(tmp_path / "derived")
+    assert np.allclose(phase, 0.2 + 0.25 * 1.0) and np.allclose(rates, 0.0, atol=1e-18)
+    phaseref.interpolated_table((source, "CAL_A"), (source, "CAL_B"), 0.25, "TARGET", times, tmp_path / "old",
+                                rates="extrapolate")
+    _, phase, _ = _derived_phase(tmp_path / "old")
+    assert not np.allclose(np.angle(np.exp(1j * (phase - 0.45))), 0.0, atol=0.1)
+
+
+def test_the_difference_of_the_references_is_unwrapped_across_the_whole_track(three_field_ms, tmp_path):
+    """V589: the difference of two references 3 deg apart drifts by several turns over the track. Picking its
+    branch per receiver scan flips the receiver's phase by 2 pi x at every crossing of +-pi; connected, the
+    receiver follows a + x d throughout (on the branch of d whose median is in (-pi, pi])."""
+    rng = np.random.default_rng(3)
+    t_a = T0 + np.arange(0, 6 * 3600, 600.0)                       # A, B alternate every 5 min
+    t_b = t_a + 300.0
+    common = lambda t: 0.4 * np.sin((t - T0) / 3000.0)              # the atmosphere both references share
+    drift = lambda t: 1.0 + 3.2 * np.pi * (t - T0) / (6 * 3600)     # their difference: 1.6 turns of drift
+    rows = []
+    for antenna in range(NANT):
+        on = antenna > 0
+        rows += [(0, antenna, t, np.angle(np.exp(1j * common(t))) * on, 0.0) for t in t_a]
+        rows += [(1, antenna, t, np.angle(np.exp(1j * (common(t) + drift(t) + rng.normal(0, 0.05)))) * on, 0.0)
+                 for t in t_b]
+    rows.sort(key=lambda r: r[2])
+    source = _fringe_series(tmp_path / "mbd", three_field_ms, rows)
+    times = T0 + 150.0 + np.arange(0, 6 * 3600 - 600, 600.0)       # a receiver scan between every A and B
+    phaseref.interpolated_table((source, "CAL_A"), (source, "CAL_B"), 0.5, "TARGET", times, tmp_path / "derived",
+                                window=0.0)
+    t, phase, _ = _derived_phase(tmp_path / "derived")
+    shift = 2 * np.pi * np.round(np.median(drift(t)) / (2 * np.pi))
+    truth = common(t) + 0.5 * (drift(t) - shift)
+    error = np.angle(np.exp(1j * (phase - truth)))
+    assert np.abs(error).max() < 0.15
+    phaseref.interpolated_table((source, "CAL_A"), (source, "CAL_B"), 0.5, "TARGET", times, tmp_path / "old",
+                                rates="extrapolate")
+    _, old, _ = _derived_phase(tmp_path / "old")
+    assert np.abs(np.angle(np.exp(1j * (old - truth)))).max() > 2.5   # the per-scan branch flips by ~pi
+
+
+def test_transfer_chain_connected_gives_each_field_its_own_solutions(three_field_ms, tmp_path):
+    mbd = _fringe_table(tmp_path / "mbd", three_field_ms, phase={0: 0.2, 1: 1.2}, delay={0: 1.0, 1: 3.0})
+    chain = [CalTable("mbd", path=mbd, field="CAL_A,CAL_B", gainfield="CAL_A,CAL_B", interp="linear"),
+             CalTable("bpass", path="unused.bpass", interp="nearest")]
+    metadata = SimpleNamespace(source_names=FIELDS,
+                               source_coords={"CAL_A": (10.0, 0.0), "CAL_B": (12.0, 0.0), "TARGET": (10.5, 0.2)},
+                               scans=[SimpleNamespace(source="TARGET", time_start=T0 + 100, time_end=T0 + 220)])
+    for strategy in ("interpolate", "time"):
+        plan = PhaseRefPlan(strategy, references=["CAL_A", "CAL_B"], receivers=["TARGET"])
+        out = phaseref.transfer_chain(chain, plan, metadata, tmp_path / strategy)
+        by_type = {t.cal_type: t for t in out}
+        assert "mbd" not in by_type                                  # every field takes another table
+        assert (by_type["mbd@CAL_A"].apply_to, by_type["mbd@CAL_A"].gainfield) == ("CAL_A", "CAL_A")
+        assert (by_type["mbd@CAL_B"].apply_to, by_type["mbd@CAL_B"].gainfield) == ("CAL_B", "CAL_B")
+        assert by_type["mbd>TARGET"].apply_to == "TARGET" and by_type["bpass"].apply_to == ""
+        _, phase, _ = _derived_phase(by_type["mbd>TARGET"].path)
+        if strategy == "time":                                       # pooled in time: the same solutions
+            assert np.all((np.isclose(phase, 0.2)) | (np.isclose(phase, 1.2)) | (phase > 0.2) & (phase < 1.2))
+        else:
+            _, _, x, _ = phaseref.interpolation_pair(plan.references, metadata.source_coords, "TARGET")
+            assert np.allclose(phase, 0.2 + x * 1.0)
+    assert chain[0].apply_to == "" and len(chain) == 2              # the registered chain is left alone
+
+
+def test_a_decided_strategy_survives_a_change_of_the_transfer_settings(tmp_path, monkeypatch):
+    """V589: the new transfer settings re-decided the plan once the fringe SNR survey was known, and "auto" picked
+    sequential for epochs whose fringe fits had solved both references on their own."""
+    import json
+
+    from vlbipy import VLBIObs
+    from vlbipy.observation import PHASEREF_FILENAME
+    obs = VLBIObs("TS03", network="EVN", backend="casa", target="SRC", phasecal=["C1", "C2"],
+                  work_dir=str(tmp_path))["TS03"]
+    monkeypatch.setattr(obs, "_reference_brightness", lambda refs: {"C1": 30.0, "C2": 20.0})
+    first = obs.phaseref_plan()
+    assert first.strategy == "interpolate"
+    obs.config["phase_referencing"] = {**obs.config.get("phase_referencing", {}), "rates": "extrapolate",
+                                       "differential_window": 600.0}
+    obs._phaseref = None
+    monkeypatch.setattr(obs, "_reference_brightness", lambda refs: {"C1": 90.0, "C2": 20.0})   # now "sequential"
+    kept = obs.phaseref_plan()
+    assert (kept.strategy, kept.rates, kept.differential_window) == ("interpolate", "extrapolate", 600.0)
+    assert json.loads((tmp_path / PHASEREF_FILENAME).read_text())["plan"]["rates"] == "extrapolate"
+    # Any other setting decides again.
+    obs.config["phase_referencing"]["brightness_ratio"] = 2.0
+    obs._phaseref = None
+    assert obs.phaseref_plan().strategy == "sequential"

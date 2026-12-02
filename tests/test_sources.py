@@ -263,3 +263,81 @@ def test_from_step_on_a_per_source_step_says_which_step_to_use(tmp_path):
     observation = VLBIObs(project="P1", network="LBA", backend="dummy", work_dir=str(tmp_path))["P1"]
     with pytest.raises(StepError, match="per-source step.*flag_smart_target"):
         observation.prepare_run(from_step="selfcal_J1346-6024")
+
+
+def _multiview_metadata():
+    """V589A-like: a fringe finder, two phase calibrators and a third source, all in the target's cycle
+    (b T b a T a C T C ...)."""
+    from vlbipy.models import ObsMetadata, Scan
+
+    scans, time, number = [], 0.0, 1
+    for _ in range(2):
+        scans.append(Scan(scan_number=number, source="FF", time_start=time, time_end=time + 300.0,
+                          antennas=["AT", "PA", "MP"]))
+        time, number = time + 400.0, number + 1
+    for _ in range(10):
+        for pattern in (("CB", "TGT", "CB"), ("CA", "TGT", "CA"), ("CHK", "TGT", "CHK")):
+            for source in pattern:
+                duration = 220.0 if source == "TGT" else 100.0
+                scans.append(Scan(scan_number=number, source=source, time_start=time, time_end=time + duration,
+                                  antennas=["AT", "PA", "MP"]))
+                time, number = time + duration + 20.0, number + 1
+    return ObsMetadata(project_code="p", scans=scans, source_names=["FF", "CB", "CA", "TGT", "CHK"],
+                       source_coords={"FF": (164.7, -80.1), "CB": (206.7, -60.4), "CA": (208.9, -63.4),
+                                      "TGT": (211.3, -61.3), "CHK": (214.4, -59.8)})
+
+
+def test_an_undeclared_source_in_the_cycle_of_declared_targets_is_a_check_source():
+    """V589A: with the target and its phase calibrators declared, J1417-5950 became a second target."""
+    from vlbipy.sources import infer_source_roles
+
+    metadata = _multiview_metadata()
+    declared = {"FF": SourceType.FRINGE_FINDER, "CB": SourceType.PHASE_CALIBRATOR,
+                "CA": SourceType.PHASE_CALIBRATOR, "TGT": SourceType.TARGET}
+    roles, phaseref = infer_source_roles(metadata, None, declared=declared)
+    assert roles == {"CHK": SourceType.CHECK_SOURCE} and phaseref == {}
+    # Only the target named: the pairing still finds a calibrator, and what is left over is a check source.
+    roles, _ = infer_source_roles(metadata, None, declared={"TGT": SourceType.TARGET})
+    assert roles["CHK"] in (SourceType.CHECK_SOURCE, SourceType.PHASE_CALIBRATOR)
+    assert SourceType.TARGET not in roles.values()
+    # Nothing declared: an unpaired revisited source is still a target, as before.
+    roles, _ = infer_source_roles(metadata, None)
+    assert SourceType.CHECK_SOURCE not in roles.values()
+
+
+def test_roles_stored_by_an_earlier_inference_are_inferred_again(tmp_path):
+    import json
+
+    from vlbipy import VLBIObs
+    from vlbipy.observation import SOURCE_ROLES_FILENAME, SOURCE_ROLES_VERSION
+
+    work = tmp_path / "proj"
+    work.mkdir()
+    (work / SOURCE_ROLES_FILENAME).write_text(json.dumps({"roles": {"CHK": "target"}}))
+    observation = VLBIObs(project="P1", network="LBA", backend="casa", work_dir=str(work))["P1"]
+    assert observation.load_source_roles() == ({}, {})
+    (work / SOURCE_ROLES_FILENAME).write_text(json.dumps({"version": SOURCE_ROLES_VERSION,
+                                                          "roles": {"CHK": "checksource"}}))
+    assert observation.load_source_roles() == ({"CHK": SourceType.CHECK_SOURCE}, {})
+
+
+def test_a_resumed_run_infers_again_roles_stored_by_an_earlier_inference(tmp_path):
+    """V589A resumed from the split: J1417-5950's stored "target" role is out of date, and no inference step
+    runs; the structural inference gives it its role without a new survey."""
+    import json
+
+    from vlbipy import VLBIObs
+    from vlbipy.observation import SOURCE_ROLES_FILENAME, SOURCE_ROLES_VERSION
+
+    work = tmp_path / "proj"
+    work.mkdir()
+    (work / SOURCE_ROLES_FILENAME).write_text(json.dumps({"roles": {"CHK": "target"}}))
+    config = {"sources": {"fringe_finders": ["FF"], "phase_calibrators": ["CB", "CA"], "targets": ["TGT"]}}
+    observation = VLBIObs(project="P1", network="LBA", backend="casa", work_dir=str(work), config=config)["P1"]
+    observation._metadata = _multiview_metadata()
+    observation._metadata.project_code = "P1"
+    adopted = observation.calibrate.reuse_source_roles()
+    assert adopted == {"CHK": SourceType.CHECK_SOURCE}
+    assert [s.name for s in observation.sources.check_sources] == ["CHK"]
+    stored = json.loads((work / SOURCE_ROLES_FILENAME).read_text())
+    assert stored["version"] == SOURCE_ROLES_VERSION and stored["roles"] == {"CHK": "checksource"}

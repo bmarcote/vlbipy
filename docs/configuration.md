@@ -92,7 +92,7 @@ produce_png = true
 
 [export]
 split_per_source = true
-exportuvfits = true
+export_uvfits = false        # true: also write a UVFITS copy of each split MS
 time_average = "10s"         # Time averaging of the per-source split / UVFITS
 channel_average = -1         # Calibrators: -1 = one channel per subband, N = average N, 1 = keep all
 target_channel_average = 4   # The same for the target(s)
@@ -309,6 +309,10 @@ Controls `obs.selfcal`. Not implemented for the CASA backend yet — see
 | `phase_rounds` | int | `4` | Number of phase-only self-calibration iterations |
 | `ampphase_rounds` | int | `5` | Number of amplitude+phase self-calibration iterations |
 | `convergence_threshold` | float | `0.05` | Stop iterating when dynamic range improvement falls below this fraction |
+| `model_components` | int | `5` | Most Gaussians of the structured model a calibrator is self-calibrated against at the end of its session; each one past the first is kept only when the data ask for it (see `[imaging].component_sigma`, `component_improvement`) |
+| `check_refine` | bool | `true` | Phase-self-calibrate a check source the phase referencing detects at `check_min_snr` or more, and apply its phases to the targets (its own images stay phase-referenced: the check) |
+| `check_min_snr` | float | `20.0` | Peak of the check source's phase-referenced robust-0 image over the thermal noise its weights predict, needed for `check_refine` |
+| `check_solint` | string | `"30min"` | Solution interval of the check source's phase self-calibration |
 
 ### `[imaging]`
 
@@ -321,6 +325,10 @@ robust values.
 | `weighting` | string | `"briggs"` | Visibility weighting scheme |
 | `robust` | list[float] | `[-2, -1, 0, 1, 2]` | Briggs robust values to image at (−2 = uniform, +2 = natural) |
 | `pixels_per_beam` | int | `10` | Used to auto-compute cell size from the synthesised beam |
+| `method` | string | `"modelfit"` | `"modelfit"`: Gaussians fitted to the visibilities, restored with the residuals; `"clean"` on request |
+| `max_components` | int | `5` | Most Gaussians of a modelfit model; each one past the first is kept only when the residual map peaks at `component_sigma` times its rms and the reduced chi-squared drops by `component_improvement` |
+| `component_sigma` | float | `5.0` | Residual significance a further component needs |
+| `component_improvement` | float | `0.01` | Fractional reduced chi-squared improvement a further component needs |
 | `niter` | int | `4000` | Number of CLEAN deconvolution iterations |
 | `threshold_sigma` | float | `3.0` | CLEAN stops when the residual peak is below this many times the residual rms *and* the last batch of components lowered that rms by less than 1% (while it is still falling it is made of the sidelobes of uncleaned flux, not of noise); also when the rms starts to rise, or at `niter` |
 | `deconvolver` | string | `"hogbom"` | CLEAN deconvolution algorithm (`hogbom`, `clark`, `multiscale`) |
@@ -337,7 +345,7 @@ Controls `obs.export.per_source`.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `split_per_source` | bool | `true` | Write each source to its own MS file |
-| `exportuvfits` | bool | `true` | Export a UVFITS file alongside each split MS |
+| `export_uvfits` | bool | `false` | Also write a UVFITS copy of each split MS (`obs.export.uvfits(source)` writes one on demand). |
 | `time_average` | string | `"10s"` | Time averaging interval of the split and UVFITS. Empty = no averaging. |
 | `channel_average` | int | `-1` | Channel averaging of calibrators and check sources. `-1` = one channel per subband; `N` = average N channels (a subband with fewer is left as is); `1` = keep all. |
 | `target_channel_average` | int | `4` | The same for the target(s). |
