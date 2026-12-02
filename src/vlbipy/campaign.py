@@ -486,6 +486,8 @@ def stale_reason(observations: list, report_path: Path, report: dict, settings: 
     if not report.get("combined"):
         return "no combined images were recorded"
     for source, record in report.get("calibrators", {}).items():
+        if record.get("skipped"):
+            continue                                            # no joint model on purpose (a variable source)
         if not record.get("model") or not Path(record["model"]).is_file():
             return f"the joint model of {source} is missing"
         for code, table in record.get("tables", {}).items():
@@ -759,8 +761,25 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
     report["variability"] = check_variability(observations, compared)
 
     changed: set[str] = set()
+    skip_variable = bool(config.get("selfcal", {}).get("joint_skip_variable", True))
+    variable = report["variability"].get("variable", {}) if skip_variable else {}
+    reshaped = report["variability"].get("structure", {}) if skip_variable else {}
     for source in calibrators:
         having = [obs for obs in observations if _has_source(obs, source)]
+        if source in variable:
+            # One structure scaled to each epoch does not describe a source that changed: refined against it, V589's
+            # J1346-6024 fitted worse in every epoch (reduced chi-squared x1.3-2.3). Until there are time-variable
+            # models each epoch keeps its own self-calibration ([selfcal].joint_skip_variable = false refines anyway).
+            logger.warning("campaign {}: {} varies between epochs ({}); no joint model: each epoch keeps its own "
+                           "self-calibration", name, source,
+                           ", ".join(f"{code} x{value:.2f}" for code, value in variable[source].items()))
+            report["calibrators"][source] = {"skipped": "variable", "own_factors": variable[source]}
+            continue
+        if reshaped.get(source):
+            kept = [obs for obs in having if obs.project_code not in reshaped[source]]
+            logger.warning("campaign {}: {} changed shape in {} alone; that epoch is left out of its joint model and "
+                           "keeps its own self-calibration", name, source, ", ".join(reshaped[source]))
+            having = kept
         if len(having) < 2:
             logger.info("campaign {}: {} was observed in one epoch only ({}); no joint model", name, source,
                         ", ".join(obs.project_code for obs in having) or "none")

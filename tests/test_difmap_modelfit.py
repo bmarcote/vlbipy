@@ -477,3 +477,50 @@ def test_amplitude_calibration_solves_per_subband_around_the_station_level(per_i
     assert (kwargs["per_if"], kwargs["if_sigma"]) == expected
     difmap.amplitude_calibration(obs, "x.amp", "parent.ms")
     assert (obs.calls["bayes_kwargs"]["per_if"], obs.calls["bayes_kwargs"]["if_sigma"]) == (True, 0.1)
+
+
+class MappedObservation(ModelfitObservation):
+    """A residual map with two peaks: the brightest a sidelobe whose fit is rejected, the next a real feature."""
+
+    def __init__(self, fit_results, *, npix=64, cell=0.5):
+        super().__init__(fit_results=fit_results, residual_peak=10.0, rms=0.5, npix=npix)
+        self.cell = cell
+        image = np.zeros((npix, npix))
+        image[30, 34] = 10.0                                   # brightest: (+1, -1) mas
+        image[40, 20] = 8.0                                    # next: (-6, +4) mas
+        image[31, 35] = 9.5                                    # same feature as the brightest (within 2 beams)
+        self.dmap = image
+        self.added = []
+
+    @property
+    def extent(self):
+        half = self.npix / 2 * self.cell
+        return (half, -half, -half, half)
+
+    def copy(self):
+        clone = MappedObservation.__new__(MappedObservation)
+        clone.__dict__.update(self.__dict__)
+        clone.fit_results, clone.model, clone.added = self.fit_results, list(self.model), list(self.added)
+        return clone
+
+    def addcmp(self, flux, x, y, **kwargs):
+        self.added.append((flux, x, y))
+
+
+def test_residual_peaks_brightest_first_and_one_per_feature():
+    obs = MappedObservation([good_fit()])
+    peaks = difmap._residual_peaks(obs, threshold=5.0, count=5)
+    assert [(round(x, 2), round(y, 2), v) for x, y, v in peaks] == [(1.0, -1.0, 10.0), (-6.0, 4.0, 8.0)]
+    assert difmap._residual_peaks(ModelfitObservation(), threshold=1.0, count=3) == []      # no map: none
+
+
+def test_a_rejected_brightest_seed_tries_the_next_residual_peak():
+    """V589C J1355-6326: the brightest residual was a sidelobe of its halo (a point there fitted to zero flux);
+    the next peak gave the component that took the reduced chi-squared from 9.1 to 5.7."""
+    second = good_fit(rchisq=0.6)
+    second["components"].append({"flux": 0.2, "x": -6.0, "y": 4.0, "major": 0.3})
+    rejected = {"converged": True, "rchisq": 0.5, "components": [{"flux": -1.0, "x": 1, "y": -1, "major": 0.5}]}
+    obs = MappedObservation([good_fit(rchisq=1.0), rejected, second])
+    out, report = difmap.fit_image_model(obs, max_components=2)
+    assert len(report["components"]) == 2 and report["stopped"] == "component limit reached"
+    assert obs.calls["seed_model"] == 1 and out.added == [(8.0, -6.0, 4.0)]

@@ -560,6 +560,39 @@ def _checked_modelfit(result: dict) -> dict:
     return result
 
 
+#: Further residual peaks a new component is seeded at when the brightest one gives no acceptable fit.
+SEED_ALTERNATIVES = 4
+#: Peaks closer than this many beam major axes to a brighter one are the same feature.
+SEED_SEPARATION_BEAMS = 2.0
+
+
+def _residual_peaks(obs, threshold: float, count: int) -> list:
+    """The brightest local maxima of the residual map, brightest first: ``[(east, north, value)]`` [mas, Jy/beam].
+
+    Found CLEAN-like in the valid map area: each peak blanks :data:`SEED_SEPARATION_BEAMS` beam major axes around
+    it before the next is looked for; peaks below ``threshold`` end the list. Empty when the observation has no
+    map to read (``dmap``, ``extent``).
+    """
+    image, extent = getattr(obs, "dmap", None), getattr(obs, "extent", None)
+    if image is None or extent is None:
+        return []
+    ny, nx = np.shape(image)
+    cell_x, cell_y = 2.0 * float(extent[0]) / nx, 2.0 * float(extent[3]) / ny
+    sy, sx = obs.valid_slice
+    work = np.array(np.asarray(image)[sy, sx], dtype=np.float32)
+    radius = SEED_SEPARATION_BEAMS * float(obs.estimated_beam[0])
+    ry, rx = int(np.ceil(radius / abs(cell_y))), int(np.ceil(radius / abs(cell_x)))
+    peaks = []
+    for _ in range(int(count)):
+        iy, ix = np.unravel_index(int(np.argmax(work)), work.shape)
+        value = float(work[iy, ix])
+        if not np.isfinite(value) or value < threshold:
+            break
+        peaks.append(((ix + (sx.start or 0) - nx / 2) * cell_x, (iy + (sy.start or 0) - ny / 2) * cell_y, value))
+        work[max(0, iy - ry):iy + ry + 1, max(0, ix - rx):ix + rx + 1] = -np.inf
+    return peaks
+
+
 def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.0,
                     component_improvement: float = 0.01) -> tuple[object, dict]:
     """Fit one Gaussian first; add components only above noise and float32 visibility precision, with fit gains."""
@@ -581,21 +614,43 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
         rms = float(obs.noise_stats().get("rms", 0.0))
         _, peak = obs.peak_offset()
         floor = MODEL_RESIDUAL_PRECISION * abs(float(obs.model_flux))
-        if not math.isfinite(rms) or rms <= 0 or not math.isfinite(float(peak)) or float(peak) < max(component_sigma * rms, floor):
+        threshold = max(component_sigma * rms, floor)
+        if not math.isfinite(rms) or rms <= 0 or not math.isfinite(float(peak)) or float(peak) < threshold:
             stopped = "no significant positive residual component"
             break
-        trial = obs.copy()
-        trial.seed_model(type="gauss", free=("flux", "pos", "major"))
-        try:
-            candidate = _checked_modelfit(trial.modelfit(quiet=False, verbose=False))
-        except BackendError:
-            stopped = "additional component fit rejected"
+        # The brightest residual first (difmapy's seed); when its fit is rejected or gains nothing, the next local
+        # maxima: the brightest residual pixel can be a sidelobe of emission no component describes yet. V589C
+        # J1355-6326: a point at the 8.9-sigma peak 3 mas from the core fitted to zero flux, the 8.7-sigma one at
+        # 25 mas (the halo's) took the reduced chi-squared from 9.1 to 5.7 - without it the image DR was 149, not 1169.
+        accepted, outcomes = None, []
+        seeds = [None] + _residual_peaks(obs, threshold, SEED_ALTERNATIVES + 1)[1:]
+        for number, seed in enumerate(seeds):
+            trial = obs.copy()
+            if seed is None:
+                trial.seed_model(type="gauss", free=("flux", "pos", "major"))
+            else:
+                trial.addcmp(float(seed[2]), seed[0], seed[1], type="gauss", major=0.0, ratio=1.0,
+                             free=("flux", "pos", "major"))
+            try:
+                candidate = _checked_modelfit(trial.modelfit(quiet=False, verbose=False))
+            except BackendError:
+                outcomes.append("rejected")
+                continue
+            before, after = float(fit["rchisq"]), float(candidate["rchisq"])
+            if before <= 0 or (before - after) / before < component_improvement:
+                outcomes.append("no gain")
+                continue
+            accepted = (trial, candidate)
+            if number:
+                logger.info("difmapy modelfit: component {} seeded at residual peak {} ({:.1f} sigma at {:+.1f}, "
+                            "{:+.1f} mas) after {}", len(trial.model), number + 1, seed[2] / rms, seed[0], seed[1],
+                            ", ".join(outcomes))
             break
-        before, after = float(fit["rchisq"]), float(candidate["rchisq"])
-        if before <= 0 or (before - after) / before < component_improvement:
-            stopped = "additional component did not improve the fit"
+        if accepted is None:
+            stopped = "additional component fit rejected" if "no gain" not in outcomes else \
+                "additional component did not improve the fit"
             break
-        obs, fit = trial, candidate
+        obs, fit = accepted
     report = {**fit, "components": list(obs.model), "method": "modelfit", "stopped": stopped}
     logger.info("difmapy modelfit model: {} component(s), rchisq {:.4g}, {}",
                 len(report["components"]), float(fit["rchisq"]), stopped)
@@ -1129,7 +1184,7 @@ def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0
 
 
 #: Revision tag recorded in the image report with the modelfit settings (bump when the defaults change).
-MODELFIT_REVISION = 4
+MODELFIT_REVISION = 5
 
 #: Most Gaussians a source's model takes by default (``[imaging].max_components``, ``[selfcal].model_components``).
 #: Each one past the first is kept only when the data ask for it (:func:`fit_image_model`): a residual peak of

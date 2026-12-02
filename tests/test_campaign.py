@@ -854,3 +854,39 @@ def test_a_station_whose_apriori_sefd_jumps_between_epochs_is_reported():
     assert set(found["AT"]["off"]) == {"D"}
     assert set(found["PA"]["off"]) == {"A", "B"}
     assert sefd_outliers({"HH": {"B": 630, "C": 3000}})["HH"]["off"].keys() == {"B", "C"}
+
+
+def _variability(variable=None, structure=None):
+    return lambda observations, sources: {"sources": {}, "common": {}, "variable": variable or {},
+                                          "structure": structure or {}, "calibration": {}, "messages": []}
+
+
+def test_a_variable_calibrator_gets_no_joint_model(rig, monkeypatch):
+    """V589: refined against one joint structure, the variable J1346-6024 fitted worse in every epoch."""
+    vlbi, observations = make_campaign(rig)
+    monkeypatch.setattr(campaign, "check_variability", lambda observations, sources: _variability(
+        variable={s: {"E1": 0.8, "E2": 1.3} for s in sources})(observations, sources))
+    report = campaign.combine_epochs(vlbi)
+    assert rig.calls["joint_model"] == []
+    assert all(record.get("skipped") == "variable" for record in report["calibrators"].values())
+    assert report["calibrators"] and not report["failed"]
+    path = campaign.campaign_dir(observations) / f"{campaign.campaign_name([o.project_code for o in observations])}.campaign.json"
+    assert "joint model" not in campaign.stale_reason(observations, path, report)
+
+
+def test_joint_skip_variable_false_refines_anyway(rig, monkeypatch):
+    vlbi, _ = make_campaign(rig, config={"selfcal": {"joint_skip_variable": False}})
+    monkeypatch.setattr(campaign, "check_variability", lambda observations, sources: _variability(
+        variable={s: {"E1": 0.8, "E2": 1.3} for s in sources})(observations, sources))
+    campaign.combine_epochs(vlbi)
+    assert len(rig.calls["joint_model"]) >= 1
+
+
+def test_an_epoch_whose_structure_alone_changed_is_left_out_of_the_joint_model(rig, monkeypatch):
+    vlbi, observations = make_campaign(rig)
+    odd = observations[1].project_code
+    monkeypatch.setattr(campaign, "check_variability", lambda obs, sources: _variability(
+        structure={s: {odd: 1.6} for s in sources})(obs, sources))
+    report = campaign.combine_epochs(vlbi)
+    for record in report["calibrators"].values():
+        assert odd not in record["epochs"] and len(record["epochs"]) == len(observations) - 1

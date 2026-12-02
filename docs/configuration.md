@@ -310,6 +310,7 @@ Controls `obs.selfcal`. Not implemented for the CASA backend yet — see
 | `ampphase_rounds` | int | `5` | Number of amplitude+phase self-calibration iterations |
 | `convergence_threshold` | float | `0.05` | Stop iterating when dynamic range improvement falls below this fraction |
 | `model_components` | int | `5` | Most Gaussians of the structured model a calibrator is self-calibrated against at the end of its session; each one past the first is kept only when the data ask for it (see `[imaging].component_sigma`, `component_improvement`) |
+| `joint_skip_variable` | bool | `true` | Multi-epoch stage: no joint model for a calibrator that varies between epochs beyond the factors common to all sources (each epoch keeps its own self-calibration); an epoch where one source alone changed shape is left out of its joint model |
 | `check_refine` | bool | `true` | Phase-self-calibrate a check source the phase referencing detects at `check_min_snr` or more, and apply its phases to the targets (its own images stay phase-referenced: the check) |
 | `check_min_snr` | float | `20.0` | Peak of the check source's phase-referenced robust-0 image over the thermal noise its weights predict, needed for `check_refine` |
 | `check_solint` | string | `"30min"` | Solution interval of the check source's phase self-calibration |

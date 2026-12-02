@@ -198,9 +198,13 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - One joint structure degrades a variable calibrator: refitting the same data, J1346-6024 fits worse in every epoch
   with its joint refinement than without (reduced chi-squared x1.3-2.3, DR r2 330 -> 111 in A), while the steady
   J1355-6326 gains (C: DR 991 -> 1169). Only the warning for now (time-variable models to come).
-- Per-epoch DR in the campaign record also moves with the modelfit path: on an 8192-px map the 5th component of
-  V589C J1355-6326 was seeded on a sidelobe of its unmodelled halo (a point there fits to zero flux) and rejected,
-  leaving the halo in the residuals (DR 149 vs 1169 for a fit that captured it). Compare fits, not only images.
+- `[selfcal].joint_skip_variable` (true): a calibrator the check finds variable gets no joint model (each epoch keeps
+  its own self-calibration), and an epoch where one source alone changed shape is left out of its joint model.
+- Modelfit seeding (`fit_image_model`, MODELFIT_REVISION 5): the brightest residual pixel can be a sidelobe of
+  emission no component describes yet. On an 8192-px map V589C J1355-6326's 5th component was seeded 3 mas from
+  the core (a point there fits to zero flux) and rejected, leaving its halo in the residuals (DR 149). When the
+  brightest seed is rejected or gains nothing, up to `SEED_ALTERNATIVES` further local maxima (2 beams apart) are
+  tried: the 25-mas one took the reduced chi-squared 9.1 -> 5.7, DR 1462. Compare fits, not only images.
 
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
