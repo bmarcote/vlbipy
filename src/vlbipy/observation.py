@@ -9,6 +9,7 @@ via ``vlbiobs["CODE"]`` / ``vlbiobs.observations`` for power users.
 """
 from __future__ import annotations
 
+import difflib
 import json
 from pathlib import Path
 from typing import Optional
@@ -516,6 +517,15 @@ class Observation:
         elif dropped:
             logger.info("[{}] declared but not observed in this epoch (ignored here): {}",
                         self.project_code, ", ".join(dropped))
+        # A declared name that is one or two characters off an observed source without a role is a typo, not a
+        # source this epoch skipped: the run would go on with that source's role inferred from the data, or none.
+        undeclared = [name for name in metadata.source_names if name not in self.sources.names]
+        for name in dropped:
+            close = difflib.get_close_matches(name, undeclared, n=1, cutoff=0.8)
+            if close:
+                warnings.warn(f"{self.project_code}: declared source {name} is not in the data, but {close[0]} is "
+                              f"and has no declared role; a typo in the [sources] configuration (or the command "
+                              f"line)?", key=("source_typo", self.project_code, name))
         return dropped
 
     def _load_metadata_cache(self) -> Optional[ObsMetadata]:
@@ -642,7 +652,14 @@ class Observation:
             return
         if from_step:
             if from_step not in STEP_ORDER:
-                raise StepError(from_step, f"unknown step {from_step!r}; known steps: "
+                hint = ""
+                if from_step.startswith(PER_SOURCE_STEP_PREFIXES) or from_step in PER_SOURCE_STEPS:
+                    # Every --from-step re-runs all of them; the self-calibrations run after ai_flag_distribution.
+                    hint = (f"; {from_step!r} is a per-source step, which any --from-step re-runs with all the "
+                            f"others: --from-step flag_smart_target redoes the least, and --from-step "
+                            f"ai_flag_distribution --restore-flags also takes the flags back to before the "
+                            f"self-calibration")
+                raise StepError(from_step, f"unknown step {from_step!r}{hint}; known steps: "
                                 f"{', '.join(STEP_ORDER)}")
             logger.info("[{}] resuming from {}", self.project_code, from_step)
             self._state.invalidate_downstream(from_step, STEP_ORDER)

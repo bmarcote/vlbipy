@@ -235,3 +235,31 @@ def test_inferred_roles_are_persisted_and_reused_by_a_later_run(tmp_path, monkey
     assert {n: r.value for n, r in reused.items()} == {n: r.value for n, r in roles.items()}
     assert len(surveys) == 1
     assert again.sources.phase_referencing == {"TGT": ["CAL"]}
+
+
+def test_a_declared_name_one_digit_off_an_observed_source_is_reported_as_a_typo(tmp_path):
+    """``--phasecal J346-6024`` for J1346-6024: the run went on with the calibrator's role inferred, silently."""
+    from vlbipy import VLBIObs
+    from vlbipy.logging_utils import warnings
+    from vlbipy.models import ObsMetadata
+
+    warnings.reset()
+    observation = VLBIObs(project="P1", network="LBA", backend="casa", work_dir=str(tmp_path), target="J1405-6118",
+                          phasecal=["J346-6024", "J1355-6326"], fringe_finder="ABSENT")["P1"]
+    observation._metadata = ObsMetadata(project_code="P1", source_names=["1057-797", "J1346-6024", "J1355-6326",
+                                                                          "J1405-6118"])
+    assert sorted(observation.restrict_sources_to_data()) == ["ABSENT", "J346-6024"]
+    typos = [w for w in warnings.summary() if "typo" in w]
+    assert len(typos) == 1 and "J346-6024" in typos[0] and "J1346-6024" in typos[0]   # ABSENT: just not observed
+    warnings.reset()
+
+
+def test_from_step_on_a_per_source_step_says_which_step_to_use(tmp_path):
+    import pytest
+
+    from vlbipy import VLBIObs
+    from vlbipy.errors import StepError
+
+    observation = VLBIObs(project="P1", network="LBA", backend="dummy", work_dir=str(tmp_path))["P1"]
+    with pytest.raises(StepError, match="per-source step.*flag_smart_target"):
+        observation.prepare_run(from_step="selfcal_J1346-6024")
