@@ -165,13 +165,19 @@ class PhaseRefPlan:
     def apply_to(self, source: str, others: Iterable[str]) -> Optional[str]:
         """The fields the self-calibration tables of reference ``source`` go to; None = the default ones.
 
-        ``sequential``: itself, the references after it and the receivers. ``interpolate``: itself and the
-        receivers (each reference is calibrated on its own; :func:`transfer_chain` replaces the receivers'
+        ``sequential`` and ``time``: itself, the references after it and the receivers. ``interpolate``: itself and
+        the receivers (each reference is calibrated on its own; :func:`transfer_chain` replaces the receivers'
         copies by the interpolated ones). Otherwise None: every field ``others`` lists.
+
+        ``time`` self-calibrates its references in turn too, each on data already corrected by the ones before
+        it, so a later reference's tables are a correction to the earlier ones' - interpolated from its own scans,
+        they only add noise to an earlier reference, which its own self-calibration had already fit. V589A
+        (2026-12-02): J1346-6024's tables, applied back to J1355-6326, raised its rms from 0.97 to 2.2 mJy/beam.
         """
-        if source not in self.references or self.strategy not in ("sequential", "interpolate"):
+        if source not in self.references or self.strategy not in ("sequential", "interpolate", "time"):
             return None
-        later = self.references[self.references.index(source) + 1:] if self.strategy == "sequential" else []
+        later = self.references[self.references.index(source) + 1:] if self.strategy in ("sequential", "time") \
+            else []
         wanted = {source, *later, *self.receivers}
         return ",".join(name for name in others if name in wanted)
 

@@ -57,7 +57,12 @@ def test_where_the_tables_of_each_reference_go():
     assert sequential.apply_to("C2", everyone) == "T,C2,CHECK"     # never back onto the brighter C1
     interpolate = PhaseRefPlan("interpolate", references=["C1", "C2"], receivers=["T", "CHECK"])
     assert interpolate.apply_to("C1", everyone) == "C1,T,CHECK"
-    assert PhaseRefPlan("time", references=["C1", "C2"]).apply_to("C1", everyone) is None
+    # time: solved in turn like sequential, so a later reference's tables never go back onto an earlier one
+    # (V589A: J1346-6024's tables on J1355-6326 raised its rms from 0.97 to 2.2 mJy/beam).
+    time = PhaseRefPlan("time", references=["C1", "C2"], receivers=["T", "CHECK"])
+    assert time.apply_to("C1", everyone) == "C1,T,C2,CHECK"
+    assert time.apply_to("C2", everyone) == "T,C2,CHECK"
+    assert PhaseRefPlan("single", references=["C1"]).apply_to("C1", everyone) is None
     assert sequential.apply_to("T", everyone) is None
 
 
