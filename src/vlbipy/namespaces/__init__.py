@@ -1985,6 +1985,56 @@ class FlagNamespace(Namespace):
         """Flag autocorrelations."""
         return self._run("autocorr", force=force)
 
+    def tsys_excess(self, *, force: bool = False) -> int:
+        """Flag the targets (and check sources) of an antenna while its measured Tsys is far above its quiet level.
+
+        ``[flagging].tsys_excess_factor`` (4; 0 turns it off) times the antenna's median Tsys
+        (:func:`vlbipy.flag_cmd.tsys_excess_ranges`, on the raw SYSCAL measurements). The calibrators keep those
+        data: their self-calibration measures what the a-priori calibration missed then. ``tsys_excess_fields =
+        "all"`` flags every field. Returns the number of time ranges flagged.
+        """
+        from ..flag_cmd import tsys_excess_commands, tsys_excess_ranges
+        obs = self._obs
+        step = "flag_tsys_excess"
+        if not obs._state.should_run(step, force=force):
+            return 0
+        cfg = obs.config.get("flagging", {})
+        factor = float(cfg.get("tsys_excess_factor", 4.0) or 0.0)
+        if factor <= 0 or not self._backend.requires_data_files:
+            obs._state.mark_complete(step, outputs=[])
+            return 0
+        observed = list(obs.metadata.source_names) if obs.metadata else list(obs.sources.names)
+        if str(cfg.get("tsys_excess_fields", "targets")).lower() == "all":
+            fields = observed
+        else:
+            fields = [s.name for s in obs.sources.targets + list(getattr(obs.sources, "check_sources", []))
+                      if s.name in observed]
+        if not fields:
+            obs._state.mark_complete(step, outputs=[])
+            return 0
+        from ..ai.tsys import read_syscal
+        ms = self._backend.ms_path(self._code)
+        try:
+            ranges = tsys_excess_ranges(read_syscal(ms), factor=factor)
+        except Exception as exc:  # noqa: BLE001 - no SYSCAL (VLBA, nominal Tsys): nothing to judge
+            logger.info("flag.tsys_excess: no measured Tsys to judge ({})", exc)
+            obs._state.mark_complete(step, outputs=[])
+            return 0
+        if ranges:
+            commands = tsys_excess_commands(ranges, fields)
+            self._backend.tasks.flagdata(vis=str(ms), mode="list", inpfile=commands, flagbackup=False,
+                                         action="apply")
+            hours = {}
+            for name, start, end in ranges:
+                hours[name] = hours.get(name, 0.0) + (end - start) / 3600.0
+            logger.info("flag.tsys_excess: {} on {} where the Tsys exceeds {:g}x its quiet level ({})",
+                        ", ".join(f"{n} {h:.1f} h" for n, h in hours.items()), ", ".join(fields), factor,
+                        f"{len(ranges)} range(s)")
+        else:
+            logger.info("flag.tsys_excess: no antenna's Tsys exceeds {:g}x its quiet level", factor)
+        obs._state.mark_complete(step, outputs=[f"{len(ranges)} ranges"])
+        return len(ranges)
+
     def edges(self, *, force: bool = False, edge_channels: Optional[int] = None,
               table: Optional[CalTable] = None, plot: bool = True, step: str = "flag_edges",
               **kwargs) -> dict:
@@ -3813,9 +3863,75 @@ class SelfcalNamespace(Namespace):
             if obs.flag.smart_enabled():
                 obs.flag.smart_outliers(stage="target", force=force)
             obs.export.per_source(force=True)
+            if self._amplitude_from_calibrators(with_data, finders, references, force=force):
+                obs.calibrate.apply(force=True, defer=True)
+                obs.export.per_source(force=True)
             if emerlin_antennas(obs):
                 obs.calibrate.emerlin_check(stage="selfcal")
         return results
+
+    def _amplitude_from_calibrators(self, with_data: set, finders: list, references: list, *,
+                                    force: bool = False) -> bool:
+        """The amplitude corrections the calibrators agree on (:mod:`vlbipy.solvers.ampcal`); True when they changed
+        the chain.
+
+        From the calibrated split of every calibrator: the static level of each antenna's subbands (all
+        calibrators) and their time behaviour where the phase calibrators agree, as ``ampcal_subband`` applied to
+        every field; and the calibrators' per-scan amplitude self-calibration where they agree, as ``ampcal_band``
+        applied to the receivers only (the calibrators keep their own). ``[selfcal.amplitude]``: ``enabled``
+        (true), ``window`` (1800 s), ``min_band_change`` (0.03), ``min_subband_change`` (0.01), ``static_sigma``
+        (2). A failure warns and leaves the chain as it was.
+        """
+        from ..solvers import ampcal
+        obs = self._obs
+        cfg = dict(self._config().get("amplitude", {}))
+        step = "ampcal"
+        if not cfg.get("enabled", True) or not obs._state.should_run(step, force=force):
+            return False
+        obs.drop_gaintables({step})
+        calibrators = {name: obs.clean.split_ms(name) for name in list(dict.fromkeys(finders + references))
+                       if name in with_data}
+        calibrators = {name: path for name, path in calibrators.items() if Path(path).is_dir()}
+        if not calibrators:
+            obs._state.mark_complete(step, outputs=[])
+            return False
+        refs = {name: calibrators[name] for name in references if name in calibrators}
+        ampt = {name: t.path for name in refs for t in obs.gaintables
+                if t.cal_type == f"selfampt_{name}" and Path(t.path).is_dir()}
+        receivers = [name for name in obs.phaseref_plan().receivers if name in with_data]
+        try:
+            out = ampcal.solve(str(self._backend.ms_path(self._code)), refs, calibrators, ampt,
+                               Path(obs.work_dir) / "caltables", self._code,
+                               window=float(cfg.get("window", ampcal.WINDOW)),
+                               min_band_change=float(cfg.get("min_band_change", ampcal.MIN_BAND_CHANGE)),
+                               min_subband_change=float(cfg.get("min_subband_change", ampcal.MIN_SUBBAND_CHANGE)),
+                               static_sigma=float(cfg.get("static_sigma", ampcal.STATIC_SIGMA)))
+        except Exception as exc:  # noqa: BLE001 - the self-calibrated chain stands without it
+            obs._state.mark_failed(step, str(exc))
+            warnings.warn(f"{self._code}: amplitude corrections from the calibrators failed ({exc})")
+            return False
+        report_path = Path(obs.work_dir) / "selfcal" / f"{self._code}.ampcal.json"
+        report_path.write_text(json.dumps(out["report"], indent=2, default=str), encoding="utf-8")
+        changed = False
+        if out["subband"]:
+            obs.add_gaintable(CalTable(cal_type="ampcal_subband", path=out["subband"], interp="linear", snr=0.0),
+                              step)
+            changed = True
+        if out["band"] and receivers:
+            obs.add_gaintable(CalTable(cal_type="ampcal_band", path=out["band"], interp="linear",
+                                       apply_to=",".join(receivers), snr=0.0), step)
+            changed = True
+        report = out["report"]
+        logger.info("selfcal[ampcal]: subband levels corrected for {} antenna(s), subband time behaviour for {}, "
+                    "band time behaviour transferred to {} for {} ({})",
+                    len(report["static_percent"]), len(report["subband_time_percent"]),
+                    ", ".join(receivers) or "no receiver",
+                    ", ".join(f"{a} up to {v:.0f}%" for a, v in report["band_percent"].items()) or "no antenna",
+                    report_path.name)
+        obs._state.mark_complete(step, outputs=[t.path for t in obs.gaintables if t.step == step])
+        if changed:
+            obs._chain_changed_after_selfcal = True
+        return changed
 
 
     def _refine_from_check_sources(self, with_data: set, *, force: bool = False) -> dict:

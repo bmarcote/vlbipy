@@ -116,6 +116,7 @@ obs.calibrate                               # a namespace lists its operations
 | `ai_prediagnostic` | S6 | raw data with the a-priori flags only (flag version `ai_apriori`): antenna problems, Tsys plan |
 | `a_priori` | S5-S6 | Tsys (repaired by the AI plan) + gain curve; EOP and ACCOR for DiFX; TEC below 8 GHz |
 | `flag_apriori`, `flag_from_file`, `flag_autocorr` | S4 | observatory flags, user flag file, autocorrelations |
+| `flag_tsys_excess` | S6 | an antenna on the targets while its measured Tsys exceeds 4x its quiet level (weather) |
 | `plot_raw` | S7 | raw diagnostics: scan SNR, auto/cross spectra, time evolution |
 | `flag_quack`, `flag_tfcrop`, `flag_smart_precal` | S4, S8 | measured or configured quack; on the raw calibrators the smart (antenna-based) outlier pass on dask-ms, else per-baseline tfcrop |
 | `flag_weak_polarization` | S8 | a receptor much weaker than its pair is flagged before any solve averages it in |

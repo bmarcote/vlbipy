@@ -438,6 +438,23 @@ def plan(syscal: dict, findings: list[dict], trend_checks: Optional[dict] = None
             if decision["action"] == "keep":
                 decision["action"] = "rescale"
         decisions[key] = decision
+    # One opacity exponent per antenna and hand: absorption does not change across a band of ~100 MHz, and
+    # exponents fitted subband by subband differ by their noise (V589B AT: 1.58-1.86), which at a Tsys six
+    # times its quiet level puts ~20% steps between subbands. The median applies to every subband of that antenna
+    # and hand when the rule fired in at least half of them; otherwise to none.
+    fitted: dict = {}
+    for (antenna, _, hand), decision in decisions.items():
+        fitted.setdefault((antenna, hand), []).append(decision.get("exponent"))
+    for (antenna, _, hand), decision in decisions.items():
+        values = [v for v in fitted[(antenna, hand)] if v is not None]
+        if not values:
+            continue
+        if 2 * len(values) >= len(fitted[(antenna, hand)]):
+            decision["exponent"] = float(np.median(values))
+            decision["reason"] = (decision["reason"] + "; " if decision["reason"] else "") + \
+                f"opacity exponent {decision['exponent']:.2f}, the median of the antenna's subbands"
+        else:
+            decision.pop("exponent", None)
     for key, decision in decisions.items():
         if decision["action"] == "substitute":         # the series is the partner's now, and so is its field test
             partner = decisions.get((key[0], key[1], decision["source_hand"]), {})

@@ -33,6 +33,7 @@ class FakeObs:
         return {"fit_before": {"chisq": 100.0}, "fit_after": {"chisq": 50.0}, "nbadsol": 0, "nbins": NT}
 
     def savecaltable(self, path, **kwargs):
+        self.saved = kwargs
         return {"path": path}
 
     def set_gains(self, amp, phs=None, bad=None):
@@ -63,6 +64,8 @@ def test_the_difmap_state_follows_the_normalised_table_and_a_runaway_station_is_
     assert np.allclose(phs, 0.3)
     assert not bad.any()
     assert set(report["runaway"]) == {"HH"}
+    # A time a station has no data is written flagged, not as a unity gain (V589D HB, read by solvers/ampcal).
+    assert obs.saved.get("flag_uncalibrated") is True
 
 
 def test_the_phase_ladder_runs_again_after_the_amplitude_calibration(monkeypatch, tmp_path):

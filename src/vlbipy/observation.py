@@ -50,6 +50,7 @@ PROJECT_FILENAME = ".project.json"
 #: in and use the same names the steps record themselves under.
 STEP_ORDER = [
     "import_data", "ai_prediagnostic", "a_priori", "flag_apriori", "flag_from_file", "flag_autocorr",
+    "flag_tsys_excess",
     "plot_raw", "flag_quack", "flag_tfcrop", "flag_smart_precal", "flag_weak_polarization",
     "scan_snr", "initial_calibration", "fringefit", "bandpass",
     "initial_calibration_sbd2", "fringefit_mbd2", "flag_edges",
@@ -63,7 +64,7 @@ STEP_ORDER = [
 #: Steps recorded per source after the split (``selfcal_<source>``, ``joint_<source>``, ``clean_<source>``) and the
 #: products made from them: not in :data:`STEP_ORDER`, but after every step in it.
 PER_SOURCE_STEP_PREFIXES = ("selfcal_", "joint_", "clean_", "checkcal_")
-PER_SOURCE_STEPS = ("epoch_products", "final_plots")
+PER_SOURCE_STEPS = ("epoch_products", "final_plots", "ampcal")
 
 
 def _transfer_only_change(stored: dict, key: dict) -> Optional[list]:

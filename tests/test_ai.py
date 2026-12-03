@@ -304,3 +304,26 @@ def test_subband_only_tsys_excursion_the_data_do_not_follow_is_levelled_across_s
     checks = {("WB", 1, h): {"slope": 0.95, "corr": 0.97, "fast_slope": 0.9, "fast_corr": 0.9, "fast_rms": 0.2}
               for h in (0, 1)}
     assert not tsys.plan(syscal, list(findings.values()), checks)[("WB", 1, 0)].get("level_across_subbands")
+
+
+def test_one_opacity_exponent_per_antenna_and_hand():
+    """V589B AT: exponents fitted subband by subband (1.58-1.86) put ~20 % steps between subbands at a Tsys six
+    times its quiet level; the median of the antenna's subbands applies to all of them."""
+    from vlbipy.ai import tsys
+    ntime, nspw = 120, 4
+    time = np.repeat(np.arange(ntime) * 60.0, nspw)
+    spw = np.tile(np.arange(nspw), ntime)
+    value = 60.0 * np.repeat(np.linspace(1.0, 6.0, ntime), nspw)
+    syscal = {"time": time, "antenna": np.zeros(time.size, int), "spw": spw, "tsys": np.stack([value, value], 1),
+              "scan": np.ones(time.size, int), "field": np.zeros(time.size, int), "antennas": np.array(["AT"])}
+    findings = tsys.assess(syscal)
+    slopes = {0: 1.58, 1: 1.64, 2: 1.80, 3: 1.86}
+    checks = {("AT", s, h): {"slope": slopes[s], "corr": 0.98, "fast_slope": 0.5, "fast_corr": 0.9, "fast_rms": 0.1}
+              for s in range(nspw) for h in (0, 1)}
+    decisions = tsys.plan(syscal, findings, checks)
+    exponents = [decisions[("AT", s, 0)]["exponent"] for s in range(nspw)]
+    assert exponents == [pytest.approx(1.72)] * nspw
+    # The rule fired in one subband of four only: not applied.
+    checks = {key: dict(c, slope=1.0 if key[1] else 1.8) for key, c in checks.items()}
+    decisions = tsys.plan(syscal, findings, checks)
+    assert all("exponent" not in decisions[("AT", s, 0)] for s in range(nspw))

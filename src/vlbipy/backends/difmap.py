@@ -260,7 +260,8 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     ``solint`` against the converged model, keeps them only when the fit improves by ``min_improvement``, and then
     reduces them to one curve per station (median over the IFs, which the Bayesian gscale has levelled) divided by
     its own median over time - so the level stays the Bayesian one and only the shape is added. A correction more
-    than ``max_factor`` from that median is written flagged: the station had no usable signal then.
+    than ``max_factor`` from that median is written flagged: the station had no usable signal then; so is a time
+    the station has no data (no solution was ever applied there).
 
     The solve lets the flux scale float (``float_scale=True``): difmap otherwise holds the *mean* gain of every IF
     at one, so a station that needs a large correction drags all the others with it - on EB104G T6 (median x2.8,
@@ -330,8 +331,10 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
                     "does not constrain them: no signal, or a model that is ~0 on their baselines); they keep their "
                     "Bayesian level", ", ".join(runaway), ", ".join(f"x{v:.3g}" for v in runaway.values()))
     curve = np.where(dead, np.nan, curve)
+    # A station without data at a time (V589D HB: not up until 6.5 h) has no solution there: written flagged, not as a
+    # unity gain that the amplitude transfer (solvers/ampcal) would read as a measured "no change" between real ones.
     info = trial.savecaltable(f"{prefix}.ampt", outformat="CASA", ms=str(parent_ms), solutions=sol, quiet=False,
-                              verbose=False)
+                              verbose=False, flag_uncalibrated=True)
     report["table"] = str(info.get("path", f"{prefix}.ampt"))
     report["range"] = {names[a]: [float(np.nanmin(curve[:, a])), float(np.nanmax(curve[:, a]))]
                        for a in range(min(len(names), curve.shape[1]))

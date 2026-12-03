@@ -211,3 +211,28 @@ def test_check_refine_false_leaves_the_targets_alone(tmp_path, monkeypatch):
     obs = _with_check_source(_obs(tmp_path))
     obs.config = {"selfcal": {"check_refine": False}}
     assert SelfcalNamespace(obs)._refine_from_check_sources(set(FIELDS)) == {} and obs.gaintables == []
+
+
+def test_the_amplitude_corrections_reach_every_field_and_the_band_part_the_receivers(tmp_path, monkeypatch):
+    from vlbipy.solvers import ampcal
+    seen = {}
+
+    def solve(parent, refs, calibrators, ampt, out_dir, code, **kwargs):
+        seen.update(refs=dict(refs), calibrators=dict(calibrators), ampt=list(ampt))
+        for name in ("ampcal_subband", "ampcal_band"):
+            (tmp_path / name).mkdir()
+        return {"subband": str(tmp_path / "ampcal_subband"), "band": str(tmp_path / "ampcal_band"),
+                "report": {"static_percent": {"AT": {}}, "subband_time_percent": {}, "band_percent": {"AT": 20.0}}}
+
+    monkeypatch.setattr(ampcal, "solve", solve)
+    obs = _obs(tmp_path, references=("PC",), receivers=("TGT", "CHK"))
+    for name in FIELDS:
+        (tmp_path / f"{name}.ms").mkdir()
+    obs.clean = SimpleNamespace(split_ms=lambda source, **kw: str(tmp_path / f"{source}.ms"))
+    (tmp_path / "selfcal").mkdir()
+    obs._state.mark_failed = lambda *a, **kw: None
+    assert SelfcalNamespace(obs)._amplitude_from_calibrators(set(FIELDS), ["FF"], ["PC"])
+    assert set(seen["calibrators"]) == {"FF", "PC"} and set(seen["refs"]) == {"PC"}
+    by_type = {t.cal_type: t.apply_to for t in obs.gaintables}
+    assert by_type == {"ampcal_subband": "", "ampcal_band": "TGT,CHK"}
+    assert obs._chain_changed_after_selfcal

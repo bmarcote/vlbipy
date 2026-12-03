@@ -206,6 +206,51 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   brightest seed is rejected or gains nothing, up to `SEED_ALTERNATIVES` further local maxima (2 beams apart) are
   tried: the 25-mas one took the reduced chi-squared 9.1 -> 5.7, DR 1462. Compare fits, not only images.
 
+## Calibrated amplitudes across time and subbands (V589, 2026-12-03)
+
+- Only AT, MP and PA have a measured Tsys, one value per 64-MHz IF (spw 0-3 / 4-7); the other LBA stations carry
+  1.0. Neither the scalar bandpass (one gaincal factor per antenna and subband) nor the Bayesian per-IF gains
+  (corrections only for stations "clearly off" against a 10 % prior) removed per-subband steps of 1-3 %.
+- V589B, rain at the ATCA (raw Tsys 60 -> 250-430 K): the AI Tsys repair's opacity rule raised AT's Tsys to a power
+  fitted per subband (1.58-1.86), the applied Tsys reached 3x the measured one; AT's amplitudes came out x0.83 /
+  x0.91 / x1.31 in three stretches (identical on both phase calibrators, whose per-scan amp self-cal removed it -
+  the target got none), with a ~15 % step between its lower and upper four subbands. `plan` now uses the median
+  exponent of the antenna's subbands for all of them (or none when the rule fires in fewer than half).
+- `solvers/ampcal.py`, `SelfcalNamespace._amplitude_from_calibrators` (step `ampcal`, after the final split of the
+  self-cal stage): per scan, the ratio of each subband to the mean of the subbands on every baseline (no model:
+  structure varies <= 1 % across 128 MHz) solved per antenna; static levels from every calibrator (applied where
+  > 2 sigma); time behaviour per subband and, from the calibrators' `selfampt` tables, per band, kept only where the
+  phase calibrators agree: curves correlated >= 0.5 over the observation, both > 2 sigma, within 50 % of each
+  other, then the smaller (minmod). A sign test alone passed 9-21 % for stations whose curves are uncorrelated
+  (model errors). `ampcal_subband` goes to every field, `ampcal_band` to the receivers. V589B: AT only (and MP's
+  own Tsys rise, 9 %); V589A: no time behaviour, static <= 1.2 %.
+- Time behaviour = gate x values. Gate (`episodes`): the calibrators' 30-min smoothed curves correlate (>= 0.5)
+  and depart the same way, each > 2 sigma, in >= half of an antenna's subbands, widened by window/2; no ratio
+  test (V589D KE: x1.25 on J1355, x1.6 on J1346 for hours - a 50 % ratio test cut 40 min out, a 30 % jump on the
+  target). Values (`combine`): each calibrator's scans interpolated (`interpolate`), their error-weighted mean
+  where they agree within 2 sigma of the difference, else the smaller departure (minmod), else 0. V589B AT's
+  half-band step (lower vs upper four subbands, +15..+25 % at 7.97-8.8 h, +5..+11 % at 9.1-9.9 h, the same on
+  both calibrators scan after scan, not in AT's Tsys, barely in its autocorrelations): smoothed minmod values began
+  13 min late and moved in 20 % steps; per-scan minmod tested per subband passed some subbands only and re-centring
+  halved it. Leave-one-scan-out, smoothed / interpolated / pooled estimates all leave 4-5 % (15 % uncorrected).
+- The `selfampt` tables repeat each scan's solution on every integration (`solutions` collapses the runs: the
+  scan-to-scan noise was 0 and every departure significant), and hold unity gains where a station had no data
+  (V589D HB, not up until 6.5 h: half its rows 1.000, 23 % steps). `savecaltable(flag_uncalibrated=True)` flags
+  only part of them (difmapy's `used` counts the constant Bayesian gscale as applied everywhere: 1432 of ~3750
+  on J1355, none on J1346), so `band_time_behaviour(coverage=...)` keeps only solutions of scans where the
+  antenna has data in ampcal's own subband measurements (`covered`). The median normalisation of the curve in
+  `time_amplitude_selfcal` still counts those unity entries (a station with < 50 % coverage keeps its raw level).
+- Per-scan per-subband changes of 2-14 % beyond the thermal noise are not shared by the two calibrators (and not
+  source structure, not autolevel/accor): no calibrator can transfer them; the consensus rules keep them out.
+- Checking uniformity of calibrated target data: per baseline, robust std of Re/Im x sqrt(w) per subband and hour
+  over the baseline's own (V589 after the fixes: 0.99-1.01, no excess kurtosis). Mask flagged samples as
+  `complex(nan, nan)`: `np.where(flag, np.nan, vis)` keeps imaginary parts of 0, which fake low noise and high
+  kurtosis wherever more data are flagged.
+- `flag.tsys_excess` (step `flag_tsys_excess`, `[flagging].tsys_excess_factor` 4): an antenna on the targets while
+  its raw Tsys exceeds 4x its median (V589B AT ~8.6-10.5 h); the calibrators keep those data.
+- Read Stokes I from the parallel hands only when measuring amplitudes yourself: averaging all four correlations
+  halves them except where a hand is flagged.
+
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
 - `vlbipy flag smart-outliers [--field F --column data|corrected --sigma --antenna-sigma --no-phases --dry-run]`,

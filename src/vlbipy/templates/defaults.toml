@@ -52,6 +52,9 @@ backup_flags = true          # save a restorable flag version before unflagging
 zarr_store = false           # dask-ms backend: also write <code>.zarr (lazy access; report without the MS)
 
 [flagging]
+tsys_excess_factor = 4.0      # flag an antenna on the targets while its measured Tsys exceeds this many times
+                             # its quiet level (bad weather); 0 = off
+tsys_excess_fields = "targets"  # "targets" (targets + check sources) or "all"
 # Keep the flags as every pipeline step finds them (a CASA flag version per step that changed them,
 # <ms>.flagversions/flags.pipeline_<step>), so `--from-step STEP --restore-flags` re-runs on the flags STEP had.
 snapshots = true
@@ -341,6 +344,16 @@ time_amplitude_transfer = false   # also apply a phase calibrator's time curve t
 
 # Antennas on the longest baselines, ignored until the model has converged on the rest of the
 # array; they join for a second selfcal loop against the improved model. Per network.
+# Amplitude corrections the calibrators agree on, after their self-calibration (vlbipy.solvers.ampcal): the
+# static level of every antenna's subbands (all calibrators, from ratios of subbands: no model), their time
+# behaviour and the calibrators' per-scan amplitude self-cal, each kept only where the phase calibrators agree.
+[selfcal.amplitude]
+enabled = true
+window = 1800.0              # s; smoothing for the calibrators' correlation test, longest gap interpolated
+min_band_change = 0.03       # smallest band change transferred to the targets
+min_subband_change = 0.01    # smallest subband change kept
+static_sigma = 2.0           # a static subband level is corrected beyond this many standard errors
+
 [selfcal.defer_antennas]
 EVN = ["Hh", "Ur", "T6", "Sh"]
 LBA = ["Hh"]

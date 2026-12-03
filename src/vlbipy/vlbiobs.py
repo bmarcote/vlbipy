@@ -603,6 +603,7 @@ class VLBIObs:
         # repair of the next step follows its plan.
         self.ai.prediagnose(force=force)
         self.calibrate.a_priori(force=force)                           # steps 5-6 (EOP, Tsys, GC)
+        self.flag.tsys_excess(force=force)                             # the targets in bad weather
         self.plot.diagnostics(column="data", label="raw", force=force)  # step 7
         self.flag.quack(force=force)                                   # step 7 (slewing)
         self.flag.initial(force=force)                                 # step 8
@@ -982,7 +983,10 @@ class VLBIObs:
         robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
         for name in self.imaging_sources(obs):
             # ``reimage``: the calibration changed since the self-cal session made its images.
-            if not reimage and name in obs._selfcal_results and obs._selfcal_results[name].images:
+            # The calibration changed after the self-calibration sessions (the amplitude corrections the
+            # calibrators agree on): their session images no longer show the final data.
+            fresh = not getattr(obs, "_chain_changed_after_selfcal", False)
+            if not reimage and fresh and name in obs._selfcal_results and obs._selfcal_results[name].images:
                 images[name] = ImageSet(obs._selfcal_results[name].images)   # imaged in its difmapy session
                 obs._state.mark_complete(f"clean_{name}", outputs=[i.paths.get("fits", "") for i in images[name]])
                 continue

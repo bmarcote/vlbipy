@@ -138,6 +138,8 @@ Source names must exactly match those in the data file. Both the new-style keys 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `flag_autocorrelations` | bool | `true` | Flag autocorrelation data |
+| `tsys_excess_factor` | float | `4.0` | Flag an antenna on the targets while its measured Tsys exceeds this many times its median (bad weather: its SNR and amplitude scale are gone); 0 turns it off |
+| `tsys_excess_fields` | string | `"targets"` | `"targets"` (targets and check sources; the calibrators keep the data their self-calibration measures) or `"all"` |
 | `edge_channels_fraction` | float | `0.05` | Fraction of channels flagged on each subband edge (used only when the edges are not measured) |
 | `quack_interval` | float | `0` | Seconds to flag at the start of every scan for every antenna; `[flagging.quack_antennas]` (`EF = 4`) overrides per antenna; when neither is set the slew is measured from the data |
 | `edge_outlier_sigma` | float | `6.0` | MAD sigmas defining the flat interior of a subband when measuring the edges |
@@ -311,6 +313,9 @@ Controls `obs.selfcal`. Not implemented for the CASA backend yet — see
 | `convergence_threshold` | float | `0.05` | Stop iterating when dynamic range improvement falls below this fraction |
 | `model_components` | int | `5` | Most Gaussians of the structured model a calibrator is self-calibrated against at the end of its session; each one past the first is kept only when the data ask for it (see `[imaging].component_sigma`, `component_improvement`) |
 | `joint_skip_variable` | bool | `true` | Multi-epoch stage: no joint model for a calibrator that varies between epochs beyond the factors common to all sources (each epoch keeps its own self-calibration); an epoch where one source alone changed shape is left out of its joint model |
+| `amplitude.enabled` | bool | `true` | `[selfcal.amplitude]`: after the self-calibration, correct what the calibrators agree on - the static level of each antenna's subbands (all calibrators, model-free subband ratios), their time behaviour, and (targets and check sources only) the calibrators' per-scan amplitude self-cal; each kept only where every phase calibrator departs the same way, by the smallest departure |
+| `amplitude.window` | float | `1800` | Time scale of the time behaviour [s]: the smoothing on which the calibrators' correlation is tested, and the longest gap between a calibrator's scans that its interpolation bridges (the values come from its scans, interpolated) |
+| `amplitude.min_band_change` / `min_subband_change` / `static_sigma` | float | `0.03` / `0.01` / `2` | Smallest band and subband changes kept; significance of a static subband level |
 | `check_refine` | bool | `true` | Phase-self-calibrate a check source the phase referencing detects at `check_min_snr` or more, and apply its phases to the targets (its own images stay phase-referenced: the check) |
 | `check_min_snr` | float | `20.0` | Peak of the check source's phase-referenced robust-0 image over the thermal noise its weights predict, needed for `check_refine` |
 | `check_solint` | string | `"30min"` | Solution interval of the check source's phase self-calibration |
