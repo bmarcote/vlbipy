@@ -4,6 +4,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from vlbipy.backends import difmap
 
@@ -120,3 +121,26 @@ def test_the_phase_ladder_runs_again_after_the_amplitude_calibration(monkeypatch
     assert events.index("amplitude") < [i for i, e in enumerate(events) if e == "phase"][1] < events.index("export_phase")
     assert report["phase_table"] == "p"
     assert [r.get("stage") for r in report["rounds"]] == [None, "after amplitude"]
+
+
+def test_a_station_up_for_part_of_the_run_is_levelled_on_the_times_it_was(monkeypatch, tmp_path):
+    """V589D HB had no data for the first 6.5 h: the solve left unity there, unsolved. Its median is taken over the
+    times it was solved only, and the times without data are null in the record (flagged in the table)."""
+    import json
+    raw = np.ones((NT, NIF, NANT))
+    raw[3:, :, 2] = (1.3 * np.array([1.0, 1.1, 0.9]))[:, None]
+    used = np.ones_like(raw, bool)
+    used[:3, :, 2] = False
+    sol = SimpleNamespace(amp=raw.copy(), phs=np.zeros_like(raw), used=used, bad=np.zeros_like(raw, bool),
+                          ref_mjd=59342.0, times=np.arange(NT) * 60.0, interval=np.full(NT, 60.0))
+    import difmapy.io.solutions as solutions
+    monkeypatch.setattr(solutions, "from_gain_table", lambda obs, since=None: sol)
+    obs = FakeObs()
+    trial, report = difmap.time_amplitude_selfcal(obs, str(tmp_path / "x"), "parent.ms")
+    assert report["accepted"]
+    assert np.allclose(sol.amp[3:, 0, 2], [1.0, 1.1, 0.9])
+    assert not sol.used[:3, :, 2].any()                       # flag_uncalibrated flags them
+    record = json.loads((tmp_path / "x.ampt.json").read_text())
+    assert record["gain"]["PA"][:3] == [None, None, None]
+    assert np.allclose(record["gain"]["PA"][3:], [1.0, 1.1, 0.9])
+    assert report["range"]["PA"] == pytest.approx([0.9, 1.1])

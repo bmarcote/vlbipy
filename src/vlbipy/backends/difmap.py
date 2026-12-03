@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 import os
 import subprocess
 import sys
@@ -261,7 +262,9 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     reduces them to one curve per station (median over the IFs, which the Bayesian gscale has levelled) divided by
     its own median over time - so the level stays the Bayesian one and only the shape is added. A correction more
     than ``max_factor`` from that median is written flagged: the station had no usable signal then; so is a time
-    the station has no data (no solution was ever applied there).
+    the station has no data (this solve applied no solution there: difmapy's export since the snapshot marks only
+    what was solved after it, so the gscale applied to every integration before does not count). Those times take
+    no part in the median either: a station up for only part of the run is levelled on the times it was.
 
     The solve lets the flux scale float (``float_scale=True``): difmap otherwise holds the *mean* gain of every IF
     at one, so a station that needs a large correction drags all the others with it - on EB104G T6 (median x2.8,
@@ -300,12 +303,16 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     if not accepted:
         return obs, report
     sol = from_gain_table(trial, since=snapshot)
+    # `used`: solved by this solve (difmapy >= the solution counts); the times a station had no data are not, and
+    # they neither enter its median nor are written as a measured gain.
     amp = np.where(sol.used & ~sol.bad & (sol.amp > 0), sol.amp, np.nan)            # (ntime, nif, nant)
-    with np.errstate(invalid="ignore"):
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)                                # all-NaN: no data then
         curve = np.nanmedian(amp, axis=1)                                              # (ntime, nant)
         level = np.nanmedian(curve, axis=0)                                            # (nant,)
         curve = curve / np.where(np.isfinite(level) & (level > 0), level, 1.0)[None, :]
-    curve = np.where(np.isfinite(curve), curve, 1.0)
+    solved = np.isfinite(curve)
+    curve = np.where(solved, curve, 1.0)
     names = list(trial.antennas)
     for name in held:
         if names.index(name) < curve.shape[1]:
@@ -330,7 +337,7 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
         logger.info("difmapy: the time-dependent amplitude solve moved {} by {} against the array as a whole (the model "
                     "does not constrain them: no signal, or a model that is ~0 on their baselines); they keep their "
                     "Bayesian level", ", ".join(runaway), ", ".join(f"x{v:.3g}" for v in runaway.values()))
-    curve = np.where(dead, np.nan, curve)
+    curve = np.where(dead | ~solved, np.nan, curve)
     # A station without data at a time (V589D HB: not up until 6.5 h) has no solution there: written flagged, not as a
     # unity gain that the amplitude transfer (solvers/ampcal) would read as a measured "no change" between real ones.
     info = trial.savecaltable(f"{prefix}.ampt", outformat="CASA", ms=str(parent_ms), solutions=sol, quiet=False,
@@ -343,7 +350,8 @@ def time_amplitude_selfcal(obs, prefix: str, parent_ms: str, *, solint: str = "s
     report["flagged"] = {names[a]: int(dead[:, a].sum()) for a in range(min(len(names), dead.shape[1])) if dead[:, a].any()}
     record = {"source": obs.source, "solint": solint, "improvement": improvement,
               "convention": "amplitude factor the visibilities of the station were multiplied by, normalised to its "
-                            "median over time (the level is the Bayesian gscale one); null = flagged (no signal). "
+                            "median over time (the level is the Bayesian gscale one); null = flagged (no signal, or "
+                            "no data then). "
                             "CASA tables store the reciprocal.",
               "times_mjd": [float(sol.ref_mjd + t / 86400.0) for t in np.asarray(sol.times, dtype=float)],
               "interval_sec": [float(v) for v in np.asarray(sol.interval, dtype=float)],

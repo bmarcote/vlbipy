@@ -235,11 +235,12 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   halved it. Leave-one-scan-out, smoothed / interpolated / pooled estimates all leave 4-5 % (15 % uncorrected).
 - The `selfampt` tables repeat each scan's solution on every integration (`solutions` collapses the runs: the
   scan-to-scan noise was 0 and every departure significant), and hold unity gains where a station had no data
-  (V589D HB, not up until 6.5 h: half its rows 1.000, 23 % steps). `savecaltable(flag_uncalibrated=True)` flags
-  only part of them (difmapy's `used` counts the constant Bayesian gscale as applied everywhere: 1432 of ~3750
-  on J1355, none on J1346), so `band_time_behaviour(coverage=...)` keeps only solutions of scans where the
-  antenna has data in ampcal's own subband measurements (`covered`). The median normalisation of the curve in
-  `time_amplitude_selfcal` still counts those unity entries (a station with < 50 % coverage keeps its raw level).
+  (V589D HB, not up until 6.5 h: half its rows 1.000, 23 % steps). difmapy's boolean `used` counted the constant
+  Bayesian gscale as applied everywhere, so `flag_uncalibrated` flagged only part of them (1432 of ~3750 on J1355,
+  none on J1346) and the median normalisation counted them (a station with < 50 % coverage kept its raw level).
+  difmapy now counts corrections per entry (`nsol`); an export since the snapshot marks as used only what that
+  solve solved: those times are flagged, out of the median, and null in `.ampt.json`. ampcal still keeps only
+  solutions of scans where the antenna has data in its own subband measurements (`covered`), for older tables.
 - Per-scan per-subband changes of 2-14 % beyond the thermal noise are not shared by the two calibrators (and not
   source structure, not autolevel/accor): no calibrator can transfer them; the consensus rules keep them out.
 - Checking uniformity of calibrated target data: per baseline, robust std of Re/Im x sqrt(w) per subband and hour
