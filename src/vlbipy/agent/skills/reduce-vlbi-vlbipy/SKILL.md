@@ -136,8 +136,10 @@ obs.calibrate                               # a namespace lists its operations
 | `split` | S16 | per-source MS + UVFITS |
 | `model_pass` | S10-S17 | re-solve against the calibrators' structure models when the phase calibrator is structured |
 
-After the split, per-source steps run (`selfcal_<source>`, `joint_<source>`, `clean_<source>`, `epoch_products`,
-`final_plots`). Resuming with `--from-step` forgets them and drops their tables. A re-run of the AI distribution
+After the split, per-source steps run (`selfcal_<source>`, `flag_phaseref_gaps`, `ampcal`, `joint_<source>`,
+`clean_<source>`, `epoch_products`, `final_plots`). `flag_phaseref_gaps` flags a target/check-source scan for an
+antenna, hand and subband when no phase-reference scan next to it on one side has usable data there (every flag of
+the references counts; `[flagging].phaseref_gaps`). Resuming with `--from-step` forgets them and drops their tables. A re-run of the AI distribution
 flagging restores its previous flags first. Every step keeps the flags it starts from (flag versions
 `pipeline_<step>`, only when they changed): `--restore-flags` puts back those of the first step to run, so a re-run does
 not flag on top of what the previous run's later steps flagged (`--scratch` implies it). On dask-ms every `apply` is

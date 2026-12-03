@@ -243,6 +243,23 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   solutions of scans where the antenna has data in its own subband measurements (`covered`), for older tables.
 - Per-scan per-subband changes of 2-14 % beyond the thermal noise are not shared by the two calibrators (and not
   source structure, not autolevel/accor): no calibrator can transfer them; the consensus rules keep them out.
+- Static subband levels differ between sources on AT (V589B, after the static correction, lower-minus-upper half:
+  J1355 +1.0..+1.5 %, J1346 -0.5..-1 % every hour, while the two are observed minutes apart; per-scan errors 0.06-0.2
+  %; R and L differ): source-dependent, so not an antenna gain any calibrator can transfer. The static level is the
+  SNR-weighted mean over every calibrator scan (V589B AT weights J1346 0.54, 1057-797 0.32, J1355 0.13), so J1355
+  keeps ~2 % AT-PA / AT-MP subband steps, and any change of the brightest calibrator's self-cal moves them (a
+  `--from-step split` re-run on flags of earlier runs gave J1346 a 0.1 % different flag set, beam 5.54 vs 5.28 mas,
+  other Bayesian gains: J1355's AT-PA steps changed by ~1 point in every hour).
+- Phase-reference gaps (`solvers/phaseref_gaps.py`, step `flag_phaseref_gaps`, after the self-cal stage's split):
+  a receiver scan is flagged for an antenna, hand and subband when no reference scan of the run next to it on one
+  side (reference scans up to the neighbouring receiver scan; fringe finders end a run, receivers before the first
+  reference are passed over; nothing after the last receiver scan = extrapolation) has an unflagged visibility of
+  it, read on the references' calibrated splits. The smart pass's own extension (`receiver_commands`) saw only
+  the flags it set: V589 kept 8-164 target cells per epoch with no reference scan on one side (a-priori, AI,
+  Tsys, ampt "no signal", absent antennas). "any" (default) keeps a target whose run still has the other
+  reference (V589 B T B A T A: A 2 min further); "every" flags next to any lost scan (3-13x more). Baseline-only
+  reference flags (outlier/AI passes) are not carried: both antennas stay solved. The derived self-cal tables
+  bridge lost scans with the coarser solints' value (0-5 deg scan-to-scan on V589): left unflagged.
 - Checking uniformity of calibrated target data: per baseline, robust std of Re/Im x sqrt(w) per subband and hour
   over the baseline's own (V589 after the fixes: 0.99-1.01, no excess kurtosis). Mask flagged samples as
   `complex(nan, nan)`: `np.where(flag, np.nan, vis)` keeps imaginary parts of 0, which fake low noise and high

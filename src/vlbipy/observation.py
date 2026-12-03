@@ -64,7 +64,7 @@ STEP_ORDER = [
 #: Steps recorded per source after the split (``selfcal_<source>``, ``joint_<source>``, ``clean_<source>``) and the
 #: products made from them: not in :data:`STEP_ORDER`, but after every step in it.
 PER_SOURCE_STEP_PREFIXES = ("selfcal_", "joint_", "clean_", "checkcal_")
-PER_SOURCE_STEPS = ("epoch_products", "final_plots", "ampcal")
+PER_SOURCE_STEPS = ("epoch_products", "final_plots", "ampcal", "flag_phaseref_gaps")
 
 
 def _transfer_only_change(stored: dict, key: dict) -> Optional[list]:

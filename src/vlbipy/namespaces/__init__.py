@@ -2372,8 +2372,9 @@ class FlagNamespace(Namespace):
         Every field is modelled on its own: per baseline, subband, channel block and hand the complex
         visibilities follow a smooth trend; the departures beyond ``sigma`` are traced to the antenna common to
         most of them, which is flagged over the time/frequency range they span (edges included), and the model
-        is fitted again until nothing new turns up. An antenna that loses (nearly) a whole scan of a phase
-        calibrator is flagged in the target scans next to it too.
+        is fitted again until nothing new turns up. With ``[flagging].phaseref_gaps`` off, an antenna that loses
+        (nearly) a whole scan of a phase calibrator is flagged in the target scans next to it too; otherwise
+        :meth:`phaseref_gaps` does that at the end of the self-calibration, for every flag of the references.
 
         Parameters
         ----------
@@ -2425,7 +2426,10 @@ class FlagNamespace(Namespace):
         settings.setdefault("align_phases", column == "data")
         settings.setdefault("use_phases", phases and column != "data")
         plan = obs.phaseref_plan()
-        receivers = {} if stage == "target" else {ref: list(plan.receivers) for ref in plan.references}
+        # The receiver scans next to a lost reference scan: the phase-reference gap pass at the end of the
+        # self-calibration counts every flag, whichever step set it; only without it does this pass extend its own.
+        receivers = {} if stage == "target" or self.phaseref_gaps_rule() else \
+            {ref: list(plan.receivers) for ref in plan.references}
         logger.info("smart outliers [{}]: {} on {} ({} phases)", stage, column, ", ".join(names),
                     "with" if settings["use_phases"] else "without")
         report = self._backend.flag.smart_outliers(
@@ -2457,6 +2461,83 @@ class FlagNamespace(Namespace):
                         len(report.get("commands", [])), path)
         except OSError as exc:  # a record only: the flags are applied already
             logger.warning("smart outliers: could not write {} ({})", path, exc)
+
+    def phaseref_gaps_rule(self) -> str:
+        """``[flagging].phaseref_gaps``: "any" (default), "every", or "" when off (false, "off")."""
+        value = self._obs.config.get("flagging", {}).get("phaseref_gaps", "any")
+        if value is False or str(value).strip().lower() in ("", "off", "false", "none"):
+            return ""
+        value = "any" if value is True else str(value).strip().lower()
+        if value not in ("any", "every"):
+            raise StepError("flag_phaseref_gaps", f"[flagging].phaseref_gaps must be 'any', 'every' or false, "
+                                                  f"got {value!r}")
+        return value
+
+    def phaseref_gaps(self, *, force: bool = False, dry_run: bool = False) -> dict:
+        """Flag the receiver scans an antenna has no usable phase-reference scan next to (``flag_phaseref_gaps``).
+
+        A target or check source takes its phases from the reference scans on either side of it; where an antenna
+        has no usable data in any reference scan between a receiver scan and the neighbouring receiver scan (or
+        the end of the observation), in a hand and subband, the receiver scan is flagged for it there: its
+        solutions would come from a whole cycle further away. Read on the calibrated splits of the references, so
+        every flag counts (a-priori, outlier passes, AI flags, the calibration's own); see
+        :mod:`vlbipy.solvers.phaseref_gaps`. ``[flagging].phaseref_gaps``: "any" (one usable scan of either
+        reference on each side is enough; default), "every" (the nearest scan of every reference), false.
+
+        The pipeline runs it once the self-calibration chain is complete and every source is split, before the
+        amplitude corrections from the calibrators; the receivers are split again after it.
+
+        Returns
+        -------
+        dict
+            The solver report (``commands``, ``cells``, ``per_antenna``, ``receivers``), empty when skipped.
+        """
+        from ..phaseref import interpolation_pair
+        from ..solvers import phaseref_gaps
+        obs = self._obs
+        step = "flag_phaseref_gaps"
+        rule = self.phaseref_gaps_rule()
+        if not rule or not self._backend.requires_data_files or obs.metadata is None or not obs.metadata.scans:
+            return {}
+        plan = obs.phaseref_plan()
+        with_data = set(obs.metadata.source_names)
+        references = [name for name in plan.references if name in with_data]
+        receivers = [name for name in plan.receivers if name in with_data]
+        if not references or not receivers:
+            return {}
+        if not dry_run and not obs._state.should_run(step, force=force):
+            return {}
+        coords = dict(getattr(obs.metadata, "source_coords", {}) or {})
+        references_of = {}
+        for receiver in receivers:
+            pool = list(references)
+            if plan.strategy == "interpolate" and len(references) >= 2:
+                try:
+                    first, second, _, _ = interpolation_pair(references, coords, receiver, plan.max_extrapolation)
+                    pool = [first, second]
+                except ValueError:
+                    pass
+            references_of[receiver] = pool
+        splits = {name: obs.clean.split_ms(name) for name in dict.fromkeys(references + receivers)}
+        scans = [{"source": s.source, "time_start": s.time_start, "time_end": s.time_end}
+                 for s in obs.metadata.scans]
+        report = phaseref_gaps.find(scans, splits, references_of, require=rule)
+        t0 = min(s["time_start"] for s in scans)
+        if report["commands"] and not dry_run:
+            self._backend.tasks.flagdata(vis=str(self._backend.ms_path(self._code)), mode="list",
+                                         inpfile=report["commands"], flagbackup=False, action="apply")
+        logger.info("phase-reference gaps [{}]: {} receiver scan x hand x subband cell(s) {} ({} command(s)): {}",
+                    rule, sum(report["per_antenna"].values()), "would be flagged" if dry_run else "flagged",
+                    len(report["commands"]), phaseref_gaps.summary(report, t0))
+        path = Path(obs.work_dir) / "flags" / f"{self._code}.phaseref_gaps{'.dry' if dry_run else ''}.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
+        except OSError as exc:  # a record only: the flags are applied already
+            logger.warning("phase-reference gaps: could not write {} ({})", path, exc)
+        if not dry_run:
+            obs._state.mark_complete(step, outputs=[f"{len(report['commands'])} commands"])
+        return report
 
     def from_file(self, path: str, *, force: bool = False) -> float:
         """Apply flags from an external flag command file."""
@@ -3863,9 +3944,14 @@ class SelfcalNamespace(Namespace):
             if obs.flag.smart_enabled():
                 obs.flag.smart_outliers(stage="target", force=force)
             obs.export.per_source(force=True)
+            # Every flag of the references is in their splits now: the receiver scans no usable reference scan
+            # reaches are flagged before the receivers are split for good.
+            gaps = obs.flag.phaseref_gaps(force=force)
             if self._amplitude_from_calibrators(with_data, finders, references, force=force):
                 obs.calibrate.apply(force=True, defer=True)
                 obs.export.per_source(force=True)
+            elif gaps.get("receivers"):
+                obs.export.per_source(force=True, sources=gaps["receivers"])
             if emerlin_antennas(obs):
                 obs.calibrate.emerlin_check(stage="selfcal")
         return results
