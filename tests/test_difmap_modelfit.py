@@ -137,6 +137,8 @@ def test_checked_modelfit_accepts_a_good_fit():
     {"converged": True, "rchisq": 1.0, "components": [{"flux": 0.0, "x": 0.0, "y": 0.0, "major": 0.5}]},
     {"converged": True, "rchisq": 1.0, "components": [{"flux": 1.0, "x": 0.0, "y": 0.0, "major": -0.5}]},
     {"converged": True, "rchisq": 1.0, "components": [{"flux": math.nan, "x": 0.0, "y": 0.0, "major": 0.5}]},
+    {"converged": True, "rchisq": 1.0, "components": good_fit()["components"],
+     "positions": [{"ra": "nan", "dec": "nan", "ra_deg": math.nan, "dec_deg": math.nan}]},
 ])
 def test_checked_modelfit_rejects_bad_fits(result):
     with pytest.raises(BackendError):
@@ -170,6 +172,26 @@ def test_fit_image_model_rejected_bad_candidate_preserves_the_original():
                                            {"converged": True, "rchisq": 0.5,
                                             "components": [{"flux": -1.0, "x": 0, "y": 0, "major": 0.5}]}],
                               residual_peak=10.0)
+    out, report = difmap.fit_image_model(obs, max_components=2)
+    assert out is obs and len(report["components"]) == 1
+    assert report["stopped"] == "additional component fit rejected"
+
+
+def test_checked_modelfit_rejects_a_component_outside_the_valid_map():
+    far = good_fit()
+    far["components"].append({"flux": 0.04, "x": -18.9, "y": -898.5, "major": 31.9})
+    assert difmap._checked_modelfit(far)["converged"]                       # no field: as before
+    assert difmap._checked_modelfit(good_fit(), (200.0, 200.0))["converged"]
+    with pytest.raises(BackendError):
+        difmap._checked_modelfit(far, (200.0, 200.0))
+
+
+def test_fit_image_model_drops_a_candidate_that_left_the_field():
+    """The valid area is the inner half of the map: a fit that sends the new component beyond it is rejected."""
+    second = good_fit(rchisq=0.5)
+    second["components"].append({"flux": 0.04, "x": 0.0, "y": -900.0, "major": 30.0})
+    obs = ModelfitObservation(fit_results=[good_fit(rchisq=1.0), second], residual_peak=10.0)
+    obs.extent = (400.0, -400.0, -400.0, 400.0)
     out, report = difmap.fit_image_model(obs, max_components=2)
     assert out is obs and len(report["components"]) == 1
     assert report["stopped"] == "additional component fit rejected"

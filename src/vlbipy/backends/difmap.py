@@ -558,14 +558,37 @@ def _crop_to_valid(fits_path: str, valid: tuple) -> None:
         hdul.flush()
 
 
-def _checked_modelfit(result: dict) -> dict:
-    """Reject failed or nonphysical visibility fits rather than replacing them with CLEAN."""
+def _model_field(obs) -> Optional[tuple[float, float]]:
+    """Half-widths (east, north) in mas of the area a fitted component may occupy: the valid inner half of the map
+    along each axis (``obs.valid_slice``), where the residual peaks that seed components are searched; None when
+    the observation has no map geometry."""
+    extent = getattr(obs, "extent", None)
+    try:
+        return 0.5 * abs(float(extent[0])), 0.5 * abs(float(extent[3]))
+    except (TypeError, IndexError, ValueError):
+        return None
+
+
+def _checked_modelfit(result: dict, field: Optional[tuple[float, float]] = None) -> dict:
+    """Reject failed or nonphysical visibility fits rather than replacing them with CLEAN.
+
+    ``field`` (:func:`_model_field`) also rejects a fit that moved a component out of the map's valid area: no
+    residual peak there seeded it, so it fits noise or sidelobes - V589D J1355-6326 kept a 43 mJy Gaussian 0.9"
+    south of the core, and a component 100" east once made difmapy's restore loop for ever.
+    """
     components = result.get("components") or []
     valid = bool(components) and result.get("converged", False) and math.isfinite(float(result.get("rchisq", math.nan)))
     for component in components:
         valid = valid and all(math.isfinite(float(component.get(key, 0.0)))
                               for key in ("flux", "x", "y", "major"))
         valid = valid and float(component.get("flux", 0.0)) > 0 and float(component.get("major", 0.0)) >= 0
+    # A component the fit sent beyond the celestial sphere has no sky position (V589A, J1346-6024: a fourth
+    # Gaussian diverged; difmapy reports its position as NaN where it used to stop the whole session).
+    for position in result.get("positions") or []:
+        valid = valid and all(math.isfinite(float(position.get(key, 0.0))) for key in ("ra_deg", "dec_deg"))
+    if valid and field is not None:
+        valid = all(abs(float(c.get("x", 0.0))) <= field[0] and abs(float(c.get("y", 0.0))) <= field[1]
+                    for c in components)
     if not valid:
         raise BackendError("difmapy modelfit did not produce a converged, finite positive-flux model; no CLEAN fallback")
     return result
@@ -609,8 +632,9 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
     """Fit one Gaussian first; add components only above noise and float32 visibility precision, with fit gains."""
     if int(max_components) < 1 or component_sigma <= 0 or not 0 <= component_improvement < 1:
         raise ValueError("invalid modelfit component limit, significance or improvement threshold")
+    field = _model_field(obs)
     try:
-        fit = _checked_modelfit(obs.modelfit(quiet=False, verbose=False))
+        fit = _checked_modelfit(obs.modelfit(quiet=False, verbose=False), field)
     except BackendError:
         # A multi-component model carried over from an earlier stage can turn nonphysical once the gains have
         # changed (amplitude self-calibration); rebuild it from one Gaussian rather than give up on the source.
@@ -643,7 +667,7 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
                 trial.addcmp(float(seed[2]), seed[0], seed[1], type="gauss", major=0.0, ratio=1.0,
                              free=("flux", "pos", "major"))
             try:
-                candidate = _checked_modelfit(trial.modelfit(quiet=False, verbose=False))
+                candidate = _checked_modelfit(trial.modelfit(quiet=False, verbose=False), field)
             except BackendError:
                 outcomes.append("rejected")
                 continue
