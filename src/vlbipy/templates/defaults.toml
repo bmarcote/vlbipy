@@ -368,6 +368,9 @@ LBA = ["Hh"]
 
 [imaging]
 method = "modelfit"
+calibrator_method = ""       # "" = method; "clean": the fringe finders and phase calibrators are self-calibrated by
+                             # hybrid mapping (windowed CLEAN + phase self-cal cycles; amplitudes and time curve
+                             # against the CLEAN model) and imaged with CLEAN, the targets keep method
 max_components = 5           # each component past the first only when the residual peaks at component_sigma x rms
                              # and the reduced chi-squared drops by component_improvement
 component_sigma = 5.0

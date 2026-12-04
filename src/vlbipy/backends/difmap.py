@@ -481,48 +481,158 @@ def refine_from_check_source(split_ms: str, parent_ms: str, prefix: str, *, soli
     return report
 
 
-def clean_image(obs, fits_path: str, *, robust: float, niter: int = 4000, gain: float = 0.05,
-                threshold_sigma: float = 3.0, batch: int = 100) -> tuple[object, dict]:
-    """CLEAN the current (calibrated) data at one robust value and write a restored FITS image.
+#: CLEAN windows (a calibrator's hybrid mapping and every CLEAN image): a box this many beam major axes wide opens
+#: around each residual peak of at least ``window_sigma`` times the rms that no window covers yet (difmap's
+#: ``peakwin``), and CLEAN looks for components only inside the windows.
+CLEAN_WINDOW_BEAMS = 3.0
+#: Most windows one map opens: an extended calibrator (V589 J1346-6024: emission 50-60 mas south-west of the core,
+#: beam ~5 mas) needs a string of them; past this the residual peaks are noise.
+CLEAN_MAX_WINDOWS = 30
+#: Most CLEAN + phase self-calibration cycles of a calibrator's hybrid mapping (:func:`clean_selfcal`).
+CLEAN_MAX_CYCLES = 10
+#: A hybrid-mapping cycle that accepts no phase step goes on only while CLEAN still adds this fraction of the flux.
+CLEAN_MIN_FLUX_GAIN = 0.01
 
-    Returns ``(observation, info)``: the observation may be the pre-divergence clone.
 
-    The model is cleared first (the CLEAN image should not inherit the
-    modelfit component), then Högbom CLEAN runs in batches until the residual
-    peak inside the inner quarter drops below ``threshold_sigma`` times its rms
-    while the rms itself has stopped falling (see :data:`RMS_CONVERGENCE`), the
-    rms starts to rise, or ``niter`` components. Returns peak / rms / dynamic
-    range / model flux / beam and the FITS path.
+def _map_axes(obs) -> tuple:
+    """The residual map and the east / north offsets [mas] of its columns / rows, as :func:`_residual_peaks`."""
+    image = np.asarray(obs.dmap)
+    ny, nx = image.shape
+    extent = obs.extent
+    cell_x, cell_y = 2.0 * float(extent[0]) / nx, 2.0 * float(extent[3]) / ny
+    return image, (np.arange(nx) - nx / 2) * cell_x, (np.arange(ny) - ny / 2) * cell_y
+
+
+def _window_mask(windows, east, north) -> np.ndarray:
+    """Pixels inside any of the CLEAN ``windows`` ``(xmin, xmax, ymin, ymax)`` [mas]."""
+    mask = np.zeros((north.size, east.size), bool)
+    for xmin, xmax, ymin, ymax in windows:
+        cols = (east >= min(xmin, xmax)) & (east <= max(xmin, xmax))
+        rows = (north >= min(ymin, ymax)) & (north <= max(ymin, ymax))
+        mask |= rows[:, None] & cols[None, :]
+    return mask
+
+
+def windowed_clean(obs, *, threshold_sigma: float = 3.0, window_sigma: float = 5.0, gain: float = 0.05,
+                   niter: int = 4000, batch: int = 500) -> tuple[object, dict]:
+    """CLEAN the residual map of ``obs`` inside windows that open on the emission; its model is kept and extended.
+
+    Before each batch the residual peaks outside the windows that reach ``window_sigma`` times the residual rms
+    get a window each (:data:`CLEAN_WINDOW_BEAMS` beams wide, difmap's ``peakwin``); the batch of up to ``batch``
+    Högbom iterations stops by itself at ``threshold_sigma`` times the rms (difmap's ``clean`` cutoff). CLEAN ends
+    when the residual peak inside the windows is below that and no new window opens, when the rms rises (the
+    batch is undone), or after ``niter`` iterations. The windows stay on ``obs`` (``obs.windows``) for the next
+    call. Unwindowed CLEAN on an 8192-pixel map spent 7.6 s per 100 iterations scanning 16.7 Mpix and spread
+    components over the sidelobes of sparse VLBI coverage; each batch here costs one residual update (~1 s).
+
+    Returns ``(observation, info)`` (the observation may be the pre-divergence clone); ``info``: ``ncomponents``
+    added, ``iterations``, ``windows``, ``rms`` of the residual, ``stopped``.
     """
-    obs.clrmod()
-    obs.uvweight(robust=float(robust))
-    obs.invert(verbose=False)
-    done = 0
+    half = 0.5 * CLEAN_WINDOW_BEAMS * float(obs.estimated_beam[0])
     rms = float(obs.imstat().get("rms", 0.0))
-    stopped = ""
+    start, done, stopped = len(obs.model), 0, f"{niter} iterations"
     while done < niter:
+        image, east, north = _map_axes(obs)
+        sy, sx = obs.valid_slice
+        image, east, north = image[sy, sx], east[sx], north[sy]
+        windowed = _window_mask(obs.windows, east, north)
+        for _ in range(CLEAN_MAX_WINDOWS):                # every significant peak no window covers yet
+            if len(obs.windows) >= CLEAN_MAX_WINDOWS:
+                break
+            outside = np.where(windowed, -np.inf, image)
+            iy, ix = np.unravel_index(int(np.argmax(outside)), outside.shape)
+            if not outside[iy, ix] >= window_sigma * rms:
+                break
+            obs.add_window(east[ix] - half, east[ix] + half, north[iy] - half, north[iy] + half)
+            windowed |= _window_mask(obs.windows[-1:], east, north)
+        if not obs.windows:
+            stopped = f"no residual peak at {window_sigma:g} sigma"
+            break
+        inside = float(np.max(np.where(windowed, image, -np.inf)))
+        if rms > 0 and inside < threshold_sigma * rms:
+            stopped = f"residual peak in the windows below {threshold_sigma:g} sigma"
+            break
         checkpoint = obs.copy()
-        obs.clean(min(batch, niter - done), gain, verbose=False)
-        stats = obs.imstat()
-        new_rms = float(stats.get("rms", 0.0))
-        # Unwindowed Hogbom CLEAN on sparse VLBI coverage can run away: once the
-        # residual rms stops falling the last batch is undone and the loop ends.
+        report = obs.clean(min(batch, niter - done), gain, cutoff=threshold_sigma * rms, quiet=False, verbose=False)
+        done += int(report.get("niter", batch))
+        new_rms = float(report.get("residual_rms") or obs.imstat().get("rms", 0.0))
         if new_rms > rms * (1.0 + DIVERGENCE_TOLERANCE):
             obs = checkpoint
             stopped = f"residual rms rose ({rms:.3g} -> {new_rms:.3g})"
             break
-        still_falling = rms > 0 and (rms - new_rms) > RMS_CONVERGENCE * rms
-        done += batch
-        rms = new_rms
-        # The residual rms shrinks as the sidelobes are removed, so the stopping level
-        # is measured on the current residual, not on the dirty map. For the same reason the
-        # peak criterion alone is not trusted while the rms is still dropping: on a faint,
-        # resolved source seen mostly by one sensitive baseline, the sidelobes of the
-        # uncleaned flux fill the map and lift the rms until the peak already looks like noise
-        # (V589A target, natural weighting: stopped after 100 components at twice the noise).
-        if rms > 0 and abs(float(stats.get("max", 0.0))) < threshold_sigma * rms and not still_falling:
-            stopped = f"residual peak below {threshold_sigma:g} sigma"
+        if not int(report.get("niter", 0)):
+            stopped = f"residual peak in the windows below {threshold_sigma:g} sigma"
             break
+        rms = new_rms
+    info = {"ncomponents": len(obs.model) - start, "iterations": done, "windows": len(obs.windows), "rms": rms,
+            "stopped": stopped}
+    return obs, info
+
+
+def clean_selfcal(obs, solints: list[str], *, min_improvement: float = 0.002, max_bad_fraction: float = 0.25,
+                  robust: float = 0.0, threshold_sigma: float = 3.0, window_sigma: float = 5.0, gain: float = 0.05,
+                  niter: int = 4000, cycles: int = CLEAN_MAX_CYCLES) -> tuple[object, list[dict], dict]:
+    """Hybrid mapping of a calibrator: replace its model by a windowed CLEAN model, self-calibrate the phases
+    against it, CLEAN deeper, and again (difmap practice, ``[imaging].calibrator_method = "clean"``).
+
+    The model is cleared once; each cycle extends it (:func:`windowed_clean`, weighting ``robust``) and runs the
+    phase ladder against it with no refit (CLEAN components have no free parameters). The cycles end when one
+    accepts no phase step and CLEAN added less than :data:`CLEAN_MIN_FLUX_GAIN` of the model flux, or after
+    ``cycles``. The windows stay on ``obs`` for its images.
+
+    Returns ``(observation, rounds, info)``: the rounds as :func:`phase_selfcal`'s (``stage`` "clean cycle N"),
+    ``info`` with ``cycles``, ``ncomponents``, ``windows``, ``model_flux`` and ``rchisq`` of the final model.
+    """
+    obs.clrmod()
+    obs.clear_windows()
+    obs.uvweight(robust=float(robust))
+    rounds: list[dict] = []
+    cycle = 0
+    for cycle in range(1, int(cycles) + 1):
+        flux_before = float(obs.model_flux)
+        obs.invert(verbose=False)
+        obs, cleaned = windowed_clean(obs, threshold_sigma=threshold_sigma, window_sigma=window_sigma, gain=gain,
+                                      niter=niter)
+        obs, steps = phase_selfcal(obs, solints, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
+                                   refit=False)
+        for step in steps:
+            step["stage"] = f"clean cycle {cycle}"
+        rounds += steps
+        flux = float(obs.model_flux)
+        logger.info("difmapy hybrid mapping cycle {}: +{} CLEAN components in {} window(s) ({}), model {:.4g} Jy "
+                    "(+{:.3g}); {} of {} phase step(s) accepted", cycle, cleaned["ncomponents"], cleaned["windows"],
+                    cleaned["stopped"], flux, flux - flux_before, sum(bool(s["accepted"]) for s in steps), len(steps))
+        # As difmap's clean/selfcal loop: on while either CLEAN still finds emission (the residual rms falls with
+        # every phase step, so the windows reach fainter emission) or the phases still improve against the model.
+        if not any(step["accepted"] for step in steps) and abs(flux - flux_before) < CLEAN_MIN_FLUX_GAIN * flux:
+            break
+    fit = obs.moddif()
+    ndata = float(fit.get("ndata", 0) or 0)
+    info = {"cycles": cycle, "ncomponents": len(obs.model), "windows": len(obs.windows),
+            "model_flux": float(obs.model_flux),
+            "rchisq": float(fit["chisq"]) / ndata if ndata > 0 else float("nan")}
+    logger.info("difmapy: self-calibrated against a CLEAN model of {} components, {:.4g} Jy (rchisq {:.4g})",
+                info["ncomponents"], info["model_flux"], info["rchisq"])
+    return obs, rounds, info
+
+
+def clean_image(obs, fits_path: str, *, robust: float, niter: int = 4000, gain: float = 0.05,
+                threshold_sigma: float = 3.0, window_sigma: float = 5.0, batch: int = 500) -> tuple[object, dict]:
+    """CLEAN the current (calibrated) data at one robust value and write a restored FITS image.
+
+    Returns ``(observation, info)``: the observation may be the pre-divergence clone.
+
+    The model is cleared first (the CLEAN image should not inherit the modelfit component, nor the self-calibration
+    model made at another weighting), then :func:`windowed_clean` runs from the windows already on ``obs`` (a
+    calibrator's hybrid mapping), opening new ones on the residual peaks. Returns peak / rms / dynamic range /
+    model flux / beam and the FITS path.
+    """
+    obs.clrmod()
+    obs.uvweight(robust=float(robust))
+    obs.invert(verbose=False)
+    obs, cleaned = windowed_clean(obs, threshold_sigma=threshold_sigma, window_sigma=window_sigma, gain=gain,
+                                  niter=niter, batch=batch)
+    done, rms, stopped = cleaned["ncomponents"], cleaned["rms"], cleaned["stopped"]
     obs.restore(verbose=False)
     obs.wmap(str(fits_path), overwrite=True)
     _crop_to_valid(fits_path, obs.valid_slice)
@@ -765,7 +875,7 @@ def image_all_robust(obs, imagename: str, robust_values, *, method: str = "model
             obs, images[robust] = modelfit_image(obs, path, robust=robust, model_report=model_report)
         else:
             obs, images[robust] = clean_image(obs, path, robust=robust, niter=niter, gain=gain,
-                                             threshold_sigma=threshold_sigma)
+                                             threshold_sigma=threshold_sigma, window_sigma=component_sigma)
     return images
 
 
@@ -780,7 +890,14 @@ def measure_structure(obs, max_components: int, images: dict, imaging_kwargs: di
         return {}
     used = next(iter(images.values()), {}).get("model") or {}
     try:
-        if len(obs.model) >= int(max_components):
+        if str(imaging_kwargs.get("method", "modelfit")).strip().lower() == "clean":
+            # A CLEAN model (hybrid mapping) has no parameters to measure: Gaussians fitted from one, on a copy.
+            trial = obs.copy()
+            fit_starting_model(trial)
+            component_keys = {k: imaging_kwargs[k] for k in ("component_sigma", "component_improvement")
+                              if k in imaging_kwargs}
+            _, fit = fit_image_model(trial, max_components=int(max_components), **component_keys)
+        elif len(obs.model) >= int(max_components):
             fit = {"components": list(obs.model), "rchisq": used.get("rchisq"), "stopped": "model in use"}
         else:
             component_keys = {k: imaging_kwargs[k] for k in ("component_sigma", "component_improvement")
@@ -859,7 +976,18 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
         rounds += stage2
         if fix_stage1:
             obs.selfant(stage1_names, fix=False, verbose=False)
-    if int(model_components) > 1:
+    method = str(imaging_kwargs.get("method", "modelfit")).strip().lower()
+    clean_options = {"threshold_sigma": float(imaging_kwargs.get("threshold_sigma", 3.0)),
+                     "window_sigma": float(imaging_kwargs.get("component_sigma", 5.0)),
+                     "gain": float(imaging_kwargs.get("gain", 0.05)), "niter": int(imaging_kwargs.get("niter", 4000))}
+    hybrid = {}
+    if method == "clean":
+        # Hybrid mapping instead of a structured Gaussian model: the starting Gaussian above only brought the
+        # phases close; the CLEAN model replaces it and the amplitudes, phases and time curve below solve against it.
+        obs, stage3, hybrid = clean_selfcal(obs, ladder, min_improvement=min_improvement,
+                                            max_bad_fraction=max_bad_fraction, **clean_options)
+        rounds += stage3
+    elif int(model_components) > 1:
         component_keys = {k: imaging_kwargs[k] for k in ("component_sigma", "component_improvement")
                           if k in imaging_kwargs}
         obs, structured = fit_image_model(obs, max_components=int(model_components), **component_keys)
@@ -876,12 +1004,20 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     # The phase ladder always runs again once the station amplitudes are levelled: while a-priori amplitude errors
     # dominate the chi-squared, a phase step cannot show its gain (V589D 1057-797: AT x0.39, TI x2.5, reduced
     # chi-squared 1.4e4; the 30-min phase step gained 0.2% and the ladder stopped without any phase correction).
-    try:
-        _checked_modelfit(obs.modelfit(quiet=False, verbose=False))
-    except BackendError as exc:
-        logger.warning("difmapy: model refit after the amplitude calibration failed ({}); phases retried against the "
-                       "previous model", exc)
-    obs, retry = phase_selfcal(obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction)
+    if method == "clean":
+        # The levelled amplitudes show what the CLEAN model still misses: CLEAN deeper, then the phases against it.
+        obs.invert(verbose=False)
+        obs, cleaned = windowed_clean(obs, **clean_options)
+        logger.info("difmapy: after the amplitude calibration +{} CLEAN components ({}), model {:.4g} Jy",
+                    cleaned["ncomponents"], cleaned["stopped"], float(obs.model_flux))
+    else:
+        try:
+            _checked_modelfit(obs.modelfit(quiet=False, verbose=False))
+        except BackendError as exc:
+            logger.warning("difmapy: model refit after the amplitude calibration failed ({}); phases retried against "
+                           "the previous model", exc)
+    obs, retry = phase_selfcal(obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
+                               refit=method != "clean")
     for r in retry:
         r["stage"] = "after amplitude"
     rounds += retry
@@ -899,7 +1035,8 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     time_amp = {"accepted": False, "table": ""}
     if time_amplitude:
         try:
-            obs.modelfit(verbose=False)
+            if method != "clean":              # a CLEAN model has nothing to refit
+                obs.modelfit(verbose=False)
             obs, time_amp = time_amplitude_selfcal(obs, prefix, parent_ms, solint=time_amplitude,
                                                    min_improvement=time_amplitude_min_improvement, fixed=fixed)
         except Exception as exc:  # noqa: BLE001 - the constant amplitude calibration stands without it
@@ -918,7 +1055,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
               "image_model": next(iter(images.values()), {}).get("model", {}),
               "station_gains": {k: float(v) for k, v in obs.station_gains().items()},
               "station_gains_per_if": gains["gain_per_if"], "gains_file": f"{prefix}.gains.json",
-              "structure_model": structure}
+              "structure_model": structure, "method": method, "hybrid_mapping": hybrid}
     Path(f"{prefix}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     return report
 
@@ -956,13 +1093,22 @@ def joint_model(combined_ms: str, prefix: str, *, robust_values=(-2.0, 0.0, 2.0)
     fit_starting_model(obs)
     ladder = solints or selfcal_ladder(scan_lengths(obs))
     image_model, rounds, history = {}, [], []
-    for iteration in range(int(model_rounds) if method == "modelfit" else 1):
+    if method == "clean":
+        # Hybrid mapping on the epochs together, as each epoch's calibrator session does (:func:`clean_selfcal`).
+        obs, clean_rounds, hybrid = clean_selfcal(
+            obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
+            threshold_sigma=float(imaging_kwargs.get("threshold_sigma", 3.0)),
+            window_sigma=float(imaging_kwargs.get("component_sigma", 5.0)),
+            gain=float(imaging_kwargs.get("gain", 0.05)), niter=int(imaging_kwargs.get("niter", 4000)))
+        rounds.extend(dict(round_, model_round=1) for round_ in clean_rounds)
+        history.append({"round": 1, "ncomponents": hybrid["ncomponents"], "rchisq": hybrid["rchisq"],
+                        "accepted_phase_steps": sum(bool(r["accepted"]) for r in clean_rounds),
+                        "clean_cycles": hybrid["cycles"]})
+    for iteration in range(int(model_rounds) if method == "modelfit" else 0):
         before = len(obs.model)
         obs, phase_rounds = phase_selfcal(obs, ladder, min_improvement=min_improvement,
                                           max_bad_fraction=max_bad_fraction)
         rounds.extend(dict(round_, model_round=iteration + 1) for round_ in phase_rounds)
-        if method != "modelfit":
-            break
         obs, image_model = fit_image_model(obs, **options)
         accepted = sum(bool(round_["accepted"]) for round_ in phase_rounds)
         history.append({"round": iteration + 1, "ncomponents": len(obs.model),
@@ -1220,6 +1366,8 @@ def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0
 
 #: Revision tag recorded in the image report with the modelfit settings (bump when the defaults change).
 MODELFIT_REVISION = 5
+#: Revision of the CLEAN imaging: 2 is the windowed CLEAN of :func:`windowed_clean` (1, unrecorded: unwindowed).
+CLEAN_REVISION = 2
 
 #: Most Gaussians a source's model takes by default (``[imaging].max_components``, ``[selfcal].model_components``).
 #: Each one past the first is kept only when the data ask for it (:func:`fit_image_model`): a residual peak of
@@ -1234,9 +1382,17 @@ IMAGE_BYTES_PER_PIXEL = 52
 IMAGE_MEMORY_FRACTION = 0.6
 
 
-def imaging_settings(img_cfg: dict) -> dict:
-    """The difmapy imaging keywords of an ``[imaging]`` table: the ``method`` and its limits."""
-    return {"method": str(img_cfg.get("method", "modelfit")).strip().lower(),
+def imaging_settings(img_cfg: dict, role: str = "target") -> dict:
+    """The difmapy imaging keywords of an ``[imaging]`` table: the ``method`` and its limits.
+
+    ``role`` "calibrator" (the sources self-calibrated - fringe finders, phase-reference sources - and their joint
+    models) takes ``[imaging].calibrator_method`` when it is set: ``"clean"`` self-calibrates and images them by
+    hybrid mapping (:func:`clean_selfcal`) while the targets and check sources keep ``method``.
+    """
+    method = str(img_cfg.get("method", "modelfit")).strip().lower()
+    if role == "calibrator":
+        method = str(img_cfg.get("calibrator_method") or method).strip().lower()
+    return {"method": method,
             "niter": int(img_cfg.get("niter", 4000)), "gain": float(img_cfg.get("clean_gain", 0.05)),
             "threshold_sigma": float(img_cfg.get("threshold_sigma", 3.0)),
             "max_components": int(img_cfg.get("max_components", DEFAULT_MAX_COMPONENTS)),
@@ -1244,11 +1400,18 @@ def imaging_settings(img_cfg: dict) -> dict:
             "component_improvement": float(img_cfg.get("component_improvement", 0.01))}
 
 
+def source_imaging_settings(img_cfg: dict, calibrators, source: str) -> dict:
+    """:func:`imaging_settings` of ``source``: the calibrator role when it is one of ``calibrators``."""
+    return imaging_settings(img_cfg, "calibrator" if source in set(calibrators) else "target")
+
+
 def method_keywords(settings: dict) -> dict:
     """What makes images with ``settings`` what they are: the keywords of :func:`imaging_settings` its method
     takes (all of them for modelfit, with :data:`MODELFIT_REVISION`)."""
     if settings.get("method", "modelfit") == "clean":
-        return {key: settings[key] for key in ("method", "niter", "gain", "threshold_sigma") if key in settings}
+        # component_sigma opens the CLEAN windows (:func:`windowed_clean`); revision 2: windowed CLEAN.
+        return {**{key: settings[key] for key in ("method", "niter", "gain", "threshold_sigma", "component_sigma")
+                   if key in settings}, "revision": CLEAN_REVISION}
     return {**settings, "revision": MODELFIT_REVISION}
 
 

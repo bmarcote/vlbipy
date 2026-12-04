@@ -444,7 +444,7 @@ def _epochs_changed_since(observations: list, report_path: Path) -> list[str]:
 def joint_model_settings(config: dict) -> dict:
     """Deep calibrator fitting limits, independent of the target's single-component starting policy."""
     from .backends.difmap import imaging_settings
-    settings = imaging_settings(config.get("imaging", {}))
+    settings = imaging_settings(config.get("imaging", {}), "calibrator")
     cfg = config.get("selfcal", {})
     settings.update(max_components=int(cfg.get("joint_max_components", 10)),
                     model_rounds=int(cfg.get("joint_model_rounds", 3)))
@@ -456,7 +456,10 @@ def _campaign_settings(config: dict) -> dict:
     from .backends.difmap import imaging_settings, method_keywords
     from .namespaces import _search_settings
     img_cfg, cfg = config.get("imaging", {}), config.get("selfcal", {})
-    return {"imaging": {**method_keywords(imaging_settings(img_cfg)), **_search_settings(img_cfg),
+    # The calibrators' own method only when it is set apart: a campaign made before it keeps its policy.
+    calibrators = {"calibrators": method_keywords(imaging_settings(img_cfg, "calibrator"))} \
+        if img_cfg.get("calibrator_method") else {}
+    return {"imaging": {**method_keywords(imaging_settings(img_cfg)), **_search_settings(img_cfg), **calibrators,
                         "robust": [float(value) for value in img_cfg.get("robust", [-2, 0, 2])],
                         "average_channels": bool(img_cfg.get("average_channels", True))},
             "joint": {**method_keywords(joint_model_settings(config)), "solints": cfg.get("solints") or [],
@@ -512,7 +515,7 @@ def _joint_step(source: str) -> str:
     return f"joint_{source}"
 
 
-def _reimage_reason(obs, steps: set[str], settings: dict) -> str:
+def _reimage_reason(obs, steps: set[str], img_cfg: dict) -> str:
     """Why the images an epoch has on disk cannot be its images before the combination ("" when they can).
 
     They can when none of them was made after ``steps`` (the ``joint_<source>`` tables just dropped from its
@@ -521,13 +524,15 @@ def _reimage_reason(obs, steps: set[str], settings: dict) -> str:
     leaves its tables in the chains but its images untouched: those are then the "before" images already,
     and only the calibrated data are redone.
     """
-    from .backends.difmap import method_keywords
+    from .backends.difmap import method_keywords, source_imaging_settings
+    from .namespaces import _self_calibrated_sources
     state = obs._state.as_dict()
     joint = [entry["timestamp"] for step in steps if (entry := state.get(step, {})).get("status") == "done"
              and entry.get("timestamp")]
-    wanted = json.loads(json.dumps(method_keywords(settings)))
+    calibrators = _self_calibrated_sources(obs)
     image_dir = Path(obs.work_dir) / "images"
     for name in (obs.metadata.source_names if obs.metadata else obs.sources.names):
+        wanted = json.loads(json.dumps(method_keywords(source_imaging_settings(img_cfg, calibrators, name))))
         entry = state.get(f"clean_{name}", {})
         if entry.get("status") != "done":
             continue
@@ -649,12 +654,13 @@ def image_combined(by_source: dict[str, list], root: Path, name: str, config: di
     from .namespaces import _search_settings, _write_image_report
     from .plotting import plot_image_grid
 
+    from .namespaces import _self_calibrated_sources
     img_cfg = config.get("imaging", {})
-    settings = difmap.imaging_settings(img_cfg)
     image_dir = root / "images"
     image_dir.mkdir(parents=True, exist_ok=True)
     results: dict = {}
     jobs: dict = {}
+    settings: dict = {}
     for source, observations in by_source.items():
         codes = [obs.project_code for obs in observations]
         try:
@@ -665,15 +671,16 @@ def image_combined(by_source: dict[str, list], root: Path, name: str, config: di
             results[source] = exc
             continue
         results[source] = {"epochs": codes, "ms": combined}
+        settings[source] = difmap.source_imaging_settings(img_cfg, _self_calibrated_sources(observations[0]), source)
         jobs[source] = {"split_ms": combined, "imagename": str(image_dir / f"{name}_{source}"),
                         "robust_values": [float(r) for r in img_cfg.get("robust", [-2, 0, 2])],
                         "average_channels": bool(img_cfg.get("average_channels", True)),
-                        **settings, **_search_settings(img_cfg)}
+                        **settings[source], **_search_settings(img_cfg)}
     for source, report in zip(jobs, difmap.run_image_jobs(list(jobs.values()))):
         if isinstance(report, Exception):
             results[source] = report
             continue
-        _write_image_report(image_dir / f"{name}_{source}.search.json", report, settings)
+        _write_image_report(image_dir / f"{name}_{source}.search.json", report, settings[source])
         try:
             png = plot_image_grid({source: {robust: info["fits"] for robust, info in report["images"].items()}},
                                   image_dir, name)
@@ -696,10 +703,8 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
     force : bool
         Redo the stage even when ``<name>.campaign.json`` already exists.
     """
-    from .backends.difmap import imaging_settings
     observations = list(vlbi.observations)
     config = vlbi.config
-    settings = imaging_settings(config.get("imaging", {}))
     policy = _campaign_settings(config)
     policy["reference_plans"] = {obs.project_code: list(obs.phaseref_plan().references) for obs in observations}
     codes = [obs.project_code for obs in observations]
@@ -744,7 +749,7 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
             obs.export.per_source(force=True, uvfits=False)
         # The "before" of the comparison below must not contain a previous combination, and must be
         # imaged the way the "after" will be; images that already are stay.
-        reason = _reimage_reason(obs, joint_steps if dropped else set(), settings)
+        reason = _reimage_reason(obs, joint_steps if dropped else set(), config.get("imaging", {}))
         if reason:
             logger.info("campaign {}: imaging {} again before the combination: {}", name, obs.project_code, reason)
             vlbi._image_all(obs, force=True, reimage=True)

@@ -332,6 +332,7 @@ robust values.
 | `robust` | list[float] | `[-2, -1, 0, 1, 2]` | Briggs robust values to image at (−2 = uniform, +2 = natural) |
 | `pixels_per_beam` | int | `10` | Used to auto-compute cell size from the synthesised beam |
 | `method` | string | `"modelfit"` | `"modelfit"`: Gaussians fitted to the visibilities, restored with the residuals; `"clean"` on request |
+| `calibrator_method` | string | `""` | Method of the sources the self-calibration solves on (fringe finders, phase-reference sources) and of their joint models; `""` = `method`. `"clean"`: hybrid mapping - windowed CLEAN (windows opened on residual peaks at `component_sigma`, CLEAN to `threshold_sigma`) and phase self-calibration cycles, the Bayesian amplitudes and the time curve solved against that CLEAN model, CLEAN images - while the targets and check sources keep `method` |
 | `max_components` | int | `5` | Most Gaussians of a modelfit model; each one past the first is kept only when the residual map peaks at `component_sigma` times its rms and the reduced chi-squared drops by `component_improvement` |
 | `component_sigma` | float | `5.0` | Residual significance a further component needs |
 | `component_improvement` | float | `0.01` | Fractional reduced chi-squared improvement a further component needs |

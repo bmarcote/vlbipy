@@ -3516,7 +3516,7 @@ class CleanNamespace(Namespace):
         """
         from ..backends import difmap
         obs = self._obs
-        settings = difmap.imaging_settings(img_cfg)
+        settings = difmap.source_imaging_settings(img_cfg, _self_calibrated_sources(obs), src)
         settings.update({key: kwargs[key] for key in settings if key in kwargs})
         settings["niter"] = int(niter)
         _require_current_selfcal(obs, settings)
@@ -3601,13 +3601,33 @@ def _write_image_report(path: Path, report: dict, settings: Optional[dict] = Non
 _write_search_report = _write_image_report
 
 
+def _self_calibrated_sources(obs) -> set:
+    """The sources the self-calibration stage solves on (fringe finders, phase-reference sources): the calibrator
+    role of :func:`vlbipy.backends.difmap.imaging_settings`."""
+    sources = getattr(obs, "sources", None)
+    names = {s.name for s in getattr(sources, "fringe_finders", None) or []}
+    try:
+        names.update(obs.phaseref_plan().references)
+    except Exception:  # noqa: BLE001 - no plan yet: the declared phase calibrators
+        names.update(s.name for s in getattr(sources, "phase_calibrators", None) or [])
+    return names
+
+
 def _require_current_selfcal(obs, settings: dict, sources=()) -> None:
     """Reject reuse of legacy calibration before any split, apply, or report overwrite.
 
     Selfcal solutions refine the preceding calibrators and may already be applied
     to cached splits. Replacing just one table is not a safe migration: restart
     from pre-selfcal data instead of silently mixing calibration policies.
+
+    The self-calibration products are the calibrators', so the method checked is theirs
+    (``[imaging].calibrator_method`` when set), whatever source ``settings`` image.
     """
+    from ..backends.difmap import imaging_settings
+    img_cfg = (getattr(obs, "config", None) or {}).get("imaging", {})
+    settings = {**settings, "method": imaging_settings({"method": settings.get("method", "modelfit"),
+                                                        "calibrator_method": img_cfg.get("calibrator_method")},
+                                                       "calibrator")["method"]}
     if settings.get("method") != "modelfit":
         return
     from ..backends.difmap import method_keywords
@@ -3756,7 +3776,7 @@ class SelfcalNamespace(Namespace):
         step = f"selfcal_{src}"
         cfg = self._config()
         img_cfg = obs.config.get("imaging", {})
-        settings = difmap.imaging_settings(img_cfg)
+        settings = difmap.imaging_settings(img_cfg, "calibrator")
         settings.update({key: kwargs.pop(key) for key in settings if key in kwargs})
         should_run = obs._state.should_run(step, force=force)
         _require_current_selfcal(obs, settings, sources=() if should_run else (src,))
