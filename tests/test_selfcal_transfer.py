@@ -213,6 +213,26 @@ def test_check_refine_false_leaves_the_targets_alone(tmp_path, monkeypatch):
     assert SelfcalNamespace(obs)._refine_from_check_sources(set(FIELDS)) == {} and obs.gaintables == []
 
 
+@pytest.mark.parametrize("allowed, refined", [(["CHK2"], ["CHK2"]), ("CHK", ["CHK"]), ([], [])])
+def test_check_refine_names_the_check_sources_that_refine(tmp_path, monkeypatch, allowed, refined):
+    """A calibrator demoted to check source stays a pure check while another check source still refines."""
+    seen = []
+
+    def refine(split, parent, prefix, **kwargs):
+        seen.append(split)
+        table = tmp_path / f"{split}.check.phase"
+        table.mkdir(parents=True)
+        return {"snr": 45.0, "used": True, "table": str(table), "solint": kwargs["solint"]}
+
+    monkeypatch.setattr(difmap, "refine_from_check_source", refine)
+    obs = _with_check_source(_obs(tmp_path))
+    obs.sources.check_sources.append(SimpleNamespace(name="CHK2"))
+    obs.config = {"selfcal": {"check_refine": allowed}}
+    reports = SelfcalNamespace(obs)._refine_from_check_sources(set(FIELDS) | {"CHK2"})
+    assert sorted(reports) == refined and seen == [f"{name}.ms" for name in refined]
+    assert _chain(obs) == {f"selfphase_{name}": ("phase", "TGT") for name in refined}
+
+
 def test_the_amplitude_corrections_reach_every_field_and_the_band_part_the_receivers(tmp_path, monkeypatch):
     from vlbipy.solvers import ampcal
     seen = {}

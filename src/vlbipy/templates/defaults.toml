@@ -342,7 +342,8 @@ model_components = 5         # most components of the model the calibrators are 
                              # one past the first only when the data ask for it ([imaging].component_sigma and
                              # component_improvement)
 check_refine = true          # phase-self-calibrate a check source detected at check_min_snr and apply its
-                             # phases to the targets (its own images stay phase-referenced: the check)
+                             # phases to the targets (its own images stay phase-referenced: the check);
+                             # or a list of the check sources allowed to (the others stay pure checks)
 check_min_snr = 20.0         # peak / thermal noise of the check source's phase-referenced robust-0 image
 check_solint = "30min"       # solution interval of the check source's phase self-calibration
 time_amplitude_transfer = false   # also apply a phase calibrator's time curve to its targets/check sources (off:

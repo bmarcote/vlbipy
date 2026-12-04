@@ -4026,9 +4026,9 @@ class SelfcalNamespace(Namespace):
         A check source is phase-referenced like the targets, so what its phase self-calibration corrects is what
         the phase referencing left wrong in its direction (:func:`vlbipy.backends.difmap.refine_from_check_source`).
         Its table (``selfphase_<source>``) is applied to the targets only: the check source's own images stay
-        phase-referenced, the check of the transfer. ``[selfcal].check_refine`` (true), ``check_min_snr`` (20)
-        and ``check_solint`` ("30min"). Returns ``{source: report}``; a failure warns and leaves the targets as
-        they were.
+        phase-referenced, the check of the transfer. ``[selfcal].check_refine`` (true; or the names of the check
+        sources allowed to refine, the others stay pure checks), ``check_min_snr`` (20) and ``check_solint``
+        ("30min"). Returns ``{source: report}``; a failure warns and leaves the targets as they were.
         """
         from ..backends import difmap
         from ..errors import StaleCalibrationError
@@ -4036,7 +4036,17 @@ class SelfcalNamespace(Namespace):
         cfg = self._config()
         checks = [s.name for s in getattr(obs.sources, "check_sources", []) if s.name in with_data]
         targets = [s.name for s in obs.sources.targets if s.name in with_data]
-        if not checks or not targets or not cfg.get("check_refine", True):
+        refine = cfg.get("check_refine", True)
+        if not isinstance(refine, bool):
+            # A list of names: a calibrator demoted to check source (V589: one phase calibrator against the other)
+            # must stay a pure check, its phases kept off the targets, while a third one still refines them.
+            allowed = {refine} if isinstance(refine, str) else set(refine)
+            left = [name for name in checks if name not in allowed]
+            if left:
+                logger.info("selfcal: check source(s) {} not in [selfcal].check_refine: phase-referenced check only",
+                            ", ".join(left))
+            checks = [name for name in checks if name in allowed]
+        if not checks or not targets or not refine:
             return {}
         settings = difmap.imaging_settings(obs.config.get("imaging", {}))
         out_dir = Path(obs.work_dir) / "selfcal"
