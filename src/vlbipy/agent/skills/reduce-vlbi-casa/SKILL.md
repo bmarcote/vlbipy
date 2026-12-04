@@ -116,7 +116,8 @@ apr_interp = ['nearest', 'nearest,nearest']
 ```
 - The `gc` table holds the **power** gain `DPFU x POLY` as a polynomial in **zenith angle** (degrees), 8 coefficients
   per antenna/spw/pol; never evaluate it against elevation. Longer ANTAB polynomials must be refitted over the observed
-  elevations; check the curve stays positive over the elevations each antenna observed.
+  elevations (in zenith angle, as a `POWER(ZA)` row of the MS `GAIN_CURVE`: gencal's float32 elevation re-expansion
+  costs ~1% at degree 7); check the curve stays positive over the elevations each antenna observed.
 - Compare the Tsys with the raw amplitudes before trusting it (`/reduce-vlbi-data` S6).
 - Missing GC for a station -> `gencal` fails for it: provide an external GC table or treat its amplitudes as uncertain.
 - **Sampler bias [DiFX: VLBA/LBA]:** `accor` (with `corrdepflags=True`) before removing the autocorrelations.

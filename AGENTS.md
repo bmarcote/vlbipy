@@ -67,6 +67,21 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   replaces them with the archive `.antab` (fetched from `pipe/` when missing); `[import].use_embedded_tsys = true`
   keeps them. The flag-only call after the import (`_ensure_flag_file`) passes `tsys=False` and never rewrites them.
 
+## Gain curves longer than 8 coefficients (2026-12-04)
+
+- CASA's `gencal gc` table (EPowerCurve) holds 8 coefficients per polarization and drops the rest silently; some
+  `.antab` polynomials have 9 (JB), and the cut-off is wrong by x20 at 60 deg. The import keeps every term
+  (`NUM_POLY` = len(POLY)).
+- dask-ms writes the table natively (`solvers/gaincurve.gaincurve(max_coefficients=None)`, hooked in
+  `DaskMsCalibrationOps._run_gain_curve_task`): `FPARAM` of `2 x max(8, longest)`; tables with no long polynomial
+  stay bit-identical to CASA's. A long one is re-expanded el -> za and scaled in float64 and rounded to float32 once
+  (CASA's float32 matrix loses ~1% at nine terms). It reads `caltables/<code>.gain_curve.original` when a CASA run
+  already refitted the MS; a request the native writer refuses falls back to the CASA path, refit included.
+- CASA backend (`_fit_gain_curves_to_casa`): the refit is now a `POWER(ZA)` polynomial (gencal copies it, no float32
+  re-expansion: 3-50 deg went 0.07% -> 0.8% that way), its error measured on float32 coefficients rounded from the
+  highest degree down with the lower ones refitted (plain rounding cost 2.5e-3 in zenith angle), and a warning when no
+  8-term fit reaches the tolerance (horizon to zenith: 370%; the 8-88 deg default range: 2%).
+
 ## Calibration lessons (EB104G, 2026-10-30)
 
 - The scalar bandpass levels the two hands together (`level_hands`): nothing downstream can correct an RCP/LCP

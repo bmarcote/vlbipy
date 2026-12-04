@@ -40,7 +40,10 @@ depend on the calibration) and compare, per antenna, subband and hand:
   **zenith angle** (degrees), re-expanded from the ANTAB elevation polynomial, and applies its square root. Never
   evaluate those coefficients against elevation.
 - CASA keeps 8 coefficients: longer ANTAB polynomials must be refitted over the observed elevation range (check the
-  refit stays positive and within ~1% there).
+  refit stays positive and within ~1% there). Fit **in zenith angle** and store a `POWER(ZA)` row: gencal re-expands
+  an elevation polynomial in float32, and the powers of 90 turn the rounding of a degree-7 polynomial into ~1% errors.
+  Measure the refit's error on the float32 coefficients the cell stores (round from the highest degree down, refitting
+  the lower terms). Over a wide elevation range (horizon to near zenith) no 8-term fit may get within 1%: say so.
 - Stations with `DPFU = 1, POLY = 1` have no real gain curve: their Tsys column carries the whole scale.
 
 Expected accuracy of the a-priori calibration: ~5-10% for well-behaved EVN/VLBA stations, worse with nominal values.

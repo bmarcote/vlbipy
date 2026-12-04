@@ -118,7 +118,7 @@ obs.calibrate                               # a namespace lists its operations
 |---|---|---|
 | `import_data` | S1-S3 | find/download FITS-IDI, `.antab`, `.uvflg`; attach the archive `.antab` (EVN); import to a Multi-MS |
 | `ai_prediagnostic` | S6 | raw data with the a-priori flags only (flag version `ai_apriori`): antenna problems, Tsys plan |
-| `a_priori` | S5-S6 | Tsys (repaired by the AI plan) + gain curve; EOP and ACCOR for DiFX; TEC below 8 GHz |
+| `a_priori` | S5-S6 | Tsys (repaired by the AI plan) + gain curve (dask-ms: every ANTAB coefficient; CASA: polynomials longer than 8 refitted in zenith angle over the observed elevations, warned when not within 0.1%); EOP and ACCOR for DiFX; TEC below 8 GHz |
 | `flag_apriori`, `flag_from_file`, `flag_autocorr` | S4 | observatory flags, user flag file, autocorrelations |
 | `flag_tsys_excess` | S6 | an antenna on the targets while its measured Tsys exceeds 4x its quiet level (weather) |
 | `plot_raw` | S7 | raw diagnostics: scan SNR, auto/cross spectra, time evolution |

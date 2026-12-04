@@ -33,12 +33,20 @@ What CASA does, and this module repeats:
 
 The only intended difference: the ``CASA_Version`` keyword reads ``vlbipy`` (as in the other tables written by
 :mod:`vlbipy.solvers.caltable`).
+
+Beyond CASA, ``max_coefficients=None`` keeps every coefficient of the longest polynomial (an ``.antab`` ``POLY``
+can have nine or more terms, and CASA's cut-off then makes the curve wrong by large factors towards the zenith):
+``FPARAM`` holds ``2 x n`` values with ``n = max(8, longest NUM_POLY)``. Tables whose polynomials all fit in 8
+terms stay bit-identical to CASA's; a longer table is re-expanded and scaled in double precision and rounded to
+float32 once at the end, since CASA's float32 matrix loses ~1 % on a nine-term elevation polynomial (powers of 90
+up to 90^8). The numpy application (:mod:`vlbipy.solvers.apply`) reads any length.
 """
 from __future__ import annotations
 
 import math
 import time as _time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -123,7 +131,7 @@ SELECTION_KEYWORDS = ("spw", "antenna", "pol", "parameter")
 CASA_VERSION = "vlbipy"
 
 
-def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
+def gaincurve(vis, caltable, *, max_coefficients: Optional[int] = NCOEF, gain_curve=None, **gencal_kwargs) -> dict:
     """Write the ``EPowerCurve`` table ``gencal(vis=vis, caltable=caltable, caltype='gc')`` writes.
 
     Parameters
@@ -132,6 +140,11 @@ def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
         The measurement set (or Multi-MS). Only read.
     caltable : str or pathlib.Path
         The table to write (an existing one is replaced, as gencal does).
+    max_coefficients : int or None
+        Coefficients kept per polarization: CASA's 8 by default (longer polynomials are cut off, as CASA does);
+        None keeps them all (``max(8, longest NUM_POLY)`` per polarization, see the module docstring).
+    gain_curve : str or pathlib.Path, optional
+        The ``GAIN_CURVE`` table to read instead of ``vis/GAIN_CURVE`` (a saved copy of the original rows).
     **gencal_kwargs
         The other keywords of ``casatasks.gencal``: ``caltype`` must be ``'gc'``; ``spw``, ``antenna``, ``pol``
         and ``parameter`` must be empty (None, ``''`` or ``[]``); the keywords of :data:`IGNORED_KEYWORDS` are
@@ -141,8 +154,8 @@ def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
     -------
     dict
         ``rows`` (rows written), ``antennas`` (distinct ANTENNA1), ``spws`` (subbands with rows),
-        ``flagged_spws`` (subbands without), ``dropped`` (GAIN_CURVE rows of no MS subband), ``truncated``
-        (rows whose polynomial had more than 8 terms), ``seconds``.
+        ``flagged_spws`` (subbands without), ``dropped`` (GAIN_CURVE rows of no MS subband), ``coefficients``
+        (per polarization in FPARAM), ``truncated`` (rows whose polynomial had more terms than that), ``seconds``.
 
     Raises
     ------
@@ -157,7 +170,7 @@ def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
     vis, caltable = Path(vis), Path(caltable)
     _check_keywords(gencal_kwargs)
     try:
-        curves = read_gain_curve(vis)
+        curves = read_gain_curve(vis, gain_curve)
         with Table(vis / "SPECTRAL_WINDOW") as table:
             nspw = table.nrows()
         with Table(vis / "ANTENNA") as table:
@@ -165,10 +178,15 @@ def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
     except (UnsupportedTable, OSError) as exc:
         raise NotImplementedError(f"gencal gc: {vis} could not be read without casacore ({exc})") from exc
     used = np.flatnonzero((curves["spw"] >= 0) & (curves["spw"] < nspw))
-    _check_rows(curves, used, nant)
+    longest = int(curves["num_poly"][used].max()) if used.size else 0
+    ncoef = NCOEF if max_coefficients is not None else max(NCOEF, longest)
+    if max_coefficients is not None and int(max_coefficients) != NCOEF:
+        raise NotImplementedError(f"gencal gc with max_coefficients={max_coefficients} (CASA's {NCOEF} or None)")
+    _check_rows(curves, used, nant, ncoef)
     order = used[np.lexsort((curves["antenna"][used], curves["time"][used], curves["spw"][used]))]
     params = gain_curve_parameters([curves["type"][k] for k in order], curves["num_poly"][order],
-                                   [curves["gain"][k] for k in order], [curves["sensitivity"][k] for k in order])
+                                   [curves["gain"][k] for k in order], [curves["sensitivity"][k] for k in order],
+                                   ncoef=ncoef)
     begin = curves["time"][order] - curves["interval"][order] / 2
     end = curves["time"][order] + curves["interval"][order] / 2
     spws = curves["spw"][order].astype(np.int32)
@@ -178,14 +196,15 @@ def gaincurve(vis, caltable, **gencal_kwargs) -> dict:
     report = {"rows": int(order.size), "antennas": int(np.unique(curves["antenna"][order]).size),
               "spws": int(present.size), "flagged_spws": int(nspw - present.size),
               "dropped": int(curves["spw"].size - used.size),
-              "truncated": int(np.sum(curves["num_poly"][order] > NCOEF)), "seconds": _time.perf_counter() - started}
+              "coefficients": ncoef, "truncated": int(np.sum(curves["num_poly"][order] > ncoef)),
+              "seconds": _time.perf_counter() - started}
     if report["truncated"]:
         logger.warning("gencal[native] gc: {} GAIN_CURVE row(s) of {} hold more than {} coefficients; only the first "
                        "{} are written, as CASA does", report["truncated"], vis.name, NCOEF, NCOEF)
     logger.info("gencal[native] gc: {} GAIN_CURVE row(s) -> {} ({} row(s), {} antenna(s), {} subband(s), {} subband(s) "
-                "without a gain curve flagged, {} row(s) of no subband dropped) in {:.2f}s", curves["spw"].size,
-                caltable.name, report["rows"], report["antennas"], report["spws"], report["flagged_spws"],
-                report["dropped"], report["seconds"])
+                "without a gain curve flagged, {} row(s) of no subband dropped, {} coefficient(s) per polarization) "
+                "in {:.2f}s", curves["spw"].size, caltable.name, report["rows"], report["antennas"], report["spws"],
+                report["flagged_spws"], report["dropped"], ncoef, report["seconds"])
     return report
 
 
@@ -205,8 +224,8 @@ def _check_keywords(gencal_kwargs: dict) -> None:
         raise NotImplementedError(f"gencal gc with keyword(s) {sorted(kwargs)}")
 
 
-def read_gain_curve(vis) -> dict:
-    """Read the ``GAIN_CURVE`` subtable of ``vis`` with :mod:`vlbipy.casacore_format`.
+def read_gain_curve(vis, gain_curve=None) -> dict:
+    """Read the ``GAIN_CURVE`` subtable of ``vis`` (or the table ``gain_curve``) with :mod:`vlbipy.casacore_format`.
 
     Returns
     -------
@@ -224,12 +243,13 @@ def read_gain_curve(vis) -> dict:
         directions in the FIELD subtable).
     """
     vis = Path(vis)
+    source = vis / "GAIN_CURVE" if gain_curve is None else Path(gain_curve)
     with Table(vis) as main:
         keywords = dict(main.dat.keywords)
-    if "GAIN_CURVE" not in keywords or not is_table(vis / "GAIN_CURVE"):
+    if "GAIN_CURVE" not in keywords or not is_table(source):
         raise NotImplementedError(f"{vis.name} has no GAIN_CURVE subtable (CASA uses its own gain-curve tables)")
     _check_fields(vis)
-    with Table(vis / "GAIN_CURVE") as table:
+    with Table(source) as table:
         for name in ("GAIN", "SENSITIVITY"):
             column = table.coldesc(name)
             if column.dtype != TP_FLOAT or not column.is_array:
@@ -259,7 +279,7 @@ def _check_fields(vis: Path) -> None:
         raise NotImplementedError(f"{vis.name}: FIELD has ephemeris objects (CASA rewrites their directions)")
 
 
-def _check_rows(curves: dict, rows: np.ndarray, nant: int) -> None:
+def _check_rows(curves: dict, rows: np.ndarray, nant: int, ncoef: int = NCOEF) -> None:
     """Raise NotImplementedError for a GAIN_CURVE row CASA rejects or cannot read safely (see the caller)."""
     for k in rows:
         kind, gain, sensitivity = curves["type"][k], curves["gain"][k], curves["sensitivity"][k]
@@ -267,7 +287,7 @@ def _check_rows(curves: dict, rows: np.ndarray, nant: int) -> None:
             raise NotImplementedError(f"GAIN_CURVE row {k}: gain-curve type {kind!r} (CASA does not support it)")
         if not 0 <= curves["antenna"][k] < nant:
             raise NotImplementedError(f"GAIN_CURVE row {k}: ANTENNA_ID {curves['antenna'][k]} is not in ANTENNA")
-        used = min(int(curves["num_poly"][k]), NCOEF)
+        used = min(int(curves["num_poly"][k]), ncoef)
         if gain is None or gain.ndim != 2 or gain.shape[1] < 2 or gain.shape[0] < used:
             raise NotImplementedError(f"GAIN_CURVE row {k}: GAIN cell {None if gain is None else gain.shape} "
                                       f"does not hold 2 polarizations x {used} coefficients")
@@ -275,32 +295,35 @@ def _check_rows(curves: dict, rows: np.ndarray, nant: int) -> None:
             raise NotImplementedError(f"GAIN_CURVE row {k}: SENSITIVITY has fewer than two values")
 
 
-def el_to_za_matrix() -> np.ndarray:
-    """The float32 ``(16, 16)`` matrix CASA re-expands elevation polynomials in zenith angle with.
+def el_to_za_matrix(ncoef: int = NCOEF, dtype=np.float32) -> np.ndarray:
+    """The ``(2 ncoef, 2 ncoef)`` matrix that re-expands elevation polynomials in zenith angle (float32: CASA's).
 
-    Block diagonal, one ``8 x 8`` block per polarization, ``m[i, j] = C(j, i) (-1)^j (-90)^(j - i)`` for
-    ``j >= i`` (0 below the diagonal), computed in double precision and rounded to float32. Applied to the
-    coefficients ``c_j`` of ``P(el) = sum c_j el^j`` it gives those of ``P(90 - za)`` in powers of ``za``.
+    Block diagonal, one ``ncoef x ncoef`` block per polarization, ``m[i, j] = C(j, i) (-1)^j (-90)^(j - i)``
+    for ``j >= i`` (0 below the diagonal), computed in double precision and rounded to ``dtype``. Applied to
+    the coefficients ``c_j`` of ``P(el) = sum c_j el^j`` it gives those of ``P(90 - za)`` in powers of ``za``.
     """
-    block = np.zeros((NCOEF, NCOEF), dtype=np.float32)
-    for i in range(NCOEF):
-        for j in range(i, NCOEF):
-            block[i, j] = np.float32(math.comb(j, i) * (-1.0) ** j * (-90.0) ** (j - i))
-    matrix = np.zeros((NPAR, NPAR), dtype=np.float32)
-    matrix[:NCOEF, :NCOEF] = block
-    matrix[NCOEF:, NCOEF:] = block
+    block = np.zeros((ncoef, ncoef), dtype=dtype)
+    for i in range(ncoef):
+        for j in range(i, ncoef):
+            block[i, j] = math.comb(j, i) * (-1.0) ** j * (-90.0) ** (j - i)
+    matrix = np.zeros((2 * ncoef, 2 * ncoef), dtype=dtype)
+    matrix[:ncoef, :ncoef] = block
+    matrix[ncoef:, ncoef:] = block
     return matrix
 
 
-def gain_curve_parameters(types, num_poly, gains, sensitivities) -> np.ndarray:
+def gain_curve_parameters(types, num_poly, gains, sensitivities, ncoef: int = NCOEF) -> np.ndarray:
     """The FPARAM vectors of GAIN_CURVE rows, with CASA's float32 arithmetic (``EPowerCurve::specify``).
+
+    With ``ncoef`` above CASA's 8 the same steps run in double precision and the result is rounded to float32
+    once (see the module docstring).
 
     Parameters
     ----------
     types : list of str
         TYPE of each row (one of :data:`ZA_TYPES` or :data:`EL_TYPES`).
     num_poly : array of int
-        NUM_POLY of each row; only the first ``min(NUM_POLY, 8)`` coefficients are used.
+        NUM_POLY of each row; only the first ``min(NUM_POLY, ncoef)`` coefficients are used.
     gains : list of float32 arrays
         GAIN cells in C order ``(n_coefficients, n_pol)``; polarizations 0 and 1 are used.
     sensitivities : list of float32 arrays
@@ -309,35 +332,38 @@ def gain_curve_parameters(types, num_poly, gains, sensitivities) -> np.ndarray:
     Returns
     -------
     numpy.ndarray
-        float32 ``(nrow, 16)``: the zenith-angle power polynomial times DPFU, 8 coefficients per polarization.
+        float32 ``(nrow, 2 ncoef)``: the zenith-angle power polynomial times DPFU, ``ncoef`` coefficients per
+        polarization.
     """
-    nrow = len(types)
-    coefficients = np.zeros((nrow, NPAR), dtype=np.float32)
+    nrow, npar = len(types), 2 * ncoef
+    dtype = np.float32 if ncoef <= NCOEF else np.float64
+    coefficients = np.zeros((nrow, npar), dtype=dtype)
     for row in range(nrow):
-        used = max(min(int(num_poly[row]), NCOEF), 0)
+        used = max(min(int(num_poly[row]), ncoef), 0)
         coefficients[row, :used] = gains[row][:used, 0]
-        coefficients[row, NCOEF:NCOEF + used] = gains[row][:used, 1]
-    matrices = np.empty((nrow, NPAR, NPAR), dtype=np.float32)
-    matrices[:] = np.eye(NPAR, dtype=np.float32)
+        coefficients[row, ncoef:ncoef + used] = gains[row][:used, 1]
+    matrices = np.empty((nrow, npar, npar), dtype=dtype)
+    matrices[:] = np.eye(npar, dtype=dtype)
     elevation = np.array([kind in EL_TYPES for kind in types], dtype=bool)
-    matrices[elevation] = el_to_za_matrix()
+    matrices[elevation] = el_to_za_matrix(ncoef, dtype)
     params = _matrix_vector_float32(matrices, coefficients)
     voltage = np.array([kind.startswith("VOLTAGE") for kind in types], dtype=bool)
     if voltage.any():
         params[voltage] = _square_first_polynomial(params[voltage])
-    dpfu = np.array([cell[:2] for cell in sensitivities], dtype=np.float32).reshape(nrow, 2)
-    params[:, :NCOEF] *= dpfu[:, :1]
-    params[:, NCOEF:] *= dpfu[:, 1:]
-    return params
+    dpfu = np.array([cell[:2] for cell in sensitivities], dtype=dtype).reshape(nrow, 2)
+    params[:, :ncoef] *= dpfu[:, :1]
+    params[:, ncoef:] *= dpfu[:, 1:]
+    return params.astype(np.float32, copy=False)
 
 
 def _matrix_vector_float32(matrices: np.ndarray, vectors: np.ndarray) -> np.ndarray:
     """``matrices @ vectors`` per row as casacore's ``product(Matrix, Vector)``: float32, terms added in order.
 
     Each element is ``s = 0; s += m[i, j] * v[j]`` for ``j = 0 .. n-1``, the product and the sum each rounded to
-    float32 (CASA's build does not fuse them), which numpy's float32 ufuncs reproduce exactly.
+    float32 (CASA's build does not fuse them), which numpy's float32 ufuncs reproduce exactly. float64 inputs
+    are summed in float64.
     """
-    out = np.zeros(vectors.shape, dtype=np.float32)
+    out = np.zeros(vectors.shape, dtype=vectors.dtype)
     for j in range(vectors.shape[1]):
         out = out + matrices[:, :, j] * vectors[:, j:j + 1]
     return out
@@ -345,10 +371,11 @@ def _matrix_vector_float32(matrices: np.ndarray, vectors: np.ndarray) -> np.ndar
 
 def _square_first_polynomial(params: np.ndarray) -> np.ndarray:
     """CASA's voltage -> power step: the square of the first polynomial; the second polarization becomes zero."""
-    squared = np.zeros(params.shape, dtype=np.float32)
-    for i in range(NCOEF):
-        for j in range(NCOEF):
-            if i + j < NCOEF:
+    ncoef = params.shape[1] // 2
+    squared = np.zeros(params.shape, dtype=params.dtype)
+    for i in range(ncoef):
+        for j in range(ncoef):
+            if i + j < ncoef:
                 squared[:, i + j] = squared[:, i + j] + params[:, i] * params[:, j]
     return squared
 
@@ -356,7 +383,7 @@ def _square_first_polynomial(params: np.ndarray) -> np.ndarray:
 def _write_table(caltable: Path, vis: Path, *, times, intervals, spws, antennas, params) -> None:
     """Write the main table (one StandardStMan, like CASA) and its five subtables."""
     nrow = int(spws.size)
-    cells = params.reshape(nrow, 1, NPAR)                                     # (1 channel, 16) per row
+    cells = params.reshape(nrow, 1, params.shape[1])                          # (1 channel, 2 x ncoef) per row
     values = {"TIME": np.asarray(times, dtype=np.float64), "FIELD_ID": np.full(nrow, -1, dtype=np.int32),
               "SPECTRAL_WINDOW_ID": spws, "ANTENNA1": antennas, "ANTENNA2": np.full(nrow, -1, dtype=np.int32),
               "INTERVAL": np.asarray(intervals, dtype=np.float64), "SCAN_NUMBER": np.full(nrow, -1, dtype=np.int32),

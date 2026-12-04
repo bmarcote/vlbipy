@@ -884,6 +884,32 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         return listing
 
 
+def _original_gain_curve(ms: Path, backup: Path) -> Optional[Path]:
+    """``backup``, the ``GAIN_CURVE`` rows saved before a CASA-backend refit, when it still describes ``ms``.
+
+    It does when it has the rows of ``ms/GAIN_CURVE`` (same antennas, subbands and times) and only the
+    number of coefficients differs; otherwise (no backup, a re-import since) None: ``ms`` itself is read.
+    """
+    from ..casacore_format.table import Table, is_table
+    if not is_table(backup):
+        return None
+    keys = ("ANTENNA_ID", "SPECTRAL_WINDOW_ID", "TIME")
+    try:
+        with Table(backup) as saved, Table(ms / "GAIN_CURVE") as current:
+            if saved.nrows() != current.nrows() or not saved.nrows():
+                return None
+            same = all(np.array_equal(saved.getcol(key), current.getcol(key)) for key in keys)
+            longer = np.any(np.asarray(saved.getcol("NUM_POLY")) > np.asarray(current.getcol("NUM_POLY")))
+    except Exception as exc:  # noqa: BLE001 - an unreadable backup only means reading the MS rows
+        logger.debug("gain curve: {} not used ({})", backup, exc)
+        return None
+    if not (same and longer):
+        return None
+    logger.info("gain curve: {} was refitted for CASA; the native table is written from the original rows in {}",
+                ms.name, backup.name)
+    return backup
+
+
 class DaskMsCalibrationOps(CasaCalibrationOps):
     """CASA calibration operations whose solves and application run on the numpy engine.
 
@@ -921,6 +947,24 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
         from ..solvers.apriori import tsys
         self._run_fast("gencal tsys", lambda vis, caltable, **_: tsys(vis, caltable), params,
                        super()._run_gencal_task)
+
+    def _run_gain_curve_task(self, project_code: str, params: dict, *, metadata: Optional[ObsMetadata] = None) -> None:
+        """``gencal(caltype='gc')`` with :func:`vlbipy.solvers.gaincurve.gaincurve`, keeping every coefficient.
+
+        CASA's table holds 8 coefficients per polarization, so the CASA backend refits longer ``.antab``
+        polynomials; this one writes them whole (``FPARAM`` of ``2 x max(8, longest)`` values, read by the
+        numpy application; tables with no polynomial longer than 8 stay identical to CASA's). The polynomials
+        come from the ``GAIN_CURVE`` rows saved before an earlier CASA-backend refit when there are some. A
+        measurement set the native writer cannot read falls back to the CASA path, refit included.
+        """
+        from ..solvers.gaincurve import gaincurve
+        ms = Path(params["vis"])
+        original = _original_gain_curve(ms, self.backend.caldir() / f"{project_code}.gain_curve.original")
+        try:
+            gaincurve(**params, max_coefficients=None, gain_curve=original)
+        except NotImplementedError as exc:
+            warnings.warn(f"gencal gc: {exc}; running the CASA task instead (gain curves cut to 8 coefficients)")
+            super()._run_gain_curve_task(project_code, params, metadata=metadata)
 
     def _run_accor_task(self, params: dict) -> None:
         """Solve the correlator amplitude correction with :func:`vlbipy.solvers.accor.accor`."""

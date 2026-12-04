@@ -125,25 +125,55 @@ _CASA_GC_MAX_COEFFICIENTS = 8
 
 
 def refit_polynomial(coefficients, lo: float, hi: float, *, max_coefficients: int = _CASA_GC_MAX_COEFFICIENTS,
-                     tolerance: float = 1e-3) -> tuple[np.ndarray, float]:
+                     tolerance: float = 1e-3, to_zenith_angle: bool = False,
+                     dtype=np.float32) -> tuple[np.ndarray, float]:
     """Approximate a power-series polynomial on ``[lo, hi]`` with at most ``max_coefficients`` terms.
 
-    Returns the lowest-degree least-squares fit whose largest relative deviation
-    from the original on the interval is within ``tolerance`` (the highest
-    allowed degree when none is), as power-series coefficients ``c_0 .. c_n``,
-    and that largest relative deviation.
+    Parameters
+    ----------
+    coefficients : sequence of float
+        Power-series coefficients ``c_0 .. c_n`` of the original polynomial.
+    lo, hi : float
+        The interval of its variable (deg) over which the fit must hold.
+    max_coefficients : int
+        Most terms the fit may have.
+    tolerance : float
+        Largest relative deviation from the original accepted on the interval.
+    to_zenith_angle : bool
+        The original is a polynomial in elevation and the fit one in zenith angle ``90 - x``: what a
+        ``POWER(ZA)`` row holds, which ``gencal`` copies without its float32 elevation -> zenith-angle
+        re-expansion (powers of 90 that turn the rounding of a seven-degree polynomial into percent errors).
+    dtype : numpy dtype or None
+        Precision the coefficients are stored with (float32 in a ``GAIN_CURVE`` cell). They are rounded from
+        the highest degree down, the lower ones fitted again to what the rounded ones leave (in zenith angle,
+        far from 0 at low elevation, rounding them all at once costs several times the tolerance), and the
+        deviation is measured on the rounded coefficients. None keeps double precision.
+
+    Returns
+    -------
+    (numpy.ndarray, float)
+        The lowest-degree least-squares fit whose largest relative deviation on the interval is within
+        ``tolerance`` (the one with the smallest deviation when none is), as power-series coefficients
+        rounded to ``dtype``, and that deviation.
     """
     from numpy.polynomial import Polynomial
-    original = Polynomial(np.asarray(coefficients, dtype=float))
     x = np.linspace(float(lo), float(hi), 400)
-    y = original(x)
+    y = Polynomial(np.asarray(coefficients, dtype=float))(x)
+    t = 90.0 - x if to_zenith_angle else x
     scale = np.maximum(np.abs(y), 1e-12)
-    best: tuple[np.ndarray, float] = (np.asarray(coefficients, dtype=float)[:max_coefficients], float("inf"))
+    best: tuple[np.ndarray, float] = (np.zeros(1), float("inf"))
     for degree in range(0, max_coefficients):
-        fit = Polynomial.fit(x, y, degree).convert()
-        deviation = float(np.max(np.abs(fit(x) - y) / scale))
+        if dtype is None:
+            fit = np.asarray(Polynomial.fit(t, y, degree).convert().coef, dtype=float)
+        else:
+            fit, residual = np.zeros(degree + 1), y.copy()
+            for k in range(degree, -1, -1):
+                coef = Polynomial.fit(t, residual, k).convert().coef
+                fit[k] = float(np.asarray(coef[k] if coef.size > k else 0.0).astype(dtype))
+                residual = residual - fit[k] * t ** k
+        deviation = float(np.max(np.abs(np.polynomial.polynomial.polyval(t, fit) - y) / scale))
         if deviation < best[1]:
-            best = (np.asarray(fit.coef, dtype=float), deviation)
+            best = (fit, deviation)
         if deviation <= tolerance:
             break
     return best
@@ -2225,7 +2255,6 @@ class CasaCalibrationOps(CalibrationOps):
             raise BackendError(f"{project_code}: measurement set {ms} not found; "
                                "run import_data() before a_priori calibration")
         self._verify_apriori_inputs(project_code, antab=kwargs.get("antab"))
-        self._fit_gain_curves_to_casa(project_code, metadata=kwargs.get("metadata"))
         tables: list[CalTable] = []
         paths = self.backend.apriori_table_paths(project_code, needs_eop)
         if kwargs.get("needs_accor"):
@@ -2243,7 +2272,10 @@ class CasaCalibrationOps(CalibrationOps):
                 gencal_kwargs["infile"] = str(eop_file) if eop_file else str(fetch_eop_file(self.work_dir))
             logger.info("gencal caltype='{}' -> {}", cal_type, table_path.name)
             try:
-                self._run_gencal_task(gencal_kwargs)
+                if cal_type == "gc":
+                    self._run_gain_curve_task(project_code, gencal_kwargs, metadata=kwargs.get("metadata"))
+                else:
+                    self._run_gencal_task(gencal_kwargs)
             except RuntimeError as exc:
                 raise BackendError(f"{project_code}: gencal caltype='{cal_type}' failed: {exc}") from exc
             tables.append(CalTable(cal_type=cal_type, path=str(table_path), field=field,
@@ -2266,6 +2298,12 @@ class CasaCalibrationOps(CalibrationOps):
     def _run_gencal_task(self, params: dict) -> None:
         """Run ``gencal`` with ``params`` (engine hook: the dask-ms backend writes the Tsys table natively)."""
         self.backend.tasks.gencal(**params)
+
+    def _run_gain_curve_task(self, project_code: str, params: dict, *, metadata: Optional[ObsMetadata] = None) -> None:
+        """``gencal(caltype='gc')``, after shortening the polynomials CASA cannot hold
+        (:meth:`_fit_gain_curves_to_casa`). Engine hook: the dask-ms backend keeps every coefficient."""
+        self._fit_gain_curves_to_casa(project_code, metadata=metadata)
+        self._run_gencal_task(params)
 
     def _record_gain_curve_dpfu(self, ms: Path, table_path: Path) -> Optional[Path]:
         """Write the antenna sensitivities (DPFU) of ``ms`` beside its gain-curve caltable.
@@ -2638,7 +2676,12 @@ class CasaCalibrationOps(CalibrationOps):
         lowest-degree fit that reproduces it within ``tolerance`` over the
         elevations at which the antenna actually observed (a high-order
         polynomial is only meaningful where it was fitted, and wild outside). The
-        untouched subtable is saved once as ``<caltables>/<code>.gain_curve.original``.
+        fit is a ``POWER(ZA)`` (``VOLTAGE(ZA)``) polynomial, which ``gencal`` copies as
+        it is: its float32 re-expansion of an elevation polynomial in zenith angle
+        turns the rounding of the coefficients into percent errors at degree 7. The
+        deviation is measured on the float32 coefficients the cell stores, and a
+        warning says when no fit reaches ``tolerance``. The untouched subtable is
+        saved once as ``<caltables>/<code>.gain_curve.original``.
 
         Returns
         -------
@@ -2672,8 +2715,10 @@ class CasaCalibrationOps(CalibrationOps):
                 kind = str(handle.getcell("TYPE", int(row))).upper()
                 gain = np.asarray(handle.getcell("GAIN", int(row)), dtype=float)            # (npol, n_poly)
                 el_lo, el_hi = antenna_elevation_range(meta, name)
-                lo, hi = (90.0 - el_hi, 90.0 - el_lo) if "ZA" in kind else (el_lo, el_hi)
-                fits = [refit_polynomial(coefficients, lo, hi, tolerance=tolerance) for coefficients in gain]
+                elevation_kind = "EL" in kind
+                lo, hi = (el_lo, el_hi) if elevation_kind else (90.0 - el_hi, 90.0 - el_lo)
+                fits = [refit_polynomial(coefficients, lo, hi, tolerance=tolerance, to_zenith_angle=elevation_kind)
+                        for coefficients in gain]
                 width = max(len(coefficients) for coefficients, _ in fits)
                 new_gain = np.zeros((gain.shape[0], width))
                 for pol, (coefficients, _) in enumerate(fits):
@@ -2685,6 +2730,8 @@ class CasaCalibrationOps(CalibrationOps):
                     ratio = np.sqrt(np.abs(cut / full)) if "POWER" in kind else np.abs(cut / full)
                 handle.putcell("GAIN", int(row), new_gain)
                 handle.putcell("NUM_POLY", int(row), int(width))
+                if elevation_kind:
+                    handle.putcell("TYPE", int(row), kind.replace("(EL)", "(ZA)"))
                 report[name] = {"coefficients_before": int(gain.shape[1]), "coefficients_after": int(width),
                                 "elevation_range": (float(el_lo), float(el_hi)),
                                 "max_deviation": float(max(deviation for _, deviation in fits)),
@@ -2692,11 +2739,16 @@ class CasaCalibrationOps(CalibrationOps):
         finally:
             handle.close()
         for name, entry in sorted(report.items()):
-            logger.info("gain curve: {} has a {}-coefficient polynomial but CASA applies only the first {} (amplitudes "
-                        "off by up to a factor {:.3g} at the elevations observed); refitted with {} coefficients over "
-                        "{:.0f}-{:.0f} deg, within {:.2%} of the original", name, entry["coefficients_before"],
-                        _CASA_GC_MAX_COEFFICIENTS, entry["truncation_error"], entry["coefficients_after"],
-                        *entry["elevation_range"], entry["max_deviation"])
+            message = ("gain curve: {} has a {}-coefficient polynomial but CASA applies only the first {} (amplitudes "
+                       "off by up to a factor {:.3g} at the elevations observed); refitted with {} coefficients over "
+                       "{:.0f}-{:.0f} deg, within {:.2%} of the original")
+            values = (name, entry["coefficients_before"], _CASA_GC_MAX_COEFFICIENTS, entry["truncation_error"],
+                      entry["coefficients_after"], *entry["elevation_range"], entry["max_deviation"])
+            if entry["max_deviation"] > tolerance:
+                logger.warning(message + ", short of the {:.2%} aimed at: its a-priori amplitudes are only that good "
+                               "(the dask-ms backend keeps every coefficient)", *values, tolerance)
+            else:
+                logger.info(message, *values)
         return report
 
     def smooth(self, project_code: str, table: CalTable, *, threshold: float = 6.0,

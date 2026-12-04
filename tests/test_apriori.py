@@ -159,9 +159,39 @@ def test_refit_polynomial_keeps_a_short_polynomial_exactly():
     import numpy as np
 
     from vlbipy.backends.casa import refit_polynomial
-    coefficients, deviation = refit_polynomial([1.0434, -1.9066e-3, 2.7559e-5, -2.1536e-7], 10.0, 80.0, tolerance=1e-9)
-    assert len(coefficients) == 4 and deviation < 1e-9
+    coefficients, deviation = refit_polynomial([1.0434, -1.9066e-3, 2.7559e-5, -2.1536e-7], 10.0, 80.0, tolerance=1e-6)
+    assert len(coefficients) == 4 and deviation < 1e-6
     assert np.allclose(coefficients, [1.0434, -1.9066e-3, 2.7559e-5, -2.1536e-7], rtol=1e-6)
+
+
+def test_refit_in_zenith_angle_survives_what_gencal_does_with_it():
+    """Fitted in zenith angle (a POWER(ZA) row) and measured on float32 coefficients: the table gencal writes
+    holds the curve within the tolerance; an elevation fit goes through gencal's float32 re-expansion and loses
+    ten times that on the same range."""
+    import numpy as np
+
+    from vlbipy.backends.casa import refit_polynomial
+    from vlbipy.solvers.gaincurve import NCOEF, gain_curve_parameters
+    elevation = np.linspace(3.0, 50.0, 200)
+    original = np.polynomial.polynomial.polyval(elevation, JB_GAIN_CURVE)
+    dpfu = [np.ones(2, np.float32)]
+
+    def through_gencal(coefficients, kind):
+        gain = np.repeat(np.asarray(coefficients, np.float32)[:, None], 2, axis=1)
+        params = gain_curve_parameters([kind], np.array([len(coefficients)]), [gain], dpfu)[0]
+        stored = np.polynomial.polynomial.polyval(90.0 - elevation, params[:NCOEF].astype(float))
+        return float(np.max(np.abs(stored / original - 1.0)))
+
+    za, deviation = refit_polynomial(JB_GAIN_CURVE, 3.0, 50.0, to_zenith_angle=True)
+    assert len(za) <= 8 and deviation <= 1e-3 and through_gencal(za, "POWER(ZA)") <= 1e-3
+    el, _ = refit_polynomial(JB_GAIN_CURVE, 3.0, 50.0)
+    assert through_gencal(el, "POWER(EL)") > 3e-3
+
+
+def test_refit_reports_a_range_eight_terms_cannot_follow():
+    from vlbipy.backends.casa import refit_polynomial
+    coefficients, deviation = refit_polynomial(JB_GAIN_CURVE, 1.0, 90.0, to_zenith_angle=True)
+    assert len(coefficients) == 8 and deviation > 1e-3
 
 
 def test_antenna_elevation_range_follows_the_scans():
