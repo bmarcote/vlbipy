@@ -43,6 +43,10 @@ proprietary data, `--obsdate` if the date cannot be resolved). Products go into 
 | `html/`, `summary.md`, `CODE.ipynb` | report, summary and notebook |
 | `.pipeline_state.json`, `.project.json`, `.run_warnings.json` | step state, project record, accumulated warnings |
 
+Once `import_data` is done the MS is the source: the raw FITS-IDI files can be deleted. `--scratch` resets the MS
+to its as-imported state (flag version `as_imported`, weights, CORRECTED_DATA) instead of importing again, and a
+forced import (`vlbipy import --force`) re-imports only from raw files on disk, never downloading them again.
+
 ## Configuration
 
 Three layers, later winning: built-in `templates/defaults.toml` -> your TOML (`--config file.toml`) -> CLI flags.

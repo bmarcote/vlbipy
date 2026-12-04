@@ -112,8 +112,10 @@ class ImportDataNamespace(Namespace):
             return obs.metadata
         scan_gap = imp_cfg.get("scan_gap", 15)
         inputs: list[str] = []
-        if self._backend.requires_data_files and self._backend.data.is_imported(self._code) and not force:
-            # Fresh process, product already on disk: skip file search/download entirely.
+        if self._backend.requires_data_files and self._backend.data.is_imported(self._code) \
+                and not self._reimport_wanted(force, files):
+            # Product already on disk: the MS is the source from here on, so skip the file
+            # search/download entirely. A --scratch run resets it to its as-imported state.
             logger.info("import_data: {} already imported; reading metadata", self._code)
             self._warn_ignored_import_options(imp_cfg, files)
             self._reset_existing_data(imp_cfg)
@@ -140,6 +142,28 @@ class ImportDataNamespace(Namespace):
         obs.restrict_sources_to_data()
         obs._state.mark_complete("import_data", outputs=[f"{self._code}.ms"], inputs=inputs)
         return obs._metadata
+
+    def _reimport_wanted(self, force: bool, files) -> bool:
+        """Whether an existing MS is imported again rather than reused (and reset on --scratch).
+
+        The MS keeps the uncalibrated data and the as-imported flags (``reset_calibration`` returns to
+        them), so the raw FITS-IDI files are not needed once it exists and may have been deleted to save
+        space. ``--scratch`` (which the CLI also passes as ``force``) therefore resets the MS instead of
+        importing again. A forced import (``vlbipy import --force``) re-imports only when the raw files are
+        on disk (or given explicitly); it never downloads them again behind the user's back.
+        """
+        if not force:
+            return False
+        if self._obs.scratch:
+            logger.info("import_data: --scratch with {} already imported: resetting the measurement set to its "
+                        "as-imported state instead of importing the raw data again", self._code)
+            return False
+        obs = self._obs
+        if files or obs._observatory_handler.find_data_files(self._code, obs.work_dir):
+            return True
+        warnings.warn(f"{self._code}: re-import requested but no raw data files are on disk; reusing the existing "
+                      "measurement set (delete it, or pass --files, to import from the raw data again)")
+        return False
 
     def _warn_ignored_import_options(self, imp_cfg: dict, files) -> None:
         """Say so when options that only act on a fresh import are given but the data are already in."""

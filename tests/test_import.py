@@ -456,6 +456,37 @@ def test_scratch_run_resets_the_existing_dataset(tmp_path):
     assert backend.import_calls == []  # already imported: nothing re-imported
 
 
+def test_scratch_from_the_cli_resets_instead_of_reimporting(tmp_path):
+    """The CLI passes --scratch as force=True too: the MS is still reset, never re-imported or re-downloaded.
+
+    The raw FITS-IDI files may have been deleted after the import; the MS keeps the as-imported state.
+    """
+    make_fitsidi(tmp_path / f"{PROJECT}_1_1.IDI1")      # even with the raw files present
+    backend = ResettingBackend()
+    obs = _make_obs(tmp_path, backend)
+    obs.prepare_run(scratch=True)
+    obs.import_data(force=True)
+    assert backend.reset_calls == [{"unflag": True, "backup_flags": True}]
+    assert backend.import_calls == []
+
+
+def test_forced_import_without_raw_files_reuses_the_ms(tmp_path):
+    """A forced re-import with no raw files on disk reuses the MS instead of downloading them again."""
+    backend = ResettingBackend()
+    obs = _make_obs(tmp_path, backend)
+    assert obs.import_data(force=True) is not None
+    assert backend.import_calls == []
+
+
+def test_forced_import_with_raw_files_reimports(tmp_path):
+    """vlbipy import --force with the raw files on disk still imports them again."""
+    make_fitsidi(tmp_path / f"{PROJECT}_1_1.IDI1")
+    backend = ResettingBackend()
+    obs = _make_obs(tmp_path, backend)
+    obs.import_data(force=True)
+    assert len(backend.import_calls) == 1
+
+
 def test_resuming_keeps_the_existing_calibration(tmp_path):
     """Without --scratch the run resumes, so the corrected data must survive.
 
