@@ -19,6 +19,8 @@ the model predicts for the plotted average, decorrelation included.
 """
 from __future__ import annotations
 
+import threading
+
 import time as _time
 import warnings
 from typing import Optional
@@ -180,20 +182,24 @@ class SharedReads:
         self.seconds = _time.perf_counter() - started
 
 
-#: The shared read being recorded or replayed in this process (None: every reader reads for itself).
-_SHARED: Optional[SharedReads] = None
+#: The shared read being recorded or replayed, per thread: the projects of a campaign draw their plot sets side
+#: by side (:meth:`vlbipy.vlbiobs.VLBIObs._calibrate_projects`), each its own.
+_LOCAL = threading.local()
+
+
+def _shared() -> Optional[SharedReads]:
+    """The shared read of this thread (None: every reader reads for itself)."""
+    return getattr(_LOCAL, "shared", None)
 
 
 def shared_reads(ms) -> SharedReads:
     """Start recording the reads of a set of plots of ``ms`` (see :class:`SharedReads`); end with :func:`end_shared`."""
-    global _SHARED
-    _SHARED = SharedReads(ms)
-    return _SHARED
+    _LOCAL.shared = SharedReads(ms)
+    return _LOCAL.shared
 
 
 def end_shared() -> None:
-    global _SHARED
-    _SHARED = None
+    _LOCAL.shared = None
 
 
 def _run_code(field, scan, ddid):
@@ -218,7 +224,7 @@ def _merge_views(views: list) -> Optional[dict]:
 def _execute(function: str, jobs: list[dict], workers: Optional[int]) -> list:
     """``run_jobs`` of a plot reader, unless a shared read is recording (note the jobs, raise
     :class:`Recorded`) or replaying (return the results of the shared pass)."""
-    shared = _SHARED
+    shared = _shared()
     if shared is not None and function in _JOB_COLUMNS:
         key = shared.key(function, jobs)
         if shared.mode == "record":

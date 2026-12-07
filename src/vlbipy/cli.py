@@ -881,7 +881,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     int
         Process exit code (0 = success).
     """
+    from_command_line = argv is None
     argv = list(sys.argv[1:] if argv is None else argv)
+    original_argv = list(argv)
     # Default form: `vlbipy -p CODE ...` (no subcommand) is treated as `vlbipy pipeline ...`.
     if argv and argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version"):
         argv.insert(0, "pipeline")
@@ -906,6 +908,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 1
     if args.command == "ai" and args.actions and set(args.actions) <= {"rules", "train"}:
         return _cmd_ai(None, args)       # the rule base and the shipped training sets need no project
+    # The work starts here: under a memory limit of its own where systemd gives one (vlbipy.memory_scope).
+    from .memory_ledger import install_cleanup
+    from .memory_scope import run_in_scope
+    if from_command_line:                     # not for a main() called with its arguments (tests, scripts)
+        run_in_scope(original_argv)
+    install_cleanup()
     obs = None if args.command == "applycal" or (args.command == "plot" and args.ms) else _build_obs(args)
     try:
         return _HANDLERS[args.command](obs, args)

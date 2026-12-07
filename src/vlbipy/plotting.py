@@ -14,8 +14,10 @@ shape as a secondary encoding, with recessive grids and shared axes per figure.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
+import threading
 from pathlib import Path
 from typing import Optional, Union
 
@@ -33,6 +35,30 @@ from .models import ScanSNRSurvey
 from .tools import mjdsec2datetime
 
 logger = get_logger()
+
+
+def _serialize_pyplot() -> None:
+    """Make pyplot's figure registry safe for the threads of a campaign (projects plot side by side).
+
+    vlbipy draws with explicit figures and axes; only ``plt.figure``, ``plt.subplots`` and ``plt.close`` touch
+    pyplot's global registry, which is not thread-safe. They are wrapped, once, to run under one lock."""
+    if getattr(plt, "_vlbipy_serialized", False):
+        return
+    lock = threading.RLock()
+
+    def locked(function):
+        @functools.wraps(function)
+        def wrapper(*args, **kwargs):
+            with lock:
+                return function(*args, **kwargs)
+        return wrapper
+
+    for name in ("figure", "subplots", "close"):
+        setattr(plt, name, locked(getattr(plt, name)))
+    plt._vlbipy_serialized = True
+
+
+_serialize_pyplot()
 
 #: Fixed-order subband colors (Okabe-Ito, CVD-validated); polarization uses linestyle.
 SUBBAND_COLORS = ("#0072B2", "#E69F00", "#009E73", "#CC79A7",

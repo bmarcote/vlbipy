@@ -53,6 +53,31 @@ def test_cgroup_v2_memory_limit_of_a_parent_applies(fake_host):
     assert resources.available_memory() == 4 * GB                        # tighter than the 24 GB of the system
 
 
+def test_cgroup_full_of_recently_read_data_is_not_out_of_memory(fake_host):
+    # GG087A, 2026-12-04: a 36 GiB user slice at its limit, holding 10 GB of programs and 26 GB of FITS-IDI
+    # cache that was read twice (active): the kernel drops the clean cache, so only the dirty part is not room.
+    proc, cgroup = fake_host
+    _write(proc, {"self/cgroup": "0::/user.slice/s.scope\n", "meminfo": "MemAvailable: 36700160 kB\n"})
+    _write(cgroup, {"user.slice/s.scope/memory.max": "max\n", "user.slice/s.scope/memory.high": "max\n",
+                    "user.slice/s.scope/memory.current": "1\n", "user.slice/s.scope/memory.stat": "",
+                    "user.slice/memory.max": f"{36 * GB}\n", "user.slice/memory.high": "max\n",
+                    "user.slice/memory.current": f"{36 * GB}\n",
+                    "user.slice/memory.stat": (f"anon {10 * GB}\nfile {26 * GB}\nactive_file {23 * GB}\n"
+                                               f"inactive_file {3 * GB}\nfile_dirty {GB}\nfile_writeback {GB}\n")})
+    assert resources.cgroup_memory_room(hard=True) == 24 * GB            # 36 - (36 - (23 + 3 - 1 - 1))
+
+
+def test_cgroup_v1_dirty_cache_is_not_room(fake_host):
+    proc, cgroup = fake_host
+    _write(proc, {"self/cgroup": "5:memory:/job\n", "meminfo": "MemAvailable: 104857600 kB\n"})
+    _write(cgroup, {"memory/job/memory.limit_in_bytes": f"{16 * GB}\n",
+                    "memory/job/memory.usage_in_bytes": f"{16 * GB}\n",
+                    "memory/job/memory.stat": (f"total_active_file {4 * GB}\ntotal_inactive_file {2 * GB}\n"
+                                               f"total_dirty {GB}\ntotal_writeback 0\n"),
+                    "memory/memory.limit_in_bytes": "9223372036854771712\n", "memory/memory.usage_in_bytes": "1\n"})
+    assert resources.cgroup_memory_room() == 5 * GB                      # 16 - (16 - (4 + 2 - 1))
+
+
 def test_cgroup_v2_memory_high_counts_as_the_limit(fake_host):
     proc, cgroup = fake_host
     _write(proc, {"self/cgroup": "0::/a.service\n", "meminfo": "MemAvailable: 25165824 kB\n"})

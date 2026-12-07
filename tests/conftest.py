@@ -15,6 +15,17 @@ configure_logging("WARNING")
 
 
 @pytest.fixture(autouse=True)
+def _private_memory_ledger(tmp_path_factory, monkeypatch):
+    """Every test has a memory record of its own: a vlbipy run on the same machine is in the real one, and a
+    test's scheduler would defer to it (a memory-guard test then saw no stop while a campaign ran)."""
+    from vlbipy import memory_ledger
+    runtime = tmp_path_factory.mktemp("runtime")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    memory_ledger._reset_for_tests()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_archive_network(monkeypatch):
     """Tests never reach the archives: an http(s) fetch the code under test tries fails as if offline (local
     ``file://`` URLs still work; tests that exercise a download monkeypatch these themselves)."""

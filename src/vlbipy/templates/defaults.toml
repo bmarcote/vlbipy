@@ -12,6 +12,8 @@ work_dir = ""               # working directory; empty = cwd
 plugins = []                 # dotted module paths loaded before backend/observatory
                              # resolution (e.g. ["mypkg.vlbipy_plugin"]); each module's
                              # top-level code may call register_backend / register_observatory
+independent_projects = true  # campaign: each project calibrates at its own pace (steps 1-15) under one
+                             # memory scheduler; false = every project finishes a step before the next starts
 
 [sources]
 fringe_finders = []

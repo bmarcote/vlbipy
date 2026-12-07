@@ -112,6 +112,25 @@ obs.calibrate.a_priori(); obs.flag.apriori(); obs.plot.diagnostics(column="data"
 obs.calibrate                               # a namespace lists its operations
 ```
 
+### Memory and campaigns
+
+- A campaign (`-p A B C`) calibrates every project at its own pace, each in a thread of its own, from the import
+  to the final SNR survey; they meet again for the merge/combination. `[global].independent_projects = false`
+  brings back lock-step order. Native imports still run one at a time (they share the disk).
+- One memory scheduler per process admits every worker job and every step against the memory available
+  (cgroup limits included), what the running work is still expected to grow, and what other vlbipy runs on the
+  machine have promised to their jobs. Below the reserve (`VLBIPY_MEMORY_RESERVE`, default 10 % of the memory)
+  it pauses the job growing fastest and resumes it when memory is back, and restarts idle workers that hold a
+  lot; below half the reserve it stops the largest job, which alone runs again (import parts resume from their
+  checkpoint). What steps and jobs took is learnt and kept in `<work_dir>/.vlbipy_memory.json` for the next run.
+- Run one campaign per machine rather than several vlbipy commands side by side; if you must, they coordinate
+  through a small per-process record in `$XDG_RUNTIME_DIR/vlbipy-memory` (else `<tmp>/vlbipy-memory-<uid>`), which
+  each run removes when it ends (`VLBIPY_MEMORY_LEDGER=0` turns it off).
+- On Linux with a systemd user manager the command line re-starts itself in a systemd user scope (systemd-run) with
+  `MemoryHigh`/`MemoryMax` from the machine's memory (or the user's cgroup limit): the kernel slows vlbipy down
+  instead of killing it, and never kills the rest of the session for it. Not on macOS or without systemd;
+  `VLBIPY_SYSTEMD_SCOPE=0` turns it off. `VLBIPY_MEMORY_GUARD=0` turns the scheduler off.
+
 ## Pipeline steps (`--from-step` values) and their S-numbers
 
 | Step | S | What it does |

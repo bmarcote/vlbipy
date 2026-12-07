@@ -106,9 +106,20 @@ def _cgroup_dirs(controller: str) -> list[Path]:
     return []
 
 
+def _cgroup_reclaimable(stat: Path, prefix: str) -> int:
+    """Bytes of a cgroup's page cache the kernel drops at its limit: the clean file pages, active and inactive
+    (``prefix`` "total_" for cgroup v1). At the limit the kernel deactivates and reclaims active file pages too,
+    so counting ``inactive_file`` alone took a cgroup full of recently read data for one out of memory (GG087A,
+    2026-12-04: a 36 GiB user slice holding 25 GB of active FITS-IDI cache looked 2.3 GB from its limit and the
+    memory guard stopped every import job). Dirty pages and those under writeback wait for the disk: not counted."""
+    dirty = ("file_dirty", "file_writeback") if not prefix else (prefix + "dirty", prefix + "writeback")
+    cache = sum(_stat_value(stat, prefix + key) for key in ("active_file", "inactive_file"))
+    return max(0, cache - sum(_stat_value(stat, key) for key in dirty))
+
+
 def cgroup_memory_room(hard: bool = False) -> Optional[int]:
     """Bytes this process's cgroups still let it take before their memory limit, or None when no cgroup
-    above it has one. Page cache they could drop (``inactive_file``) counts as room.
+    above it has one. Clean page cache counts as room (:func:`_cgroup_reclaimable`).
 
     The limit is the lower of ``memory.max`` and ``memory.high`` (v2), or with ``hard`` ``memory.max`` alone:
     above ``memory.high`` the kernel only reclaims and throttles, so it is where new work should stop, not a
@@ -119,12 +130,12 @@ def cgroup_memory_room(hard: bool = False) -> Optional[int]:
             names = ("memory.max",) if hard else ("memory.max", "memory.high")
             limits = [_int(_read(directory / name)) for name in names]
             used = _int(_read(directory / "memory.current"))
-            reclaimable = _stat_value(directory / "memory.stat", "inactive_file")
+            reclaimable = _cgroup_reclaimable(directory / "memory.stat", "")
         else:                                                            # v1
             limits = [_int(_read(directory / "memory.limit_in_bytes"))]
             limits = [value for value in limits if value is not None and value < _V1_UNLIMITED]
             used = _int(_read(directory / "memory.usage_in_bytes"))
-            reclaimable = _stat_value(directory / "memory.stat", "total_inactive_file")
+            reclaimable = _cgroup_reclaimable(directory / "memory.stat", "total_")
         limits = [value for value in limits if value is not None]
         if not limits or used is None:
             continue

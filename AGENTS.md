@@ -151,6 +151,14 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   each job against the memory available then. On the Mac, 5.8 GB free at start (Xcode, Safari, a simulator) made a
   pool of 4 for the whole run; now 10, with up to 9 jobs running together. macOS "available" (psutil: free + inactive)
   matches Activity Monitor; `kern.memorystatus_level` counts active pages too and is not a substitute.
+- Memory scheduler (`workers.MemoryScheduler`, 2026-12-05, GG087A/B + GG088 global campaign): one per process, it
+  admits worker jobs and steps (`StepState.should_run` .. `mark_complete`), pauses the fastest-growing job below the
+  reserve, restarts idle workers holding memory (15 idle workers held 23 GB of a 36 GiB user slice), stops the
+  largest below half of it and re-runs only that job in a fresh worker (the pool keeps its listener; workers send
+  their pid on connect so connection i is process i). Other vlbipy processes are seen through
+  `memory_ledger` (one file per pid, removed on exit). Campaign projects calibrate in their own threads
+  (`VLBIObs._calibrate_projects`); `plot_read`'s shared read is thread-local and pyplot's figure registry is locked.
+  The CLI re-execs itself under `systemd-run --user --scope` (`memory_scope`) on Linux with a user manager.
 - `time` phase referencing self-calibrates its references in turn, like `sequential`, so `PhaseRefPlan.apply_to`
   now keeps a later reference's tables off the earlier ones (it returned None = every field): V589A's J1355-6326
   had J1346-6024's residual self-cal applied back, rms 0.97 -> 2.2 mJy/beam (DR 278 -> ~125). The epoch summary

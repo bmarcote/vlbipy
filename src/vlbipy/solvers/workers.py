@@ -34,6 +34,7 @@ one per Multi-MS part, still use the whole machine.
 from __future__ import annotations
 
 import atexit
+import functools
 import hashlib
 import importlib
 import os
@@ -44,6 +45,7 @@ from pathlib import Path
 import threading
 import time
 import traceback
+import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from multiprocessing.connection import Client, Listener
@@ -283,6 +285,12 @@ GUARD_INTERVAL = 0.5
 #: run, at :data:`GUARD_MARGIN` times the most it was seen to take.
 GUARD_UNKNOWN_FACTOR = 2.0
 GUARD_MARGIN = 1.25
+#: How many recent measurements of each job/step function are kept (in memory and in ``.vlbipy_memory.json``),
+#: and the quantile of them a new one is planned at. The largest ever seen made one 6 GB fringe-fit scan plan
+#: every later scan at 7.2 GB, and the campaign's fringe fits ran one job at a time with 11 GB free; a job above
+#: its plan is what the pause and stop of the guard are for.
+SAMPLES_KEPT = 32
+ESTIMATE_QUANTILE = 0.9
 #: Environment variable turning the memory guard off (``0``).
 GUARD_ENV = "VLBIPY_MEMORY_GUARD"
 #: Times jobs the memory guard stopped are run again (in a fresh pool, once memory allows) before their step
@@ -293,6 +301,36 @@ GUARD_RETRIES = 1
 GUARD_RETRY_WAIT = 600.0
 #: A stopped job that had grown by less than this did not cause the shortage (said so in the message).
 GUARD_SMALL_GROWTH = 256 << 20
+#: Seconds a job that grew by little is spared while a job of another vlbipy process grew by more (that process
+#: stops its own first, :class:`MemoryScheduler`).
+GUARD_DEFER = 5.0
+#: An idle worker holding more than this is restarted when memory is short (:meth:`MemoryScheduler._recycle_idle`),
+#: at most once every :data:`RECYCLE_INTERVAL` seconds.
+RECYCLE_MIN_RSS = 512 << 20
+#: Seconds after which a paused job is resumed even if memory is still short (not in danger): a paused job may hold
+#: a lock (a table, a file) the running ones wait for, and nothing would then move.
+GUARD_PAUSE_MAX = 60.0
+#: A job waiting for memory this long (seconds) has its worker restarted if it holds memory from earlier jobs
+#: (:meth:`WorkerPool._shed`): a restart costs about a second, so brief waits are left alone.
+GUARD_SHED_AFTER = 10.0
+RECYCLE_INTERVAL = 2.0
+
+
+def _quantile(values) -> float:
+    """:data:`ESTIMATE_QUANTILE` of ``values`` (linear interpolation)."""
+    ordered = sorted(values)
+    position = ESTIMATE_QUANTILE * (len(ordered) - 1)
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def _add_sample(store: dict, function: str, value: float) -> float:
+    """Keep ``value`` among the last :data:`SAMPLES_KEPT` of ``function`` in ``store``; return the new estimate."""
+    values = store.setdefault(function, [])
+    values.append(float(value))
+    del values[:-SAMPLES_KEPT]
+    return _quantile(values)
 
 
 def _hard_available() -> Optional[int]:
@@ -315,82 +353,177 @@ def _wait_for_memory(timeout: Optional[float] = None) -> None:
         time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
 
 
-class MemoryGuard:
-    """Keeps the jobs of a :class:`WorkerPool` within the memory the machine has, whatever machine it is.
+class MemoryScheduler:
+    """Keeps all the memory-hungry work of this process — worker jobs and pipeline steps — within the memory the
+    machine has, whatever machine it is; one per process (:func:`get_scheduler`), shared by every project of a
+    campaign and every pool.
 
-    The pool is sized at start-up from a planned memory per worker, but what a job really takes depends on the
-    data (channels, correlations, rows per part): the flag_quack ramps of an EVN experiment took 1.9 GB per
-    worker against the 1 GB planned, 18 workers outgrew a 31 GB machine and the system's out-of-memory killer
-    took the user's whole terminal session with them. So, on every platform:
+    What a job or a step really takes depends on the data (channels, correlations, rows per part): the flag_quack
+    ramps of an EVN experiment took 1.9 GB per worker against the 1 GB planned, 18 workers outgrew a 31 GB
+    machine and the system's out-of-memory killer took the user's whole terminal session with them. So, on every
+    platform:
 
-    * every job's growth over its worker's resident memory before it started is followed while it runs, and the
-      most each job function took is learnt (an unknown one is assumed to take :data:`GUARD_UNKNOWN_FACTOR`
-      times :func:`worker_memory`);
-    * a job starts only when the available memory (:func:`vlbipy.resources.available_memory`: the system's,
-      or the room under a container / batch-job / systemd limit) covers it, what the running jobs are still
-      expected to grow, and :func:`vlbipy.resources.memory_reserve` for the rest of the machine — but one job
-      always runs, so the work never stalls;
+    * every job's and step's growth over its process's resident memory before it started is followed while it
+      runs, and the most each kind took is learnt — per GB of the project's measurement set for the steps, which
+      scale with the data — and kept in each project's ``.vlbipy_memory.json`` for the next run
+      (:meth:`load`, :meth:`save`). A job never measured is planned at :data:`GUARD_UNKNOWN_FACTOR` times
+      :func:`worker_memory`, a step at :func:`worker_memory`;
+    * a job or step starts only when the available memory (:func:`vlbipy.resources.available_memory`: the
+      system's, or the room under a container / batch-job / ``systemd-run`` limit) covers it, what the running
+      ones are still expected to grow, what the jobs of the *other* vlbipy processes on the machine are still
+      expected to grow (:mod:`vlbipy.memory_ledger`), and :func:`vlbipy.resources.memory_reserve` for the rest
+      of the machine — but one job and one step always run, so the work never stalls;
+    * below the reserve, the worker job growing fastest is paused (SIGSTOP; its memory stays where it is but
+      stops growing) while the others finish and free theirs, and resumed (SIGCONT) once its remaining growth
+      fits again — at least one job always keeps running;
     * should the available memory still fall below half the reserve (a job far larger than anything learnt),
-      the worker that grew most is stopped instead of the operating system picking a victim — possibly the
-      terminal — for us. Its job raises :class:`WorkerStoppedError`, and :func:`run_jobs` / :func:`submit_jobs`
-      run it again (:data:`GUARD_RETRIES`) once memory allows: the shortage is often passing, and need not be
-      the job's doing (a split stopped while it had grown by nothing, V589C 2026-11-13).
+      the job that grew most is stopped instead of the operating system picking a victim — possibly the
+      terminal — for us. When it grew by little and a job of another vlbipy process grew by more, that process
+      is given :data:`GUARD_DEFER` seconds to stop its own first. The stopped job raises
+      :class:`WorkerStoppedError`, and it alone runs again (:data:`GUARD_RETRIES`) once memory allows, in a
+      fresh worker; long jobs pick up where they stopped (the import's parts, :func:`vlbipy.solvers.idi_import.
+      write_part_job`).
     """
 
-    def __init__(self, processes: list, connections: Optional[list] = None) -> None:
-        self._processes = processes
-        self._connections = connections or []
+    def __init__(self) -> None:
         self.reserve = memory_reserve()
         self.default = int(GUARD_UNKNOWN_FACTOR * worker_memory())
-        self.learnt: dict[str, int] = {}
-        self.running: dict[int, dict] = {}
-        self.stopped: dict[int, str] = {}
+        self.learnt: dict[str, int] = {}             # planned bytes per function (ESTIMATE_QUANTILE of samples)
+        self.per_gb: dict[str, float] = {}           # ... per GB of measurement set, for steps
+        self.samples: dict[str, list] = {}           # recent growths per function, newest last
+        self.per_gb_samples: dict[str, list] = {}
+        self.running: dict = {}
+        self.stopped: dict = {}
+        self.paused: list = []
         self._cond = threading.Condition()
         self._closed = False
         self._waiting_logged = 0.0
-        self._thread = threading.Thread(target=self._watch, name="vlbipy-memory-guard", daemon=True)
+        self._short_since: Optional[float] = None
+        self._pools: "weakref.WeakSet" = weakref.WeakSet()
+        self._recycled = 0.0
+        self._thread = threading.Thread(target=self._watch, name="vlbipy-memory-scheduler", daemon=True)
         self._thread.start()
 
-    def expected(self, function: str) -> int:
-        """Bytes a job of ``function`` is planned to take."""
-        learnt = self.learnt.get(function)
-        return self.default if learnt is None else int(GUARD_MARGIN * learnt)
+    # -- planning --
+    def expected(self, function: str, size_gb: Optional[float] = None, kind: str = "job") -> int:
+        """Bytes a job of ``function`` (a step, with ``kind="step"``, of a ``size_gb`` GB measurement set) is
+        planned to take: per GB of data when that was learnt and the size is known (a larger epoch takes more),
+        else the most it was seen to take, with :data:`GUARD_MARGIN`."""
+        if size_gb and function in self.per_gb:
+            return int(GUARD_MARGIN * self.per_gb[function] * size_gb)
+        if function in self.learnt:
+            return int(GUARD_MARGIN * self.learnt[function])
+        return self.default if kind == "job" else worker_memory()
 
-    def _still_to_grow(self) -> int:
-        return sum(max(0, self.expected(job["function"]) - job["growth"]) for job in self.running.values())
+    def _remaining(self, job: dict) -> int:
+        return max(0, job["expected"] - job["growth"])
 
-    def admit(self, index: int, function: str) -> None:
-        """Wait until a job of ``function`` fits in memory, then account it to worker ``index``."""
-        pid = self._processes[index].pid
+    def _still_to_grow(self, exclude=None) -> int:
+        return sum(self._remaining(job) for key, job in self.running.items() if key != exclude)
+
+    @staticmethod
+    def _others() -> int:
+        from ..memory_ledger import others_reserved
+        try:
+            return others_reserved()
+        except Exception:  # noqa: BLE001 - the record is advisory
+            return 0
+
+    def add_pool(self, pool: "WorkerPool") -> None:
+        """Let the scheduler restart the idle workers of ``pool`` when memory is short (:meth:`_recycle_idle`)."""
+        self._pools.add(pool)
+
+    def _recycle_idle(self) -> None:
+        """Restart the idle worker holding most memory, when it holds more than a fresh one would by a margin.
+
+        An idle worker keeps the heap its jobs freed and the calibration tables it was sent: 15 idle workers of a
+        GG087A run held 23 GB of a 36 GB limit while the next jobs waited for memory, or were stopped. A fresh
+        worker starts at ~0.13 GB. At most one restart every :data:`RECYCLE_INTERVAL` seconds."""
+        now = time.monotonic()
+        if now - self._recycled < RECYCLE_INTERVAL:
+            return
+        self._recycled = now
+        for pool in list(self._pools):
+            try:
+                if pool.recycle_idle(RECYCLE_MIN_RSS):
+                    return
+            except Exception as exc:  # noqa: BLE001 - a recycle is an optimisation
+                logger.debug("memory scheduler: could not restart an idle worker ({!r})", exc)
+
+    # -- jobs and steps --
+    def admit(self, key, function: str, *, pid: Optional[int] = None, kind: str = "job",
+              size_gb: Optional[float] = None, stop=None, label: str = "", on_wait=None) -> None:
+        """Wait until a job of ``function`` (``kind`` "job": a worker process ``pid`` that ``stop()`` kills; "step":
+        a pipeline step of this process) fits in memory, then account it under ``key``.
+
+        ``pid`` may be a callable, read once the job is admitted. ``on_wait()``, when given, is called (without the
+        scheduler's lock) each time the job has to wait: a pool uses it to restart the worker the job will run in
+        when that worker holds memory from earlier jobs, which an idle-worker recycle cannot reach."""
+        expected = self.expected(function, size_gb, kind)
+        waiting_since = time.monotonic()
         with self._cond:
-            while self.running and not self._closed:
+            while not self._closed and any(job["kind"] == kind for job in self.running.values()):
                 free = available_memory()
-                if free is None or free - self.reserve >= self.expected(function) + self._still_to_grow():
+                if free is None:
                     break
+                if free - self.reserve >= expected + self._still_to_grow() + self._others():
+                    break
+                # Memory short: idle workers give back what they hold before anything waits for long.
+                self._cond.release()
+                try:
+                    # After a short wait only: what the worker holds (its cache of calibration tables, ~1.7 GB
+                    # in a GG087A fringe fit against 0.12 GB fresh) counts against every waiting job, 15 of
+                    # them held 17 GB while one job ran.
+                    if on_wait is not None and time.monotonic() - waiting_since >= GUARD_SHED_AFTER:
+                        try:
+                            on_wait()
+                        except Exception as exc:  # noqa: BLE001 - freeing memory is an optimisation
+                            logger.debug("memory scheduler: could not free memory for a waiting job ({!r})", exc)
+                    self._recycle_idle()
+                finally:
+                    self._cond.acquire()
                 now = time.monotonic()
                 if now - self._waiting_logged > 60:
                     self._waiting_logged = now
-                    logger.info("memory guard: {} job(s) running, {:.1f} GB available (keeping {:.1f} GB free); "
-                                "the next {} job ({:.1f} GB expected) waits", len(self.running), free / 2**30,
-                                self.reserve / 2**30, _job_desc(function), self.expected(function) / 2**30)
+                    logger.info("memory scheduler: {} job(s)/step(s) running ({} paused), {:.1f} GB available "
+                                "(keeping {:.1f} GB free); the next {} ({:.1f} GB expected) waits",
+                                len(self.running), len(self.paused), free / 2**30, self.reserve / 2**30,
+                                label or _job_desc(function), expected / 2**30)
                 self._cond.wait(GUARD_INTERVAL)
+            pid = os.getpid() if pid is None else (pid() if callable(pid) else pid)
             baseline = process_rss(pid)
-            self.running[index] = {"function": function, "pid": pid, "baseline": baseline or 0,
-                                   "measured": baseline is not None, "growth": 0}
+            self.running[key] = {"function": function, "pid": pid, "kind": kind, "size_gb": size_gb,
+                                 "stop": stop, "expected": expected, "baseline": baseline or 0,
+                                 "measured": baseline is not None, "growth": 0, "rate": 0, "together": 1}
+            if kind == "step":
+                # Steps share one process: its growth is theirs together, so each learns its share.
+                steps = [job for job in self.running.values() if job["kind"] == "step"]
+                for job in steps:
+                    job["together"] = max(job["together"], len(steps))
+        self._publish()
 
-    def release(self, index: int, peak: Optional[int] = None) -> None:
-        """Worker ``index`` finished its job: learn what it took (``peak``, the growth the worker measured itself,
-        else the largest the samples saw) and let waiting jobs re-check."""
+    def release(self, key, peak: Optional[int] = None) -> None:
+        """``key`` finished: learn what it took (``peak``, the growth the worker measured itself, else the largest
+        the samples saw) and let waiting jobs re-check."""
         with self._cond:
-            job = self.running.pop(index, None)
+            job = self.running.pop(key, None)
+            if key in self.paused:
+                self.paused.remove(key)
             if job is not None:
                 self._update(job)
                 growth = max(job["growth"], int(peak)) if peak is not None else (job["growth"] if job["measured"]
                                                                                   else None)
                 if growth is not None:
-                    function = job["function"]
-                    self.learnt[function] = max(self.learnt.get(function, 0), growth)
+                    self._learn(job, growth)
             self._cond.notify_all()
+        self._publish()
+
+    def _learn(self, job: dict, growth: int) -> None:
+        function = job["function"]
+        growth = growth / job.get("together", 1)
+        self.learnt[function] = int(_add_sample(self.samples, function, growth))
+        if job.get("size_gb"):
+            self.per_gb[function] = _add_sample(self.per_gb_samples, function, growth / job["size_gb"])
 
     @staticmethod
     def _update(job: dict) -> None:
@@ -400,43 +533,370 @@ class MemoryGuard:
         if rss is not None:
             job["growth"] = max(job["growth"], rss - job["baseline"])
 
+    # -- learnt figures, kept with each project --
+    def save(self, path) -> None:
+        """Write what was learnt to ``path`` (a project's ``.vlbipy_memory.json``): the recent measurements, which
+        already hold what :meth:`load` read from it, and the estimates made of them."""
+        import json
+        path = Path(path)
+        with self._cond:
+            figures = {"bytes": dict(self.learnt), "per_gb": dict(self.per_gb),
+                       "samples": {f: list(v) for f, v in self.samples.items()},
+                       "per_gb_samples": {f: list(v) for f, v in self.per_gb_samples.items()}}
+        try:
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(json.dumps({"version": 2, **figures}, indent=1, sort_keys=True))
+            os.replace(temporary, path)
+        except (OSError, ValueError) as exc:
+            logger.debug("memory scheduler: cannot keep what was learnt in {} ({})", path, exc)
+
+    def load(self, path) -> None:
+        """Start from what an earlier run learnt (``path``, a project's ``.vlbipy_memory.json``)."""
+        import json
+        try:
+            figures = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            return
+        with self._cond:
+            for samples, estimates, name, cast in ((self.samples, self.learnt, "bytes", int),
+                                                   (self.per_gb_samples, self.per_gb, "per_gb", float)):
+                kept = figures.get("samples" if name == "bytes" else "per_gb_samples") or {}
+                # Version 1 files kept only the largest growth: it counts as one measurement.
+                for function, value in (figures.get(name) or {}).items():
+                    kept.setdefault(function, [value])
+                for function, values in kept.items():
+                    values = [float(v) for v in values][-SAMPLES_KEPT:]
+                    # The projects of a campaign share their figures: the longest record is the most informed.
+                    if values and len(values) > len(samples.get(function, ())):
+                        samples[function] = values
+                        estimates[function] = cast(_quantile(values))
+
+    # -- the watch --
     def _watch(self) -> None:
         while not self._closed:
             time.sleep(GUARD_INTERVAL)
             try:
                 self._check()
-            except Exception as exc:  # noqa: BLE001 - the guard must outlive any one bad reading
-                logger.debug("memory guard: {!r}", exc)
+            except Exception as exc:  # noqa: BLE001 - the scheduler must outlive any one bad reading
+                logger.debug("memory scheduler: {!r}", exc)
+
+    def _publish(self) -> None:
+        from ..memory_ledger import publish
+        with self._cond:
+            reserved = self._still_to_grow()
+            growth = max([job["growth"] for job in self.running.values() if job["kind"] == "job"], default=0)
+            paused = len(self.paused)
+        try:
+            publish(reserved, growth=growth, paused=paused)
+        except Exception as exc:  # noqa: BLE001 - the record is advisory
+            logger.debug("memory ledger: {!r}", exc)
 
     def _check(self) -> None:
         """One look at the running jobs and the machine (:meth:`_watch`)."""
+        victim = None
         with self._cond:
             if not self.running:
+                self._short_since = None
                 return
             for job in self.running.values():
+                before = job["growth"]
                 self._update(job)
-                # A job outgrowing the plan raises it at once for the jobs still to start.
-                if job["measured"] and job["growth"] > self.learnt.get(job["function"], 0):
-                    self.learnt[job["function"]] = job["growth"]
-            # Against the hard limits only: above a soft one (cgroup memory.high) the kernel reclaims and throttles
-            # the jobs, which slows them but endangers nothing; there new jobs wait (admit), running ones go on.
-            free = _hard_available()
-            if free is None or free >= self.reserve / 2:
+                job["rate"] = job["growth"] - before
+                # A job outgrowing its plan is planned anew, so what it may still take keeps others waiting.
+                if job["measured"] and job["growth"] > job["expected"]:
+                    job["expected"] = int(GUARD_MARGIN * job["growth"])
+            soft, free = available_memory(), _hard_available()
+            if free is None:
                 return
-            index, job = max(self.running.items(), key=lambda item: item[1]["growth"])
-            if index in self.stopped:
-                return
-            elsewhere = (" (the memory went to another process: the pipeline itself, another job's children or "
-                         "another program)" if job["growth"] < GUARD_SMALL_GROWTH else "")
-            reason = (f"stopped by the vlbipy memory guard: {free / 2**30:.1f} GB of memory left (less than half "
-                      f"of the {self.reserve / 2**30:.1f} GB kept free for the machine) while this job had grown "
-                      f"by {job['growth'] / 2**30:.1f} GB{elsewhere}; it runs again once memory allows, else "
-                      f"resume the run (the step re-runs) or set {WORKERS_ENV} lower")
-            self.stopped[index] = reason
-            self._stop(index)
-        logger.error("memory guard: stopped worker {} ({}): {}", index, _job_desc(job["function"]), reason)
+            self._resume_what_fits(soft if soft is not None else free)
+            short = (soft if soft is not None else free) < self.reserve
+            if short and free >= self.reserve / 2:
+                self._pause_fastest()
+            if free >= self.reserve / 2:
+                self._short_since = None
+            else:
+                victim = self._victim(free)
+        if short or self.paused:
+            self._recycle_idle()
+        self._publish()
+        if victim is not None:
+            function, reason = victim
+            logger.error("memory guard: stopped a {} job: {}", _job_desc(function), reason)
 
-    def _stop(self, index: int) -> None:
+    def _workers(self, paused: Optional[bool] = None) -> list:
+        return [key for key, job in self.running.items() if job["kind"] == "job" and job["stop"] is not None
+                and (paused is None or (key in self.paused) == paused)]
+
+    def _pause_fastest(self) -> None:
+        """Below the reserve: pause the job growing fastest, while another job keeps running."""
+        active = self._workers(paused=False)
+        growing = [key for key in active if self.running[key]["rate"] > 0]
+        if len(active) < 2 or not growing:
+            return
+        key = max(growing, key=lambda k: self.running[k]["rate"])
+        if _signal_tree(self.running[key]["pid"], pause=True):
+            self.paused.append(key)
+            job = self.running[key]
+            job["paused_at"] = time.monotonic()
+            logger.info("memory scheduler: paused a {} job ({:.1f} GB grown, {:.1f} GB more expected) while "
+                        "others finish", _job_desc(job["function"]), job["growth"] / 2**30,
+                        self._remaining(job) / 2**30)
+
+    def _resume_what_fits(self, free: int) -> None:
+        """Resume the job paused first once its remaining growth fits (or nothing else is running)."""
+        if not self.paused:
+            return
+        key = self.paused[0]
+        job = self.running.get(key)
+        if job is None:
+            self.paused.pop(0)
+            return
+        nothing_else = not self._workers(paused=False)
+        overdue = time.monotonic() - job.get("paused_at", 0.0) > GUARD_PAUSE_MAX and free >= self.reserve / 2
+        if nothing_else or overdue or free - self.reserve >= self._remaining(job) + self._still_to_grow(exclude=key) \
+                + self._others():
+            if _signal_tree(job["pid"], pause=False) or nothing_else:
+                self.paused.pop(0)
+                logger.info("memory scheduler: resumed the paused {} job", _job_desc(job["function"]))
+                self._cond.notify_all()
+
+    def _victim(self, free: int):
+        """Below half the reserve: stop the job that grew most (paused ones included); returns (function, reason)."""
+        candidates = [key for key in self._workers() if key not in self.stopped]
+        if not candidates:
+            return None
+        key = max(candidates, key=lambda k: self.running[k]["growth"])
+        job = self.running[key]
+        now = time.monotonic()
+        if self._short_since is None:
+            self._short_since = now
+        if job["growth"] < GUARD_SMALL_GROWTH and now - self._short_since < GUARD_DEFER:
+            from ..memory_ledger import others_growth
+            try:
+                if others_growth() > job["growth"]:
+                    return None                    # another vlbipy's job grew more: let it stop its own first
+            except Exception:  # noqa: BLE001 - advisory
+                pass
+        elsewhere = (" (the memory went to another process: the pipeline itself, another job's children or "
+                     "another program)" if job["growth"] < GUARD_SMALL_GROWTH else "")
+        reason = (f"stopped by the vlbipy memory guard: {free / 2**30:.1f} GB of memory left (less than half "
+                  f"of the {self.reserve / 2**30:.1f} GB kept free for the machine) while this job had grown "
+                  f"by {job['growth'] / 2**30:.1f} GB{elsewhere}; it runs again once memory allows, else "
+                  f"resume the run (the step re-runs) or set {WORKERS_ENV} lower")
+        self.stopped[key] = reason
+        if key in self.paused:
+            self.paused.remove(key)
+        self._stop(key)
+        return job["function"], reason
+
+    def _stop(self, key) -> None:
+        stop = self.running.get(key, {}).get("stop")
+        if stop is not None:
+            stop()
+
+    def take_stopped(self, key) -> Optional[str]:
+        """Why ``key`` was stopped (forgotten once asked), or None when it was not."""
+        with self._cond:
+            return self.stopped.pop(key, None)
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+#: The memory guard was the scheduler's first form; the name stays for code and tests that use it.
+MemoryGuard = MemoryScheduler
+
+_SCHEDULER: Optional[MemoryScheduler] = None
+_SCHEDULER_LOCK = threading.Lock()
+
+
+def get_scheduler() -> Optional[MemoryScheduler]:
+    """The process's :class:`MemoryScheduler`, started at first use; None when ``$VLBIPY_MEMORY_GUARD`` is 0."""
+    global _SCHEDULER
+    if not guard_enabled():
+        return None
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER is None or _SCHEDULER._closed:
+            _SCHEDULER = MemoryScheduler()
+        return _SCHEDULER
+
+
+def close_scheduler() -> None:
+    """Stop the scheduler and remove this process's entry in the shared record (registered with ``atexit``)."""
+    global _SCHEDULER
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER is not None:
+            _SCHEDULER.close()
+            _SCHEDULER = None
+    from ..memory_ledger import close
+    close()
+
+
+def _signal_tree(pid: int, *, pause: bool) -> bool:
+    """Pause (SIGSTOP) or resume (SIGCONT) process ``pid`` and its children; True when it was signalled."""
+    import signal
+    number = signal.SIGSTOP if pause else signal.SIGCONT
+    pids = [pid]
+    try:
+        import psutil  # noqa: WPS433 - optional: without it the worker alone is paused
+        pids += [child.pid for child in psutil.Process(pid).children(recursive=True)]
+    except Exception:  # noqa: BLE001
+        pass
+    done = False
+    for each in pids:
+        try:
+            os.kill(each, number)
+            done = True
+        except OSError:
+            pass
+    return done
+
+
+class WorkerPool:
+    """``size`` worker subprocesses, each serving one job at a time over its own connection."""
+
+    def __init__(self, size: int) -> None:
+        """Start ``size`` workers and wait until every one has connected back."""
+        self.size = int(size)
+        authkey = os.urandom(32)
+        # A backlog for every worker: multiprocessing's default is 1, and on macOS a Unix socket whose
+        # backlog is full refuses a connection (ECONNREFUSED) instead of queueing it, so workers starting
+        # together while another one is still in its handshake would exit, and accept() wait for them
+        # until START_TIMEOUT.
+        listener = Listener(authkey=authkey, backlog=max(1, self.size))
+        environment = dict(os.environ)
+        # One job per core: numerical libraries inside a worker must not start their own thread teams.
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VLBIPY_FFT_WORKERS"):
+            environment[name] = "1"
+        environment["VLBIPY_WORKER_AUTHKEY"] = authkey.hex()
+        # A command-line run keeps library warnings off the terminal: the workers send theirs to its run log.
+        from ..logging_utils import WARNINGS_LOG_ENV, capturing_python_warnings, logging_setup
+        environment.pop(WARNINGS_LOG_ENV, None)
+        if capturing_python_warnings():
+            environment[WARNINGS_LOG_ENV] = os.pathsep.join(logging_setup()["files"])
+        self._command = [sys.executable, "-m", "vlbipy.solvers.workers", str(listener.address)]
+        self._environment = environment
+        self._processes = [subprocess.Popen(self._command, env=environment, stdin=subprocess.DEVNULL)
+                           for _ in range(self.size)]
+        # A worker that cannot start (broken environment) would leave accept() waiting for ever.
+        raw_socket = getattr(getattr(listener, "_listener", None), "_socket", None)
+        if raw_socket is not None:
+            raw_socket.settimeout(START_TIMEOUT)
+        try:
+            # Workers connect in whatever order they start: each says its pid, so that connection i is the one of
+            # process i (stopping worker i must cut its own job, not another's).
+            accepted = {}
+            for _ in range(self.size):
+                connection = listener.accept()
+                accepted[connection.recv()] = connection
+            self._connections = [accepted[process.pid] for process in self._processes]
+        except (OSError, KeyError, EOFError) as exc:
+            for process in self._processes:
+                process.kill()
+            listener.close()
+            raise RuntimeError(f"the solver worker processes did not start within {START_TIMEOUT:.0f} s "
+                               f"({sys.executable} -m vlbipy.solvers.workers): {exc!r}") from exc
+        # Kept open: a worker the memory scheduler stopped (or that died) is replaced, the other jobs go on.
+        self._listener = listener
+        self._respawn_lock = threading.Lock()
+        # A queue, so a caller with more jobs in flight than workers waits for one to come free; last in,
+        # first out, so the worker freed last (its libraries already loaded) is the one reused.
+        self._idle: queue.LifoQueue = queue.LifoQueue()
+        for index in reversed(range(self.size)):
+            self._idle.put(index)
+        # Digests of the shared objects each worker holds (mirrors the worker's LRU cache).
+        self._held: list[OrderedDict] = [OrderedDict() for _ in range(self.size)]
+        self._threads = ThreadPoolExecutor(max_workers=self.size)
+        self.closed = False
+        self.guard = get_scheduler()
+        if self.guard is not None:
+            self.guard.add_pool(self)
+
+    @property
+    def busy(self) -> bool:
+        """True while any worker is running a job (the pool must not be closed under it)."""
+        return self._idle.qsize() < self.size
+
+    def threads_for(self, together: int) -> int:
+        """Threads each of ``together`` jobs running at once may use for its array work (its share of the cores)."""
+        return max(1, _cpus() // max(1, min(int(together), self.size)))
+
+    def _run(self, job: tuple, digests: Optional[dict] = None, threads: int = 1) -> object:
+        """Send one job to an idle worker and return its result (raises :class:`WorkerError` on failure).
+
+        ``digests`` caches shared-object digests by object id for one call (:meth:`run` or :meth:`map`): two
+        maps running at once (two threads of the main process) must not share it. ``threads`` is the job's share
+        of the cores (:func:`job_threads` in the worker), passed by each call rather than kept on the pool.
+        """
+        for attempt in range(GUARD_RETRIES + 1):
+            try:
+                return self._run_once(job, digests, threads)
+            except WorkerStoppedError as exc:
+                if attempt == GUARD_RETRIES or self.closed:
+                    raise
+                # Only this job runs again, in a fresh worker: the others were never touched. Jobs write fresh
+                # outputs or are idempotent (flags, columns rewritten whole), and long ones resume.
+                logger.warning("memory guard: a {} job was stopped; running it again once memory allows ({})",
+                               _job_desc(job[0]), str(exc).splitlines()[0][:200])
+                _wait_for_memory()
+        raise AssertionError("unreachable")
+
+    def _run_once(self, job: tuple, digests: Optional[dict], threads: int) -> object:
+        """One attempt of :meth:`_run`."""
+        index = self._idle.get()
+        if self.closed:
+            self._idle.put(index)
+            raise RuntimeError("the worker pool is closed")
+        key = ("job", id(self), index)
+        if self.guard is not None:
+            try:
+                self.guard.admit(key, job[0], pid=lambda: self._processes[index].pid,
+                                 stop=functools.partial(self._stop_worker, index),
+                                 on_wait=functools.partial(self._shed, index))
+            except BaseException:
+                self._idle.put(index)
+                raise
+        peak = None
+        try:
+            connection = self._connections[index]
+            function_path, kwargs = job
+            held, outgoing = self._held[index], {}
+            kwargs = _share(kwargs, {} if digests is None else digests, held, outgoing)
+            for digest in outgoing:
+                held[digest] = True
+            for digest in kwargs_digests(kwargs):
+                held.move_to_end(digest)
+            while len(held) > WORKER_CACHE_SIZE:
+                held.popitem(last=False)
+            connection.send((function_path, kwargs, outgoing, threads))
+            ok, payload, not_implemented, *measured = connection.recv()
+            peak = measured[0] if measured else None
+        except (EOFError, OSError) as exc:
+            # The worker died (stopped by the scheduler, out of memory, a crash in a C library): a fresh one
+            # takes its place, and the job's failure is reported.
+            stopped = self.guard.take_stopped(key) if self.guard is not None else None
+            try:
+                self._respawn(index)
+            except Exception as again:  # noqa: BLE001 - without its worker the pool cannot go on
+                logger.warning("worker pool: worker {} could not be restarted ({}); closing the pool", index, again)
+                self.closed = True
+            if stopped:
+                raise WorkerStoppedError(f"worker process running {job[0]} {stopped}") from exc
+            raise WorkerError(f"worker process running {job[0]} died: {exc!r}") from exc
+        finally:
+            if self.guard is not None:
+                self.guard.release(key, peak)
+                self.guard.take_stopped(key)
+            self._idle.put(index)
+        if not ok and not_implemented is not None:
+            raise WorkerNotImplementedError(not_implemented, payload)
+        if not ok:
+            raise WorkerError(f"worker job {job[0]} failed:\n{payload}")
+        return payload
+
+    def _stop_worker(self, index: int) -> None:
         """Kill worker ``index`` and whatever it started (a CASA or difmap child would otherwise live on, keeping
         the worker's socket open, so the job waiting on it would never learn that it died)."""
         process = self._processes[index]
@@ -462,120 +922,63 @@ class MemoryGuard:
             except OSError:
                 pass
 
-    def close(self) -> None:
-        with self._cond:
-            self._closed = True
-            self._cond.notify_all()
+    def _shed(self, index: int) -> None:
+        """Restart worker ``index``, taken for a job that waits for memory, if it holds more than
+        :data:`RECYCLE_MIN_RSS` from earlier jobs. Workers taken by waiting jobs are not idle, so without this
+        14 of them held 22 GB of a GG087A+GG087B+GG088 fringe fit while one job ran and was stopped."""
+        if not self.closed and (process_rss(self._processes[index].pid) or 0) > RECYCLE_MIN_RSS:
+            logger.debug("worker pool: restarting worker {} before its job, which waits for memory", index)
+            self._respawn(index)
 
-
-class WorkerPool:
-    """``size`` worker subprocesses, each serving one job at a time over its own connection."""
-
-    def __init__(self, size: int) -> None:
-        """Start ``size`` workers and wait until every one has connected back."""
-        self.size = int(size)
-        authkey = os.urandom(32)
-        # A backlog for every worker: multiprocessing's default is 1, and on macOS a Unix socket whose
-        # backlog is full refuses a connection (ECONNREFUSED) instead of queueing it, so workers starting
-        # together while another one is still in its handshake would exit, and accept() wait for them
-        # until START_TIMEOUT.
-        listener = Listener(authkey=authkey, backlog=max(1, self.size))
-        environment = dict(os.environ)
-        # One job per core: numerical libraries inside a worker must not start their own thread teams.
-        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VLBIPY_FFT_WORKERS"):
-            environment[name] = "1"
-        environment["VLBIPY_WORKER_AUTHKEY"] = authkey.hex()
-        # A command-line run keeps library warnings off the terminal: the workers send theirs to its run log.
-        from ..logging_utils import WARNINGS_LOG_ENV, capturing_python_warnings, logging_setup
-        environment.pop(WARNINGS_LOG_ENV, None)
-        if capturing_python_warnings():
-            environment[WARNINGS_LOG_ENV] = os.pathsep.join(logging_setup()["files"])
-        command = [sys.executable, "-m", "vlbipy.solvers.workers", str(listener.address)]
-        self._processes = [subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL)
-                           for _ in range(self.size)]
-        # A worker that cannot start (broken environment) would leave accept() waiting for ever.
-        raw_socket = getattr(getattr(listener, "_listener", None), "_socket", None)
-        if raw_socket is not None:
-            raw_socket.settimeout(START_TIMEOUT)
+    def recycle_idle(self, min_rss: int) -> bool:
+        """Restart the idle worker holding most memory, if it holds more than ``min_rss``; True when one was."""
+        if self.closed:
+            return False
+        taken = []
         try:
-            self._connections = [listener.accept() for _ in range(self.size)]
-        except OSError as exc:
-            for process in self._processes:
-                process.kill()
-            raise RuntimeError(f"the solver worker processes did not start within {START_TIMEOUT:.0f} s "
-                               f"({sys.executable} -m vlbipy.solvers.workers): {exc!r}") from exc
+            while True:
+                try:
+                    taken.append(self._idle.get_nowait())
+                except queue.Empty:
+                    break
+            sizes = {index: process_rss(self._processes[index].pid) or 0 for index in taken}
+            if not sizes:
+                return False
+            index = max(sizes, key=sizes.get)
+            if sizes[index] <= min_rss:
+                return False
+            logger.debug("worker pool: restarting idle worker {} ({:.1f} GB held)", index, sizes[index] / 2**30)
+            self._respawn(index)
+            return True
         finally:
-            listener.close()
-        # A queue, so a caller with more jobs in flight than workers waits for one to come free; last in,
-        # first out, so the worker freed last (its libraries already loaded) is the one reused.
-        self._idle: queue.LifoQueue = queue.LifoQueue()
-        for index in reversed(range(self.size)):
-            self._idle.put(index)
-        # Digests of the shared objects each worker holds (mirrors the worker's LRU cache).
-        self._held: list[OrderedDict] = [OrderedDict() for _ in range(self.size)]
-        self._threads = ThreadPoolExecutor(max_workers=self.size)
-        self.closed = False
-        self.guard = MemoryGuard(self._processes, self._connections) if guard_enabled() else None
-
-    @property
-    def busy(self) -> bool:
-        """True while any worker is running a job (the pool must not be closed under it)."""
-        return self._idle.qsize() < self.size
-
-    def threads_for(self, together: int) -> int:
-        """Threads each of ``together`` jobs running at once may use for its array work (its share of the cores)."""
-        return max(1, _cpus() // max(1, min(int(together), self.size)))
-
-    def _run(self, job: tuple, digests: Optional[dict] = None, threads: int = 1) -> object:
-        """Send one job to an idle worker and return its result (raises :class:`WorkerError` on failure).
-
-        ``digests`` caches shared-object digests by object id for one call (:meth:`run` or :meth:`map`): two
-        maps running at once (two threads of the main process) must not share it. ``threads`` is the job's share
-        of the cores (:func:`job_threads` in the worker), passed by each call rather than kept on the pool.
-        """
-        index = self._idle.get()
-        if self.closed and self.guard is not None and self.guard.stopped:
-            # A worker of this pool was stopped: no new job goes to a pool that may hold dead workers.
-            self._idle.put(index)
-            raise WorkerStoppedError(f"worker job {job[0]} not started: "
-                                     f"{next(iter(self.guard.stopped.values()))}")
-        if self.guard is not None:
-            try:
-                self.guard.admit(index, job[0])
-            except BaseException:
+            for index in reversed(taken):
                 self._idle.put(index)
-                raise
-        peak = None
-        try:
-            connection = self._connections[index]
-            function_path, kwargs = job
-            held, outgoing = self._held[index], {}
-            kwargs = _share(kwargs, {} if digests is None else digests, held, outgoing)
-            for digest in outgoing:
-                held[digest] = True
-            for digest in kwargs_digests(kwargs):
-                held.move_to_end(digest)
-            while len(held) > WORKER_CACHE_SIZE:
-                held.popitem(last=False)
-            connection.send((function_path, kwargs, outgoing, threads))
-            ok, payload, not_implemented, *measured = connection.recv()
-            peak = measured[0] if measured else None
-        except (EOFError, OSError) as exc:
-            # The worker died (out of memory, a crash in a C library): the pool cannot be trusted any more.
-            self.closed = True
-            stopped = self.guard.stopped.get(index) if self.guard is not None else None
-            if stopped:
-                raise WorkerStoppedError(f"worker process running {job[0]} {stopped}") from exc
-            raise WorkerError(f"worker process running {job[0]} died: {exc!r}") from exc
-        finally:
-            if self.guard is not None:
-                self.guard.release(index, peak)
-            self._idle.put(index)
-        if not ok and not_implemented is not None:
-            raise WorkerNotImplementedError(not_implemented, payload)
-        if not ok:
-            raise WorkerError(f"worker job {job[0]} failed:\n{payload}")
-        return payload
+
+    def _respawn(self, index: int) -> None:
+        """Replace worker ``index`` (dead or stopped) with a fresh process."""
+        with self._respawn_lock:
+            old = self._processes[index]
+            try:
+                old.kill()
+            except OSError:
+                pass
+            try:
+                old.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                self._connections[index].close()
+            except OSError:
+                pass
+            process = subprocess.Popen(self._command, env=self._environment, stdin=subprocess.DEVNULL)
+            connection = self._listener.accept()
+            pid = connection.recv()
+            if pid != process.pid:
+                connection.close()
+                process.kill()
+                raise RuntimeError(f"a worker that was not started for slot {index} connected (pid {pid})")
+            self._processes[index], self._connections[index] = process, connection
+            self._held[index] = OrderedDict()
 
     def run(self, function_path: str, kwargs: dict) -> object:
         """Run ``function(**kwargs)`` in an idle worker (waiting for one) and return its result."""
@@ -623,8 +1026,10 @@ class WorkerPool:
         self.closed = True
         self._threads.shutdown(wait=True)
         self._threads = None
-        if self.guard is not None:
-            self.guard.close()
+        try:
+            self._listener.close()
+        except OSError:
+            pass
         for connection in self._connections:
             connection.close()
         for process in self._processes:
@@ -660,6 +1065,7 @@ def close_pool() -> None:
             _POOL = None
 
 
+atexit.register(close_scheduler)            # runs after close_pool (atexit is last in, first out)
 atexit.register(close_pool)
 
 
@@ -685,19 +1091,8 @@ def run_jobs(function_path: str, jobs: list[dict], workers: Optional[int] = None
                 advance()
             return results
     with track_jobs(desc or _job_desc(function_path), len(jobs)) as advance:
-        for attempt in range(GUARD_RETRIES + 1):
-            try:
-                # The progress bar counts the first attempt only: a retry would count jobs twice.
-                return get_pool(workers).map(function_path, jobs, on_done=advance if attempt == 0 else None,
-                                             workers=size)
-            except WorkerStoppedError as exc:
-                if attempt == GUARD_RETRIES:
-                    raise
-                # The jobs of one call are a step's parts, written to fresh outputs or idempotent (flags, columns
-                # rewritten whole): all of them run again, in a new pool (the stopped one is closed).
-                logger.warning("memory guard: a {} job was stopped; running the {} job(s) again once memory allows "
-                               "({})", _job_desc(function_path), len(jobs), str(exc).splitlines()[0][:200])
-                _wait_for_memory()
+        # A job the memory scheduler stops runs again on its own (:meth:`WorkerPool._run`); the others go on.
+        return get_pool(workers).map(function_path, jobs, on_done=advance, workers=size)
 
 
 def submit_jobs(function_path: str, jobs: list[dict], workers: int) -> list[Future]:
@@ -719,18 +1114,14 @@ def submit_jobs(function_path: str, jobs: list[dict], workers: int) -> list[Futu
 
 
 def _run_retrying(pool: "WorkerPool", function_path: str, kwargs: dict) -> object:
-    """``pool.run``, run again (in the shared pool, restarted) up to :data:`GUARD_RETRIES` times when the memory
-    guard stops it."""
-    for attempt in range(GUARD_RETRIES + 1):
-        try:
-            return pool.run(function_path, kwargs)
-        except WorkerStoppedError as exc:
-            if attempt == GUARD_RETRIES:
-                raise
-            logger.warning("memory guard: a {} job was stopped; running it again once memory allows ({})",
-                           _job_desc(function_path), str(exc).splitlines()[0][:200])
-            _wait_for_memory()
-            pool = get_pool()
+    """``pool.run`` (a job the memory scheduler stops runs again there); in a fresh shared pool when this one
+    was closed meanwhile."""
+    try:
+        return pool.run(function_path, kwargs)
+    except RuntimeError as exc:
+        if not pool.closed or isinstance(exc, WorkerError):
+            raise
+        return get_pool().run(function_path, kwargs)
 
 
 def _run_here(function_path: str, kwargs: dict) -> Future:
@@ -854,6 +1245,7 @@ def _serve(address: str) -> None:
     if WARNINGS_LOG_ENV in os.environ:
         capture_python_warnings([path for path in os.environ[WARNINGS_LOG_ENV].split(os.pathsep) if path])
     connection = _connect(address, bytes.fromhex(os.environ["VLBIPY_WORKER_AUTHKEY"]))
+    connection.send(os.getpid())                     # the pool pairs this connection with this process
     cache: OrderedDict = OrderedDict()
     while True:
         try:

@@ -386,3 +386,38 @@ def test_a_resumed_selection_still_adopts_the_inferred_source_roles(tmp_path, mo
     monkeypatch.setattr(single.calibrate, "infer_source_roles", lambda **kw: calls.append(kw) or {})
     assert single.calibrate.select_calibration_data() == (["A", "B"], [1])
     assert calls == [{}]
+
+
+def _threads_of_steps(camp) -> dict:
+    """``{project: {thread names its steps ran in}}``, recorded as the run goes."""
+    import threading
+    seen: dict = {}
+    for obs in camp:
+        state = obs._state
+        original = state.should_run
+
+        def should_run(step, force=False, original=original, code=obs.project_code):
+            seen.setdefault(code, set()).add(threading.current_thread().name)
+            return original(step, force=force)
+        state.should_run = should_run
+    return seen
+
+
+def test_campaign_projects_calibrate_side_by_side(tmp_path):
+    """Each project goes through the calibration in a thread of its own (no project waits for another's step)."""
+    camp = VLBIObs(project=["RSM07", "RSM08"], network="EVN", backend="dummy", target="3C286",
+                   fringe_finder="3C345", work_dir=tmp_path)
+    seen = _threads_of_steps(camp)
+    camp.run()
+    calibration = {code: {name for name in names if name.startswith("vlbipy-project")} for code, names in seen.items()}
+    assert all(calibration.values())
+    assert calibration["RSM07"].isdisjoint(calibration["RSM08"])
+    assert camp._merged.project_code == "RSM07+RSM08"
+
+
+def test_campaign_projects_can_still_go_step_by_step(tmp_path):
+    camp = VLBIObs(project=["RSM07", "RSM08"], network="EVN", backend="dummy", target="3C286",
+                   fringe_finder="3C345", work_dir=tmp_path, **{"global": {"independent_projects": False}})
+    seen = _threads_of_steps(camp)
+    camp.run()
+    assert not any(name.startswith("vlbipy-project") for names in seen.values() for name in names)

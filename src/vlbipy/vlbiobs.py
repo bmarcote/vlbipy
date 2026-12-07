@@ -578,20 +578,66 @@ class VLBIObs:
             raise CampaignError({code: exc for code, (_, exc) in self._failed.items()})
         return images
 
-    def _run_steps(self, *, force: bool, scratch: bool, from_step: str, restore_flags: bool = False) -> dict:
-        """The steps of :meth:`run`, over the projects still running."""
-        # A plain resume keeps the self-calibration and joint-model tables, so it must match the imaging policy they
-        # were made with before anything changes. A --from-step drops them in prepare_run (they are rebuilt from
-        # pre-selfcal data, which is what the check asks for): checked after it, on what is left.
-        if not scratch and not from_step:
-            for observation in self._observations:
-                self._require_imaging_policy(observation)
-        for observation in self._observations:
-            observation.prepare_run(scratch=scratch, from_step=from_step, restore_flags=restore_flags)
-        if not scratch and from_step:
-            for observation in self._observations:
-                self._require_imaging_policy(observation)
+    def _calibrate_projects(self, *, force: bool) -> None:
+        """Steps 1-15 (import to the final SNR survey) for every project still in the run.
 
+        The projects of a campaign do not depend on each other until the campaign stage (merge, combination), so
+        each one goes through these steps in a thread of its own, at its own pace: one importing, another
+        fringe-fitting, a third plotting. The memory scheduler (:class:`vlbipy.solvers.workers.MemoryScheduler`)
+        decides what runs when, from the memory each step and job is expected to take; the native imports
+        still run one at a time (they share the disk). ``[global].independent_projects = false`` brings back
+        the lock-step order (every project finishes a step before any starts the next).
+        """
+        independent = self.config.get("global", {}).get("independent_projects", True)
+        if len(self._observations) < 2 or not independent:
+            self._calibrate(force=force)
+            return
+        import copy
+        observations = list(self._observations)
+        logger.info("calibrating {} projects side by side: {}", len(observations),
+                    ", ".join(o.project_code for o in observations))
+
+        def calibrate_one(obs: Observation):
+            view = copy.copy(self)                  # the campaign, holding this project only
+            view._observations, view._failed = [obs], {}
+            try:
+                view._calibrate(force=force)
+                return view, None
+            except Exception as exc:  # noqa: BLE001 - the other projects go on
+                return view, exc
+
+        with ThreadPoolExecutor(max_workers=len(observations), thread_name_prefix="vlbipy-project") as pool:
+            outcomes = list(pool.map(calibrate_one, observations))
+        still: list[Observation] = []
+        logged = set()                               # a view logs the failures it carries on after (band splits)
+        for view, error in outcomes:
+            if error is None:
+                logged.update(view._failed)
+            self._failed.update(view._failed)
+            if error is None:
+                still.extend(view._observations)
+                continue
+            # Raised by the view's last project (recorded in view._failed), or outside any fan-out.
+            for obs in view._observations:
+                if obs.project_code not in self._failed:
+                    if obs._state._started:
+                        obs._state.mark_failed(next(reversed(obs._state._started)), str(error))
+                    self._failed[obs.project_code] = (obs, error)
+        self._observations = still
+        for code, (_, error) in self._failed.items():
+            if code not in logged:
+                logger.error("[{}] failed: {}", code, error)
+        if not self._observations:
+            if len(self._failed) == 1:
+                raise next(iter(self._failed.values()))[1]
+            raise CampaignError({code: exc for code, (_, exc) in self._failed.items()})
+        if self._failed:
+            headline("{} failed and {} left out; {} carr{} on", ", ".join(self._failed),
+                     "is" if len(self._failed) == 1 else "are", ", ".join(o.project_code for o in self._observations),
+                     "ies" if len(self._observations) == 1 else "y")
+
+    def _calibrate(self, *, force: bool) -> None:
+        """Steps 1-15 over the projects of this campaign (or of one project's view of it), step by step."""
         # The sequence follows the reduce-vlbi-data procedure step by step.
         self.import_data(force=force)                                  # steps 1-3
         # The roles an earlier run inferred, before any step: a resumed run skips the step that adopts them.
@@ -647,6 +693,23 @@ class VLBIObs:
         self._each_project(lambda obs: obs.ai.flag_distribution(force=force)
                            if obs.ai.enabled and obs.config.get("ai", {}).get("flag_distribution", True) else None)
         self._survey_all_sources()                                      # final calibrated SNR coverage
+
+    def _run_steps(self, *, force: bool, scratch: bool, from_step: str, restore_flags: bool = False) -> dict:
+        """The steps of :meth:`run`, over the projects still running."""
+        # A plain resume keeps the self-calibration and joint-model tables, so it must match the imaging policy they
+        # were made with before anything changes. A --from-step drops them in prepare_run (they are rebuilt from
+        # pre-selfcal data, which is what the check asks for): checked after it, on what is left.
+        if not scratch and not from_step:
+            for observation in self._observations:
+                self._require_imaging_policy(observation)
+        for observation in self._observations:
+            observation.prepare_run(scratch=scratch, from_step=from_step, restore_flags=restore_flags)
+        if not scratch and from_step:
+            for observation in self._observations:
+                self._require_imaging_policy(observation)
+
+        # Steps 1-15: every project calibrates on its own, side by side (:meth:`_calibrate_projects`).
+        self._calibrate_projects(force=force)
         if self._per_epoch_products:
             images = self._finish_campaign(force=force)
         else:

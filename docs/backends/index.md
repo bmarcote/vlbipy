@@ -190,6 +190,10 @@ The engine lives in `vlbipy.solvers`:
 | Setting | Effect |
 | --- | --- |
 | `VLBIPY_WORKERS=N` (environment) | Number of worker processes. Default: the number of CPU cores, capped at 16. `1` runs everything in-process. |
+| `VLBIPY_MEMORY_RESERVE=4G` (environment) | Memory always left to the rest of the machine (default 10 % of the memory, at least 2 GiB): below it new jobs and steps wait and the fastest-growing job is paused; below half of it the largest job is stopped and run again. |
+| `VLBIPY_MEMORY_GUARD=0` (environment) | Turns the memory scheduler off. |
+| `VLBIPY_MEMORY_LEDGER=0` (environment) | Each vlbipy process plans its memory on its own, ignoring the other vlbipy runs on the machine. |
+| `VLBIPY_SYSTEMD_SCOPE=0` (environment) | On Linux with systemd, does not start the command line in a memory-limited `systemd-run --user --scope`. |
 | `VLBIPY_THREADS=N` (environment) | Threads a job uses for its array work. Default: its share of the cores (the cores divided by the jobs running at once). |
 | `VLBIPY_NUMBA=0` (environment) | Uses numpy for the calibration loops even when numba is installed. |
 | `VLBIPY_TABLE_ENGINE=casacore` or `VLBIPY_TABLE_ENGINE=casatools` (environment) | Forces the table I/O library. By default python-casacore (pulled in by dask-ms) is used when it works on the machine, otherwise `casatools.table` is used automatically (python-casacore is broken on some macOS builds). |

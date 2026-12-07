@@ -117,6 +117,8 @@ class Observation:
         self._state = StepState(project_code,
                                 work_dir=self.work_dir if self._backend.requires_data_files else None)
         self._state.on_start = self._snapshot_flags
+        if hasattr(self._backend, "ms_path"):
+            self._state.data_path = lambda: self._backend.ms_path(project_code)
         if self._backend.requires_data_files:
             add_file_log(Path(self.work_dir) / "logs", project_code)
         self._metadata: Optional[ObsMetadata] = None
