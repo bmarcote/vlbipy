@@ -156,8 +156,14 @@ def residuals(cube: dict, *, fields: Optional[list] = None, half: int = MODEL_HA
     expected = np.full(vec.shape, np.nan)
     jitter = {}
     group = (cube["field"][index] * nant + cube["ant1"][index]) * nant + cube["ant2"][index]
-    for g in np.unique(group):
-        rows = group == g
+    # Each group's rows from one stable sort (a mask over every cell per group was most of assess's 31 min on
+    # GG087A); the rows keep their order, so the fits are the same.
+    by_group = np.argsort(group, kind="stable")
+    sorted_group = group[by_group]
+    bounds = np.flatnonzero(np.r_[True, sorted_group[1:] != sorted_group[:-1], True])
+    for first, last in zip(bounds[:-1], bounds[1:]):
+        g = sorted_group[first]
+        rows = by_group[first:last]
         fid, rest = divmod(int(g), nant * nant)
         a1, a2 = divmod(rest, nant)
         for h in range(vec.shape[1]):
@@ -291,43 +297,56 @@ def amplitude_departures(cube: dict, *, fields: Optional[list] = None, window: i
     sel = np.isin(cube["field"], [names.index(f) for f in fields]) if fields else np.ones(cube["field"].size, bool)
     nant = len(cube["antennas"])
     out = []
-    bkey = cube["ant1"] * nant + cube["ant2"]
-    for fid in np.unique(cube["field"][sel]):
-        fsel = sel & (cube["field"] == fid)
-        for b in np.unique(bkey[fsel]):
-            rows = fsel & (bkey == b)
-            scans = np.unique(cube["scan"][rows])
-            if scans.size < window:
-                continue
-            for h in range(amp.shape[1]):
-                per = np.full(scans.size, np.nan)
-                err = np.full(scans.size, np.nan)
-                for i, s in enumerate(scans):
-                    r = rows & (cube["scan"] == s)
-                    a, e = amp[r, h], sigma[r, h]
-                    ok = np.isfinite(a) & np.isfinite(e) & (e > 0)
-                    if ok.sum():
-                        w = 1 / e[ok] ** 2
-                        per[i] = np.sum(w * a[ok]) / np.sum(w)
-                        err[i] = 1 / np.sqrt(np.sum(w))
-                half = window // 2
-                for i in range(scans.size):
-                    lo, hi = max(0, i - half), min(scans.size, i + half + 1)
-                    ref = np.r_[per[lo:i], per[i + 1:hi]]
+    index = np.flatnonzero(sel)
+    if not index.size:
+        return out
+    # Weighted per-scan amplitude of every (field, baseline, scan) at once: a row mask per scan of every baseline
+    # took 2.5 h on GG087A's 13 million cells.
+    scan_all = cube["scan"][index].astype(np.int64)
+    nscan = int(scan_all.max()) + 1
+    combined = ((cube["field"][index].astype(np.int64) * nant * nant
+                 + cube["ant1"][index] * nant + cube["ant2"][index]) * nscan + scan_all)
+    uniq, inverse = np.unique(combined, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    per_all = np.full((uniq.size, amp.shape[1]), np.nan)
+    err_all = np.full((uniq.size, amp.shape[1]), np.nan)
+    for h in range(amp.shape[1]):
+        a, e = amp[index, h], sigma[index, h]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ok = np.isfinite(a) & np.isfinite(e) & (e > 0)
+            w = np.where(ok, 1.0 / np.where(ok, e, 1.0) ** 2, 0.0)
+        sw = np.bincount(inverse, weights=w, minlength=uniq.size)
+        swa = np.bincount(inverse, weights=np.where(ok, w * np.where(ok, a, 0.0), 0.0), minlength=uniq.size)
+        has = sw > 0
+        per_all[has, h] = swa[has] / sw[has]
+        err_all[has, h] = 1.0 / np.sqrt(sw[has])
+    group = uniq // nscan
+    bounds = np.flatnonzero(np.r_[True, group[1:] != group[:-1], True])
+    for first, last in zip(bounds[:-1], bounds[1:]):
+        fid, b = divmod(int(group[first]), nant * nant)
+        scans = uniq[first:last] % nscan
+        if scans.size < window:
+            continue
+        for h in range(amp.shape[1]):
+            per, err = per_all[first:last, h], err_all[first:last, h]
+            half = window // 2
+            for i in range(scans.size):
+                lo, hi = max(0, i - half), min(scans.size, i + half + 1)
+                ref = np.r_[per[lo:i], per[i + 1:hi]]
+                ref = ref[np.isfinite(ref)]
+                if ref.size < 3:
+                    # Its neighbours flagged (an antenna back for one scan between flagged ones, EF in RM015
+                    # scan 38 with no signal): the rest of the observation is the reference.
+                    ref = np.r_[per[:i], per[i + 1:]]
                     ref = ref[np.isfinite(ref)]
-                    if ref.size < 3:
-                        # Its neighbours flagged (an antenna back for one scan between flagged ones, EF in RM015
-                        # scan 38 with no signal): the rest of the observation is the reference.
-                        ref = np.r_[per[:i], per[i + 1:]]
-                        ref = ref[np.isfinite(ref)]
-                    if ref.size < 3 or not np.isfinite(per[i]):
-                        continue
-                    med = np.median(ref)
-                    spread = max(1.4826 * np.median(np.abs(ref - med)), err[i])
-                    dev = (per[i] - med) / spread
-                    if abs(dev) > nsigma and abs(per[i] / med - 1) > fraction:
-                        out.append({"field": int(fid), "scan": int(scans[i]), "ant1": int(b // nant),
-                                    "ant2": int(b % nant), "hand": h, "ratio": float(per[i] / med), "nsigma": float(dev)})
+                if ref.size < 3 or not np.isfinite(per[i]):
+                    continue
+                med = np.median(ref)
+                spread = max(1.4826 * np.median(np.abs(ref - med)), err[i])
+                dev = (per[i] - med) / spread
+                if abs(dev) > nsigma and abs(per[i] / med - 1) > fraction:
+                    out.append({"field": int(fid), "scan": int(scans[i]), "ant1": int(b // nant),
+                                "ant2": int(b % nant), "hand": h, "ratio": float(per[i] / med), "nsigma": float(dev)})
     return out
 
 
