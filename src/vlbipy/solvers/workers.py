@@ -877,6 +877,10 @@ class WorkerPool:
             # The worker died (stopped by the scheduler, out of memory, a crash in a C library): a fresh one
             # takes its place, and the job's failure is reported.
             stopped = self.guard.take_stopped(key) if self.guard is not None else None
+            if not stopped and _killed_by_kernel(self._processes[index]):
+                # The kernel's out-of-memory killer (workers are its first choice, _volunteer_for_oom_kill): the
+                # job runs again once memory allows, like one the scheduler stopped.
+                stopped = "killed by the kernel (SIGKILL; out of memory?)"
             try:
                 self._respawn(index)
             except Exception as again:  # noqa: BLE001 - without its worker the pool cannot go on
@@ -1235,6 +1239,29 @@ class _PeakMeter:
         return None if before is None else max(0, after - before)
 
 
+def _killed_by_kernel(process) -> bool:
+    """``process`` (a worker whose connection closed) ended with SIGKILL, which vlbipy only sends through the
+    scheduler (whose stops are known): the kernel's out-of-memory killer, most likely."""
+    try:
+        code = process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        return False
+    return code == -9
+
+
+#: A worker's ``oom_score_adj`` (Linux): should the kernel have to kill a vlbipy process for memory, a worker
+#: (whose job the scheduler can run again) rather than the pipeline, which holds the whole run.
+WORKER_OOM_SCORE_ADJ = 500
+
+
+def _volunteer_for_oom_kill() -> None:
+    try:
+        with open("/proc/self/oom_score_adj", "w") as handle:
+            handle.write(str(WORKER_OOM_SCORE_ADJ))
+    except OSError:
+        pass                                         # not Linux, or not allowed: the kernel chooses as it will
+
+
 def _serve(address: str) -> None:
     """Worker main loop: receive ``(function path, kwargs, shared objects, threads)``, reply ``(True, result, None)``
     or ``(False, traceback, message)``, ``message`` being the text of a ``NotImplementedError`` (None for any
@@ -1246,6 +1273,7 @@ def _serve(address: str) -> None:
         capture_python_warnings([path for path in os.environ[WARNINGS_LOG_ENV].split(os.pathsep) if path])
     connection = _connect(address, bytes.fromhex(os.environ["VLBIPY_WORKER_AUTHKEY"]))
     connection.send(os.getpid())                     # the pool pairs this connection with this process
+    _volunteer_for_oom_kill()
     cache: OrderedDict = OrderedDict()
     while True:
         try:

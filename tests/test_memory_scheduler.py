@@ -274,6 +274,23 @@ def test_a_worker_whose_job_waits_for_memory_is_restarted(monkeypatch):
     assert {process.pid for process in pool._processes} != before
 
 
+def test_a_job_whose_worker_the_kernel_killed_runs_again(tmp_path):
+    """An out-of-memory kill of a worker (SIGKILL from outside the scheduler) costs a retry, not the step."""
+    marker = tmp_path / "killed"
+    job = {"args": ["sh", "-c", f"[ -e {marker} ] || {{ touch {marker}; kill -9 $PPID; sleep 5; }}"], "check": True}
+    results = workers.run_jobs("subprocess:run", [job, {"args": ["true"]}], workers=2)
+    assert marker.exists() and [r.returncode for r in results] == [0, 0]
+
+
+def test_workers_offer_themselves_to_the_oom_killer():
+    if not os.path.exists("/proc/self/oom_score_adj"):
+        pytest.skip("Linux only")
+    pool = workers.get_pool(1)
+    workers.run_jobs("subprocess:run", [{"args": ["true"]}], workers=1)
+    with open(f"/proc/{pool._processes[0].pid}/oom_score_adj") as handle:
+        assert int(handle.read()) == workers.WORKER_OOM_SCORE_ADJ
+
+
 # -- steps -----------------------------------------------------------------------------------------------------------
 def test_steps_are_admitted_and_what_they_took_is_kept(tmp_path, monkeypatch):
     (tmp_path / "X.ms").mkdir()
@@ -331,6 +348,7 @@ def test_no_scope_where_it_cannot_or_should_not_be(monkeypatch):
     assert found is not None
     command, environment, _ = found
     assert command[:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+    assert "OOMPolicy=continue" in command                               # one OOM kill must not end the run
     assert command[-3:] == ["vlbipy.cli", "--project", "X"]
     assert environment[memory_scope.INSIDE_ENV] == "1"
     monkeypatch.setenv(memory_scope.INSIDE_ENV, "1")

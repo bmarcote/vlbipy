@@ -7,7 +7,8 @@ reached: above a cgroup's ``memory.max`` it kills a process — which one is not
 * ``MemoryHigh`` = the memory it may use less :func:`~vlbipy.resources.memory_reserve`: above it the kernel
   reclaims and slows vlbipy down instead of killing anything, and the scheduler holds new work back;
 * ``MemoryMax`` = that memory less half the reserve: should everything else fail, the kernel's choice is made
-  within vlbipy's processes, never the user's terminal, editor or desktop,
+  within vlbipy's processes, never the user's terminal, editor or desktop; workers are its first choice
+  (their ``oom_score_adj`` is raised), and the run goes on without the process it killed (``OOMPolicy=continue``),
 
 the rest of the machine keeps its reserve whatever vlbipy does. The limits are worked out on the machine the
 run starts on (:func:`scope_limits`): its physical memory, capped by any limit already above the user (a user
@@ -57,6 +58,13 @@ def scope_limits(limit: Optional[int] = None) -> Optional[dict]:
     return {"high": int(high), "max": int(highest), "inner_reserve": int(reserve // 2)}
 
 
+#: An out-of-memory kill inside the scope ends that process only: systemd's default (``OOMPolicy=stop``) ended
+#: the whole run when the kernel killed one process in it (GG087A+GG087B+GG088, 2026-12-07). Workers offer
+#: themselves to the kernel first (:func:`vlbipy.solvers.workers._serve`), and a lost job is the scheduler's
+#: to handle. A systemd without the property (< 243) is not used.
+_SCOPE_PROPERTIES = ("-p", "OOMPolicy=continue")
+
+
 def _systemd_run() -> Optional[str]:
     """``systemd-run`` when this is Linux with a user manager that takes memory limits, else None."""
     if not sys.platform.startswith("linux"):
@@ -65,7 +73,8 @@ def _systemd_run() -> Optional[str]:
     if tool is None:
         return None
     try:
-        probe = subprocess.run([tool, "--user", "--scope", "--quiet", "-p", "MemoryMax=infinity", "--", "true"],
+        probe = subprocess.run([tool, "--user", "--scope", "--quiet", *_SCOPE_PROPERTIES, "-p", "MemoryMax=infinity",
+                                "--", "true"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -87,7 +96,7 @@ def scope_command(argv: list[str]) -> Optional[tuple[list[str], dict, dict]]:
     environment = dict(os.environ)
     environment[INSIDE_ENV] = "1"
     environment.setdefault(MEMORY_RESERVE_ENV, str(limits["inner_reserve"]))
-    command = [tool, "--user", "--scope", "--quiet", "--collect",
+    command = [tool, "--user", "--scope", "--quiet", "--collect", *_SCOPE_PROPERTIES,
                "-p", f"MemoryHigh={limits['high']}", "-p", f"MemoryMax={limits['max']}",
                "--", sys.executable, "-m", "vlbipy.cli", *argv]
     return command, environment, limits
