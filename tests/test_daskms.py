@@ -226,7 +226,70 @@ def test_import_data_existing_mms_skips(tmp_path, monkeypatch):
                         lambda *a, **k: calls.append("native"))
     backend = DaskMsBackend(work_dir=str(tmp_path))
     (tmp_path / f"{PROJECT}.mms").mkdir()
+    (tmp_path / f"{PROJECT}.mms" / "table.dat").write_bytes(b"")     # a finished table
     monkeypatch.setattr(CasaDataOps, "import_data",
                         lambda self, code, names, **kw: calls.append("casa"))
     backend.data.import_data(PROJECT, [], files=[str(tmp_path / "x.IDI")])
     assert calls == ["casa"]           # the existing-MMS skip lives in the CASA path
+
+
+def test_killed_import_is_not_taken_for_a_finished_one(tmp_path, monkeypatch):
+    """A Multi-MS whose import was killed (SIGKILL, out of memory: no clean-up ran) has parts but no root
+    table.dat: it is not imported, and the next import removes it and imports again."""
+    from pathlib import Path
+
+    partial = tmp_path / f"{PROJECT}.mms"
+    (partial / "SUBMSS" / f"{PROJECT}.mms.0000.ms").mkdir(parents=True)
+    (partial / "SUBMSS" / f"{PROJECT}.mms.0000.ms" / "table.dat").write_bytes(b"")
+    backend = DaskMsBackend(work_dir=str(tmp_path))
+    assert not backend.data.is_imported(PROJECT)
+
+    files = [str(tmp_path / f"{PROJECT}_1.IDI")]
+    Path(files[0]).write_bytes(b"idi")
+    calls = []
+
+    def fake_import(idi_files, mms, **kwargs):
+        calls.append(Path(mms).exists())
+        Path(mms).mkdir()
+        (Path(mms) / "table.dat").write_bytes(b"")
+        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0}
+
+    monkeypatch.setattr("vlbipy.solvers.idi_import.import_fitsidi", fake_import)
+    backend.data.import_data(PROJECT, [], files=files)
+    assert calls == [False]                         # the partial MMS was removed before importing
+    assert backend.data.is_imported(PROJECT)
+
+
+def test_native_imports_of_a_campaign_run_one_at_a_time(tmp_path, monkeypatch):
+    """Parallel epochs (threads) convert their FITS-IDI files one project at a time."""
+    import threading
+    import time
+    from pathlib import Path
+
+    running, peak, lock = [0], [0], threading.Lock()
+
+    def fake_import(idi_files, mms, **kwargs):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.2)
+        Path(mms).mkdir()
+        (Path(mms) / "table.dat").write_bytes(b"")
+        with lock:
+            running[0] -= 1
+        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0}
+
+    monkeypatch.setattr("vlbipy.solvers.idi_import.import_fitsidi", fake_import)
+    threads = []
+    for code in ("EPA", "EPB", "EPC"):
+        work = tmp_path / code
+        work.mkdir()
+        (work / f"{code}_1.IDI").write_bytes(b"idi")
+        backend = DaskMsBackend(work_dir=str(work))
+        threads.append(threading.Thread(target=backend.data.import_data,
+                                        args=(code, []), kwargs={"files": [str(work / f"{code}_1.IDI")]}))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert peak[0] == 1

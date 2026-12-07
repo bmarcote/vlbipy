@@ -89,6 +89,13 @@ _SCANS_PER_READ = 10
 #: Name of the flag version saved right after the import (see ``CasaDataOps.reset_calibration``).
 IMPORT_FLAG_VERSION = "as_imported"
 
+
+def is_complete_table(path: Path) -> bool:
+    """True when ``path`` is a finished casacore table: its ``table.dat`` is written last (the native
+    Multi-MS import writes the root one after every part), so a directory without it is the remain of an
+    import that was killed (SIGKILL, out of memory) before it could clean up after itself."""
+    return (Path(path) / "table.dat").is_file()
+
 #: Telescope names a correlator may write for a network other than the network's own name.
 _TELESCOPE_ALIASES = {"LBA": {"VLBA", "ATLBA"}}
 
@@ -618,8 +625,8 @@ class CasaDataOps(DataOps):
     """Import FITS-IDI/UVFITS into a measurement set and read its metadata."""
 
     def is_imported(self, project_code: str) -> bool:
-        """Return True if the project's measurement set already exists."""
-        return self.backend.ms_path(project_code).is_dir()
+        """Return True if the project's measurement set exists and is complete (see :func:`is_complete_table`)."""
+        return is_complete_table(self.backend.ms_path(project_code))
 
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False,

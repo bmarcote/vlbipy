@@ -350,6 +350,15 @@ class TiledManager:
         self.flush()
         self._maps.clear()
 
+    def release(self) -> None:
+        """Write the mapped changes to disk and unmap the files; the next access maps them again.
+
+        A writer that fills a large file through its map keeps every written page mapped and dirty until it
+        closes: an import part is tens of GB, and those pages only become reclaimable once the disk has taken
+        them, which on a busy disk ran the machine out of memory. Calling this every block bounds that.
+        """
+        self.close()
+
 
 def write_header(table_path, seqnr: int, type_name: str, columns: list[ColumnDesc], big_endian: bool, nrow: int,
                  cubes: list[Cube], files: dict, hypercolumn: str, default_tile_shape: tuple,

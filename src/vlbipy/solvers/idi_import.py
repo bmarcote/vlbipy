@@ -47,6 +47,9 @@ SPEED_OF_LIGHT = 299792458.0
 JD_MJD0 = 2400000.5
 #: Output rows written at a time inside a part job.
 BLOCK_ROWS = 20_000
+#: Where a part being written keeps how far it got (:func:`write_part_job`), and how often it is updated [s].
+PART_CHECKPOINT = ".vlbipy_part_progress.npz"
+CHECKPOINT_SECONDS = 60.0
 #: FITS binary-table TFORM letters -> big-endian numpy types.
 _TFORM_TYPES = {"D": ">f8", "E": ">f4", "J": ">i4", "I": ">i2", "K": ">i8", "B": "u1", "L": "u1", "A": "S1"}
 #: readme CASA's partition writes into the table.info of each part.
@@ -374,7 +377,8 @@ def _digital_correction(data: np.ndarray, wmag: np.ndarray, ant1: np.ndarray, an
 
 def convert_block(flux: np.ndarray, band: int, swapped: np.ndarray, cross: np.ndarray, interval: np.ndarray,
                   setup: dict, spw: int, weights: Optional[np.ndarray] = None,
-                  ant1: Optional[np.ndarray] = None, ant2: Optional[np.ndarray] = None) -> dict:
+                  ant1: Optional[np.ndarray] = None, ant2: Optional[np.ndarray] = None,
+                  band_only: bool = False) -> dict:
     """DATA, FLAG, WEIGHT_SPECTRUM, SIGMA_SPECTRUM, SIGMA, WEIGHT and FLAG_ROW of rows of one band.
 
     Parameters
@@ -397,8 +401,10 @@ def convert_block(flux: np.ndarray, band: int, swapped: np.ndarray, cross: np.nd
         which carries none inside FLUX.
     ant1, ant2 : numpy.ndarray, optional
         MS antenna ids of the rows (needed for the digitizer levels of DiFX/VLBA data).
+    band_only : bool
+        ``flux`` holds the cells of ``band`` only, ``(nrow, nchan, nstokes, k)`` (:func:`_gather` with ``band``).
     """
-    cells = np.asarray(flux[:, band], dtype=np.float32)                      # (nrow, nchan, nstokes, k)
+    cells = np.asarray(flux if band_only else flux[:, band], dtype=np.float32)  # (nrow, nchan, nstokes, k)
     nrow, nchan, nstokes = cells.shape[:3]
     order = np.empty(nstokes, dtype=np.int64)
     order[np.asarray(setup["corr_index"])] = np.arange(nstokes)               # MS position -> FITS position
@@ -445,10 +451,16 @@ def convert_block(flux: np.ndarray, band: int, swapped: np.ndarray, cross: np.nd
             "SIGMA": sigma, "WEIGHT": weight_row, "FLAG_ROW": flag.all(axis=(1, 2))}
 
 
-def _gather(tables: list[dict], maps: dict, index: dict, block: np.ndarray, setup: dict) -> tuple:
-    """FLUX cells ``(n, nband, nchan, nstokes, k)``, UVW [s] ``(n, 3)`` and the WEIGHT random parameter
-    ``(n, nband x nstokes)`` — None when the tables have none — of the input rows ``block`` (indices into
-    ``index``), in that order, read from the memory maps of their tables."""
+def _gather(tables: list[dict], maps: dict, index: dict, block: np.ndarray, setup: dict,
+            band: Optional[int] = None) -> tuple:
+    """FLUX cells ``(n, nband, nchan, nstokes, k)`` — of ``band`` only, ``(n, nchan, nstokes, k)``, when given —,
+    UVW [s] ``(n, 3)`` and the WEIGHT random parameter ``(n, nband x nstokes)`` — None when the tables have
+    none — of the input rows ``block`` (indices into ``index``), in that order, read from the memory maps of
+    their tables.
+
+    With ``band`` only that band's bytes of each row are read and copied: a part writes one subband per chunk,
+    and copying whole FLUX cells read every subband of every row (16x the data on a 16-subband setup) and
+    kept all those pages mapped in the worker."""
     flux, uvw, weights = None, np.empty((block.size, 3), dtype=np.float64), None
     shape = (int(setup["nif"]), int(setup["nchan"]), int(setup["ncorr"]), -1)
     for table_index in np.unique(index["table"][block]):
@@ -457,7 +469,13 @@ def _gather(tables: list[dict], maps: dict, index: dict, block: np.ndarray, setu
             maps[table_index] = _rows(tables[table_index])
         rows = maps[table_index]
         source_rows = index["row"][block[where]]
-        cells = rows[_column(rows, "FLUX")][source_rows].reshape((where.size,) + shape)
+        column = rows[_column(rows, "FLUX")]
+        if band is None:
+            cells = column[source_rows].reshape((where.size,) + shape)
+        else:
+            # A view of the map (the subband axis is contiguous inside each row): the fancy index then copies
+            # the cells of ``band`` alone and touches only their pages.
+            cells = column.reshape(column.shape[:1] + shape)[source_rows, band]
         if flux is None:
             flux = np.empty((block.size,) + cells.shape[1:], dtype=cells.dtype)
         flux[where] = cells
@@ -517,28 +535,53 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
     cube = (nchan, ncorr)
     tiled = {"UVW": (3,), "FLAG": cube, "WEIGHT": (ncorr,), "SIGMA": (ncorr,), "DATA": cube,
              "WEIGHT_SPECTRUM": cube, "SIGMA_SPECTRUM": cube, "FLAG_CATEGORY": [None] * nrow}
-    # The scalars are written with the table; FLAG_ROW is rewritten once the flags are known.
-    create_table(Path(path), _main_columns(ncorr, nchan), nrow, scalars, keywords={"MS_VERSION": np.float32(2.0)},
-                 info=("Measurement Set", "UVFITS"), readme=PART_README, tiled=tiled)
-    _declare_empty_cube_rank(Path(path), "FLAG_CATEGORY", "DATA")
     flag_row = scalars["FLAG_ROW"]
-    maps: dict = {}
-    with Table(Path(path), readonly=False) as out:
-        start = 0
+    # A part the memory scheduler stopped (or whose worker died) goes on from its last checkpoint when it runs
+    # again: the blocks written before it are on disk (every block is flushed), and so is its table.
+    digest = _part_digest(path, chunks, setup, nrow)
+    checkpoint = Path(path) / PART_CHECKPOINT
+    resumed = _read_checkpoint(checkpoint, digest)
+    if resumed is None:
+        # The scalars are written with the table; FLAG_ROW is rewritten once the flags are known.
+        create_table(Path(path), _main_columns(ncorr, nchan), nrow, scalars,
+                     keywords={"MS_VERSION": np.float32(2.0)}, info=("Measurement Set", "UVFITS"),
+                     readme=PART_README, tiled=tiled)
+        _declare_empty_cube_rank(Path(path), "FLAG_CATEGORY", "DATA")
+        done_blocks, start = 0, 0
         zero_rows, partial_rows, partial_mask = [], [], []
+    else:
+        done_blocks, start = resumed["blocks"], resumed["start"]
+        flag_row[:start] = resumed["flag_row"]
+        zero_rows, partial_rows, partial_mask = [resumed["zero_rows"]], [resumed["partial_rows"]], \
+            [resumed["partial_mask"]]
+    maps: dict = {}
+    saved = _time.monotonic()
+    with Table(Path(path), readonly=False) as out:
+        number = 0
         for chunk in chunks:
             for first in range(0, chunk["rows"].size, BLOCK_ROWS):
+                number += 1
+                if number <= done_blocks:
+                    continue                                # written before the job was stopped
                 block = chunk["rows"][first:first + BLOCK_ROWS]
-                flux, uvw, weights = _gather(tables, maps, index, block, setup)
+                flux, uvw, weights = _gather(tables, maps, index, block, setup, band=chunk["band"])
+                # Unmap after every block (re-mapping is a cheap system call): kept open for the whole part,
+                # every page read stayed mapped in the worker, ~10 GB per part on a global array, which the
+                # memory guard (and the kernel) counted as the worker's memory.
+                maps.clear()
                 swapped = index["swapped"][block]
                 cross = index["ant1"][block] != index["ant2"][block]
                 values = convert_block(flux, chunk["band"], swapped, cross, index["interval"][block], setup,
-                                       chunk["spw"], weights=weights,
+                                       chunk["spw"], weights=weights, band_only=True,
                                        ant1=index["ant1"][block], ant2=index["ant2"][block])
                 for name in ("DATA", "FLAG", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "SIGMA", "WEIGHT"):
                     out.putcol(name, values[name], start)
                 out.putcol("UVW", np.where(swapped[:, None], -uvw, uvw) * SPEED_OF_LIGHT, start)
                 flag_row[start:start + block.size] = values["FLAG_ROW"]
+                # Push the block to disk and unmap the output: written pages otherwise stay mapped and dirty in
+                # the worker until the part closes (tens of GB per part), the memory a busy disk could not take
+                # back fast enough (GG087A: memory guard stops, then the pipeline killed by the kernel).
+                out.release_maps()
                 # The flag-statistics "observable" mask of this block, saved as the part's cache at
                 # the end (see flagdata._observable_cache): DATA is already in memory, so building it
                 # here costs nothing against the full-column scan the cache is built to avoid.
@@ -550,6 +593,10 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
                 partial_rows.append(partial + start)
                 partial_mask.append((~is_zero[partial]).reshape((partial.size,) + values["DATA"].shape[1:]))
                 start += block.size
+                if _time.monotonic() - saved >= CHECKPOINT_SECONDS:
+                    _write_checkpoint(checkpoint, digest, number, start, flag_row, zero_rows, partial_rows,
+                                      partial_mask, (int(setup["nchan"]), int(setup["ncorr"])))
+                    saved = _time.monotonic()
         out.putcol("FLAG_ROW", flag_row, 0)
     from .flagdata import OBSERVABLE_CACHE
     shape = (0,) + (int(setup["nchan"]), int(setup["ncorr"]))
@@ -557,7 +604,47 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
              zero_rows=np.concatenate(zero_rows) if zero_rows else np.zeros(0, np.int64),
              partial_rows=np.concatenate(partial_rows) if partial_rows else np.zeros(0, np.int64),
              partial_mask=np.concatenate(partial_mask) if partial_mask else np.zeros(shape, bool))
-    return {"rows": nrow, "seconds": _time.perf_counter() - started}
+    checkpoint.unlink(missing_ok=True)
+    return {"rows": nrow, "seconds": _time.perf_counter() - started,
+            "resumed_rows": int(resumed["start"]) if resumed else 0}
+
+
+def _part_digest(path, chunks: list[dict], setup: dict, nrow: int) -> str:
+    """What a part is made of (its rows, subbands, scans and shape): a checkpoint is used only for the same."""
+    import hashlib
+    digest = hashlib.sha1(f"{Path(path).name}|{nrow}|{setup['nchan']}|{setup['ncorr']}|{BLOCK_ROWS}".encode())
+    for chunk in chunks:
+        digest.update(f"|{chunk['spw']}|{chunk['band']}|{chunk['scan']}|".encode())
+        digest.update(np.ascontiguousarray(chunk["rows"]).tobytes())
+    return digest.hexdigest()
+
+
+def _write_checkpoint(checkpoint: Path, digest: str, blocks: int, start: int, flag_row, zero_rows: list,
+                      partial_rows: list, partial_mask: list, cell: tuple) -> None:
+    """Note that the first ``blocks`` blocks (``start`` rows) of the part are on disk (written whole, then
+    renamed into place)."""
+    temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+    with open(temporary, "wb") as handle:
+        np.savez(handle, digest=np.array(digest), blocks=blocks, start=start, flag_row=flag_row[:start],
+                 zero_rows=np.concatenate(zero_rows) if zero_rows else np.zeros(0, np.int64),
+                 partial_rows=np.concatenate(partial_rows) if partial_rows else np.zeros(0, np.int64),
+                 partial_mask=np.concatenate(partial_mask) if partial_mask else np.zeros((0,) + cell, bool))
+    os.replace(temporary, checkpoint)
+
+
+def _read_checkpoint(checkpoint: Path, digest: str) -> Optional[dict]:
+    """The checkpoint of this part (same digest, table still there), or None to write it from the start."""
+    if not checkpoint.is_file() or not (checkpoint.parent / "table.dat").is_file():
+        return None
+    try:
+        with np.load(checkpoint) as saved:
+            if str(saved["digest"]) != digest:
+                return None
+            return {"blocks": int(saved["blocks"]), "start": int(saved["start"]), "flag_row": saved["flag_row"],
+                    "zero_rows": saved["zero_rows"], "partial_rows": saved["partial_rows"],
+                    "partial_mask": saved["partial_mask"]}
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 # ---------------------------------------------------------------------------

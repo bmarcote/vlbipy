@@ -309,3 +309,31 @@ def test_tiled_header_records_files_and_offsets_beyond_4_gib(tmp_path):
     reread = TiledManager(tmp_path / "t.ms", desc.seqnr, "TiledShapeStMan", [desc], big_endian, 3)
     assert reread.files == files
     assert [cube.offset for cube in reread.cubes] == [0, 0, 3 * 2 ** 30]
+
+
+def test_release_maps_between_block_writes_keeps_the_table_identical(tmp_path):
+    """Writing in blocks with the output flushed and unmapped after each (as the native import does, so written
+    pages do not stay mapped and dirty in the worker) gives the same table as one mapped write."""
+    rng = np.random.default_rng(3)
+    data = (rng.random((NROW, 16, 4)) + 1j * rng.random((NROW, 16, 4))).astype(np.complex64)
+    flag = rng.random((NROW, 16, 4)) < 0.3
+    columns = [array_column("DATA", "complex", shape=(16, 4)), array_column("FLAG", "boolean", shape=(16, 4))]
+    paths = []
+    for name, release in (("once.ms", False), ("blocks.ms", True)):
+        path = create_table(tmp_path / name, columns, NROW, {}, tiled={"DATA": (16, 4), "FLAG": (16, 4)})
+        with Table(path, readonly=False) as table:
+            for start in range(0, NROW, 70):
+                table.putcol("DATA", data[start:start + 70], start)
+                table.putcol("FLAG", flag[start:start + 70], start)
+                if release:
+                    table.release_maps()
+                    assert all(not getattr(m, "_maps", None) for m in table._managers.values())
+        paths.append(path)
+    for path in paths:
+        with Table(path) as table:
+            np.testing.assert_array_equal(table.getcol("DATA"), data)
+            np.testing.assert_array_equal(table.getcol("FLAG"), flag)
+    files = sorted(p.name for p in paths[0].glob("table.f*_TSM*"))
+    assert files and files == sorted(p.name for p in paths[1].glob("table.f*_TSM*"))
+    for name in files:
+        assert (paths[0] / name).read_bytes() == (paths[1] / name).read_bytes()

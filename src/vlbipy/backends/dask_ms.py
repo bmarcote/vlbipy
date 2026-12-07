@@ -48,7 +48,7 @@ from ..logging_utils import get_logger, warnings
 from ..models import Antenna, FreqSetup, ObsMetadata, Scan, Stokes
 from ..solvers.msio import table_engine
 from ..tools import space_available_gb
-from .casa import (IMPORT_FLAG_VERSION, CasaBackend, CasaCalibrationOps, CasaDataOps, CasaExportOps,
+from .casa import (IMPORT_FLAG_VERSION, is_complete_table, CasaBackend, CasaCalibrationOps, CasaDataOps, CasaExportOps,
                    CasaFlagOps)
 
 logger = get_logger()
@@ -57,6 +57,10 @@ logger = get_logger()
 #: not cover, a plain-MS request, an MS upgrade) go through this lock, so a parallel multi-epoch
 #: fan-out runs them one project at a time.
 _CASA_LOCK = threading.Lock()
+#: The native FITS-IDI conversions of a campaign run one project at a time (the downloads before them stay
+#: parallel): each already keeps the whole worker pool busy on the same disks, and the epochs' file indexes,
+#: job lists and subtables held together in the main process got it killed by the kernel (out of memory).
+_NATIVE_IMPORT_LOCK = threading.Lock()
 
 #: Main-table columns that can never be stored (variable shape / index-only).
 _SKIP_MAIN_COLUMNS = {"FLAG_CATEGORY"}
@@ -639,8 +643,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
     """CASA data operations plus lazy dask-ms access and the optional zarr store."""
 
     def _has_ms(self, project_code: str) -> bool:
-        """True when the project's measurement set is on disk."""
-        return self.backend.ms_path(project_code).is_dir()
+        """True when the project's measurement set is on disk and complete (an interrupted import's is not)."""
+        return is_complete_table(self.backend.ms_path(project_code))
 
     def is_imported(self, project_code: str) -> bool:
         """Return True if the measurement set or, failing that, the dask-ms store exists."""
@@ -686,7 +690,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         kwargs.pop("keep_ms", None)  # legacy option: the measurement set is always kept now
         target = self.work_dir / f"{project_code}.mms"
         plain_ms = self.work_dir / f"{project_code}.ms"
-        if mms and files and (delete or not (target.exists() or plain_ms.is_dir())):
+        if mms and files and (delete or not (is_complete_table(target) or is_complete_table(plain_ms))):
             # A previous MMS's flag versions too: they would be restorable over the new import's rows.
             for stale in (target, plain_ms, target.with_name(f"{target.name}.flagversions")):
                 if stale.exists():
@@ -695,7 +699,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                     logger.warning("removing existing {}", stale)
                     shutil.rmtree(stale)
             try:
-                self._import_fitsidi_native(project_code, files, target, float(scan_gap), workers)
+                with _NATIVE_IMPORT_LOCK:
+                    self._import_fitsidi_native(project_code, files, target, float(scan_gap), workers)
             except NotImplementedError as exc:
                 warnings.warn(f"{project_code}: {exc}; importing with CASA instead")
                 shutil.rmtree(target, ignore_errors=True)          # drop any partial import

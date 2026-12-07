@@ -220,3 +220,63 @@ def test_uv_dtype_reads_one_element_tdim_columns_as_scalars():
     assert shapes["FLUX"] == (2, 2)
     rows = np.zeros(2, dtype=dtype)
     assert float(rows["INTTIM"][0]) == 0.0
+
+
+def _stopped_after(blocks: int):
+    """A ``convert_block`` that raises (as a stopped worker would end) after ``blocks`` blocks."""
+    real = idi_import.convert_block
+    calls = {"n": 0}
+
+    def convert(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > blocks:
+            raise KeyboardInterrupt("stopped")
+        return real(*args, **kwargs)
+    return convert
+
+
+def check_part_resumes_where_it_stopped(tmp_path, monkeypatch, setup, tables, index, chunks):
+    """A part stopped after some blocks and written again picks up at its checkpoint, and ends bit-identical to
+    one written in one go (shared with the test below, and with checks on other FITS-IDI files)."""
+    monkeypatch.setattr(idi_import, "BLOCK_ROWS", 100)
+    idi_import.write_part_job(path=str(tmp_path / "whole.ms"), tables=tables, chunks=chunks, index=index,
+                              setup=setup)
+    monkeypatch.setattr(idi_import, "CHECKPOINT_SECONDS", 0.0)            # a checkpoint after every block
+    monkeypatch.setattr(idi_import, "convert_block", _stopped_after(3))
+    with pytest.raises(KeyboardInterrupt):
+        idi_import.write_part_job(path=str(tmp_path / "resumed.ms"), tables=tables, chunks=chunks, index=index,
+                                  setup=setup)
+    assert (tmp_path / "resumed.ms" / idi_import.PART_CHECKPOINT).is_file()
+    monkeypatch.undo()
+    monkeypatch.setattr(idi_import, "BLOCK_ROWS", 100)
+    report = idi_import.write_part_job(path=str(tmp_path / "resumed.ms"), tables=tables, chunks=chunks,
+                                       index=index, setup=setup)
+    assert report["resumed_rows"] == 300
+    assert not (tmp_path / "resumed.ms" / idi_import.PART_CHECKPOINT).exists()
+    with Table(tmp_path / "whole.ms") as whole, Table(tmp_path / "resumed.ms") as resumed:
+        assert whole.nrows() == resumed.nrows()
+        for name in whole.colnames():
+            if name != "FLAG_CATEGORY":
+                assert np.array_equal(whole.getcol(name), resumed.getcol(name)), name
+    from vlbipy.solvers.flagdata import OBSERVABLE_CACHE
+    with np.load(tmp_path / "whole.ms" / OBSERVABLE_CACHE) as a, np.load(tmp_path / "resumed.ms" / OBSERVABLE_CACHE) as b:
+        for key in a.files:
+            assert np.array_equal(a[key], b[key]), key
+
+
+@needs_rsm07
+def test_a_stopped_part_resumes_at_its_checkpoint(tmp_path, monkeypatch):
+    setup, tables, index, parts = _rsm07_plan()
+    chunks = [dict(c, rows=c["rows"][:400]) for c in parts[0][:2]]
+    check_part_resumes_where_it_stopped(tmp_path, monkeypatch, setup, tables, index, chunks)
+
+
+def test_a_checkpoint_of_another_part_is_not_used(tmp_path):
+    (tmp_path / "p.ms").mkdir()
+    (tmp_path / "p.ms" / "table.dat").write_bytes(b"")
+    checkpoint = tmp_path / "p.ms" / idi_import.PART_CHECKPOINT
+    idi_import._write_checkpoint(checkpoint, "abc", 2, 10, np.zeros(10, bool), [], [], [], (4, 2))
+    assert idi_import._read_checkpoint(checkpoint, "abc")["start"] == 10
+    assert idi_import._read_checkpoint(checkpoint, "other") is None
+    (tmp_path / "p.ms" / "table.dat").unlink()
+    assert idi_import._read_checkpoint(checkpoint, "abc") is None                  # no table: start again

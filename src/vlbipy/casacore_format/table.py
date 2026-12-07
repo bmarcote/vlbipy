@@ -295,6 +295,16 @@ class Table:
             if flush is not None:
                 flush()
 
+    def release_maps(self) -> None:
+        """Flush and unmap the memory-mapped data files (tiled managers), keeping the table open for writing.
+
+        For long writes: written pages otherwise stay mapped and dirty in this process until :meth:`close`.
+        """
+        for manager in self._managers.values():
+            release = getattr(manager, "release", None)
+            if release is not None:
+                release()
+
     def close(self) -> None:
         """Flush and release the data managers."""
         self.flush()
