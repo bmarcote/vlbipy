@@ -411,3 +411,37 @@ def test_rsm07_table_native_apply_and_casa_applycal_agree(tmp_path, monkeypatch,
     exact = tec.ionospheric_phase((stec[a1, index] - stec[a2, index])[:, None], setup["chan_freq"][spw])
     removed = np.angle(vis * np.conj(native))[..., 0]
     assert np.abs(np.angle(np.exp(1j * (removed - exact))))[good[..., 0]].max() < 5e-3
+
+
+def _grid_maps(tec_values) -> ionex.IonexMaps:
+    tec_values = np.asarray(tec_values, dtype=np.float64)
+    nmap, nlat, nlon = tec_values.shape
+    return ionex.IonexMaps(epochs=np.arange(nmap) * 3600.0, lat=np.linspace(-10.0, 10.0, nlat),
+                           lon=np.linspace(-180.0, 180.0, nlon), tec=tec_values, rms=None, height_km=450.0,
+                           base_radius_km=6371.0)
+
+
+def test_missing_map_cells_are_filled_from_their_neighbours():
+    # EMR0OPSFIN 2023 day 308 has 9 cells without a value (9999): a pierce point near one got no TEC.
+    grid = np.arange(1.0, 26.0).reshape(1, 5, 5)
+    grid[0, 2, 2] = np.nan                                                  # neighbours 7 8 9 12 14 17 18 19
+    grid[0, 0, 1] = grid[0, 0, 2] = np.nan                                  # a hole two cells wide at the edge
+    filled, missing = ionex.fill_missing(_grid_maps(grid))
+    assert missing == 3 and np.isfinite(filled.tec).all()
+    assert filled.tec[0, 2, 2] == pytest.approx(np.mean([7, 8, 9, 12, 14, 17, 18, 19]))
+    untouched = np.isfinite(grid)
+    assert np.array_equal(filled.tec[untouched], grid[untouched])
+    assert np.isnan(grid[0, 2, 2])                                          # the maps given are not changed
+
+
+def test_complete_maps_are_returned_as_they_are():
+    maps = _grid_maps(np.ones((2, 3, 4)))
+    assert ionex.fill_missing(maps) == (maps, 0)
+
+
+def test_midpoint_error_ignores_pairs_below_the_horizon():
+    early = {"stec": np.array([[10.0, 10.0]]), "stec_rate": np.zeros((1, 2))}
+    late = {"stec": np.array([[10.0, 10.0]]), "stec_rate": np.zeros((1, 2))}
+    mid = np.array([[10.0, np.nan]])                                        # no TEC where the source is set
+    args = (mid, early, late, np.array([30.0, 30.0]), 1.6e9, 1.7e9, 1.65e9)
+    assert tec._midpoint_error(*args, where=np.array([[True, False]])) == pytest.approx(0.0, abs=1e-9)

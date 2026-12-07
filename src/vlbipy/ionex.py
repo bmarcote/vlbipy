@@ -431,6 +431,43 @@ def merge_maps(parts: list[IonexMaps]) -> IonexMaps:
                      mapping_function=first.mapping_function, files=[f for maps in parts for f in maps.files])
 
 
+def fill_missing(maps: IonexMaps) -> tuple[IonexMaps, int]:
+    """``maps`` with the cells the files leave without a value (9999, NaN here) filled, and how many there were.
+
+    Each missing cell takes the mean of its valid neighbours in the same map (the 8 around it, longitude
+    wrapping when the grid spans the whole circle), repeated until none is left, so a hole a few cells wide is
+    filled from its edge inwards. Final products do have such holes (EMR0OPSFIN 2023 day 308: 9 cells), and a
+    pierce point near one would otherwise get no TEC. A map with no value at all is left as it is."""
+    tec = np.array(maps.tec, dtype=np.float64, copy=True)
+    missing = int(np.isnan(tec).sum())
+    if not missing:
+        return maps, 0
+    wrap = bool(np.isclose((maps.lon[-1] - maps.lon[0]) % 360.0, 0.0) and maps.lon.size > 1)
+    for k in range(tec.shape[0]):
+        grid = tec[k]                                                    # a view: filled in place
+        while np.isnan(grid).any() and np.isfinite(grid).any():
+            valid = np.isfinite(grid)
+            padded = np.pad(np.where(valid, grid, 0.0), 1)
+            counts = np.pad(valid.astype(np.float64), 1)
+            if wrap:   # the first and last columns are the same meridian: their neighbours are across it
+                padded[:, 0], padded[:, -1] = padded[:, -3], padded[:, 2]
+                counts[:, 0], counts[:, -1] = counts[:, -3], counts[:, 2]
+            total = np.zeros_like(grid)
+            number = np.zeros_like(grid)
+            for dlat in (0, 1, 2):
+                for dlon in (0, 1, 2):
+                    if dlat == 1 and dlon == 1:
+                        continue
+                    total += padded[dlat:dlat + grid.shape[0], dlon:dlon + grid.shape[1]]
+                    number += counts[dlat:dlat + grid.shape[0], dlon:dlon + grid.shape[1]]
+            fillable = ~valid & (number > 0)
+            grid[fillable] = total[fillable] / number[fillable]
+    filled = IonexMaps(epochs=maps.epochs, lat=maps.lat, lon=maps.lon, tec=tec, rms=maps.rms,
+                       height_km=maps.height_km, base_radius_km=maps.base_radius_km,
+                       mapping_function=maps.mapping_function, files=list(maps.files))
+    return filled, missing
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Interpolation
 # ----------------------------------------------------------------------------------------------------------------

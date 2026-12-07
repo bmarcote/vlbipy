@@ -60,7 +60,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..ionex import TECU, IonexMaps, fetch_ionex, merge_maps, read_ionex, vertical_tec
+from ..ionex import TECU, IonexMaps, fetch_ionex, fill_missing, merge_maps, read_ionex, vertical_tec
 from ..logging_utils import get_logger
 from .caltable import write_fringe_table
 from .msio import read_layout, read_setup, table_engine
@@ -310,20 +310,25 @@ def load_maps(t_min: float, t_max: float, *, ionex_dir, model: str = "emrg", ion
         files, product = [Path(f) for f in ionex_files], "user"
     else:
         product, files = fetch_ionex(t_min, t_max, ionex_dir, model=model, fallback=fallback)
-    maps = merge_maps([read_ionex(f) for f in files])
+    maps, missing = fill_missing(merge_maps([read_ionex(f) for f in files]))
+    if missing:
+        logger.warning("IONEX maps ({}) have no value in {} grid cell(s); each filled from the cells around it",
+                       ", ".join(Path(f).name for f in files), missing)
     if t_min < maps.epochs[0] or t_max > maps.epochs[-1]:
         raise ValueError(f"IONEX maps ({', '.join(Path(f).name for f in files)}) cover MJD s {maps.epochs[0]:.0f}"
                          f"-{maps.epochs[-1]:.0f}, not the data ({t_min:.0f}-{t_max:.0f})")
     return product, maps
 
 
-def _midpoint_error(stec_mid, early: dict, late: dict, step, fmin_hz: float, fmax_hz: float, f_ref_hz: float) -> float:
+def _midpoint_error(stec_mid, early: dict, late: dict, step, fmin_hz: float, fmax_hz: float, f_ref_hz: float,
+                    where=None) -> float:
     """Largest phase error [rad] at ``fmin_hz`` halfway between pairs of consecutive rows, interpolated as the
     native apply and CASA do (phases advanced by their own rates and averaged as unit phasors, delay and dispersive
     term averaged), against the exact phase from the slant TEC ``stec_mid`` at the midpoints [TECU].
 
     ``early`` and ``late`` hold the ``stec`` [TECU] and ``stec_rate`` [TECU/s] of the two rows of every pair (all
-    arrays (nant, npair)); ``step`` (npair,) is the time between them [s].
+    arrays (nant, npair)); ``step`` (npair,) is the time between them [s]. ``where`` (nant, npair), when given,
+    keeps the pairs that count (the source above the antenna's horizon at both rows).
     """
     from .fringe import k_disp
     half = 0.5 * np.asarray(step, dtype=np.float64)
@@ -337,7 +342,10 @@ def _midpoint_error(stec_mid, early: dict, late: dict, step, fmin_hz: float, fma
         disps.append(disp)
     blended = (np.angle(phasors[0] + phasors[1]) + 2e-9 * np.pi * 0.5 * (delays[0] + delays[1]) * (fmin_hz - f_ref_hz)
                + 0.5 * (disps[0] + disps[1]) * k_disp(fmin_hz, fmin_hz, fmax_hz))
-    return float(np.abs(np.angle(np.exp(1j * (blended - ionospheric_phase(stec_mid, fmin_hz))))).max())
+    errors = np.abs(np.angle(np.exp(1j * (blended - ionospheric_phase(stec_mid, fmin_hz)))))
+    if where is not None:
+        errors = errors[np.asarray(where, dtype=bool)]
+    return float(errors.max()) if errors.size else 0.0
 
 
 def _field_rows(maps: IonexMaps, setup: dict, field_id: int, scans: list, interval: float, rates: bool,
@@ -355,6 +363,9 @@ def _field_rows(maps: IonexMaps, setup: dict, field_id: int, scans: list, interv
     times = np.concatenate(grids)
     geometry = slant_tec(maps, xyz, ra, dec, times, **options)
     stec = geometry["stec"]                                                          # (nant, ntime)
+    # Below an antenna's horizon there are no data to correct, and the pierce point of a line of sight through
+    # the Earth may land anywhere (GG087B: ATCA in a global scan with the target 79 deg below it).
+    stec[~np.isfinite(stec) & (geometry["elevation"] < 0)] = 0.0
     if not np.isfinite(stec).all():
         ant, when = np.nonzero(~np.isfinite(stec))
         raise ValueError(f"IONEX maps give no TEC for field {setup['field_names'][field_id]}, antennas "
@@ -366,6 +377,7 @@ def _field_rows(maps: IonexMaps, setup: dict, field_id: int, scans: list, interv
         after = np.minimum(times + RATE_STEP, maps.epochs[-1])
         around = slant_tec(maps, xyz, ra, dec, np.concatenate([before, after]), **options)
         stec_rate = (around["stec"][:, times.size:] - around["stec"][:, :times.size]) / (after - before)
+        stec_rate[~np.isfinite(stec_rate) & (geometry["elevation"] < 0)] = 0.0
     edges = np.cumsum([0] + [grid.size for grid in grids])
     first = np.asarray([k for k in range(times.size - 1) if k + 1 not in edges], dtype=np.int64)   # pairs in a scan
     error = 0.0
@@ -373,7 +385,8 @@ def _field_rows(maps: IonexMaps, setup: dict, field_id: int, scans: list, interv
         stec_mid = slant_tec(maps, xyz, ra, dec, 0.5 * (times[first] + times[first + 1]), **options)["stec"]
         early = {"stec": stec[:, first], "stec_rate": stec_rate[:, first]}
         late = {"stec": stec[:, first + 1], "stec_rate": stec_rate[:, first + 1]}
-        error = _midpoint_error(stec_mid, early, late, times[first + 1] - times[first], *spw_low)
+        seen = (geometry["elevation"][:, first] >= 0) & (geometry["elevation"][:, first + 1] >= 0)
+        error = _midpoint_error(stec_mid, early, late, times[first + 1] - times[first], *spw_low, where=seen)
     scan_col = np.concatenate([np.full(grid.size, scan) for (_, scan, _, _), grid in zip(scans, grids)])
     return {"time": times, "scan": scan_col, "stec": stec.T, "stec_rate": stec_rate.T,
             "vtec": (float(np.nanmin(geometry["vtec"])), float(np.nanmax(geometry["vtec"]))), "error": error}
