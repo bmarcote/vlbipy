@@ -20,7 +20,6 @@ across baselines. :func:`assess` returns the per-bin, per-scan and per-subband f
 """
 from __future__ import annotations
 
-import warnings
 from typing import Optional
 
 import numpy as np
@@ -40,6 +39,8 @@ MODEL_HALF = 3
 #: A bin is an outlier only if it also departs from the signal by this fraction of it (or the signal is weak,
 #: ``|M| < 5 sigma``): a 3-degree wobble is many sigma at SNR 100 and harmless.
 MIN_DEVIATION = 0.1
+#: Cells per chunk of the running-median model of :func:`residuals` (~100 MB of neighbours per chunk).
+MODEL_CHUNK = 1 << 20
 #: A scan of a high-SNR group is bad when its own fractional jitter exceeds this (~12 deg rms of phase or 20% of
 #: amplitude): phase jumps, a receiver dropping in and out. Low-SNR groups use the reduced chi-squared instead.
 SCAN_JITTER_MAX = 0.2
@@ -61,6 +62,20 @@ def _running_complex_median(values: np.ndarray, half: int) -> tuple[np.ndarray, 
             out[i] = np.median(window.real) + 1j * np.median(window.imag)
             used[i] = window.size
     return out, used
+
+
+def _nanmedian_rows(values: np.ndarray) -> np.ndarray:
+    """``np.nanmedian(values, axis=1)`` for a 2-D array with few columns, without numpy's masked-array path
+    (several full copies of the input): NaNs sort last, so the median is read at the middle of each row's
+    finite part. All-NaN rows give NaN, silently."""
+    ordered = np.sort(values, axis=1)
+    n = (~np.isnan(values)).sum(axis=1)
+    last = values.shape[1] - 1
+    lo = np.take_along_axis(ordered, np.clip((n - 1) // 2, 0, last)[:, None], axis=1)[:, 0]
+    hi = np.take_along_axis(ordered, np.clip(n // 2, 0, last)[:, None], axis=1)[:, 0]
+    median = 0.5 * (lo + hi)
+    median[n == 0] = np.nan
+    return median
 
 
 def _fit_jitter(r2: np.ndarray, base: np.ndarray, m2: np.ndarray) -> float:
@@ -112,25 +127,28 @@ def residuals(cube: dict, *, fields: Optional[list] = None, half: int = MODEL_HA
     key = ((cube["scan"][index] * nant * nant + cube["ant1"][index] * nant + cube["ant2"][index]) * 64
            + cube["spw"][index])
     order = np.lexsort((cube["tbin"][index], key))
-    uniq, starts, counts = np.unique(key[order], return_index=True, return_counts=True)
-    # Every group padded into one row of a 2-D array, so the leave-one-out running median of all of them is one
-    # nanmedian over the stacked neighbours (the per-group loop took minutes on a full experiment).
-    width = int(counts.max())
-    position = np.arange(order.size) - np.repeat(starts, counts)
-    group_of = np.repeat(np.arange(uniq.size), counts)
+    # Leave-one-out running median of every cell over its 2 * half neighbours in time within its own (scan,
+    # baseline, subband) group, for all groups at once: the neighbours are read in the sorted order, chunk by
+    # chunk. Padding every group to the longest one and nanmedian's masked-array path for a short axis took
+    # ~30 GB on GG087A; this keeps to ~MODEL_CHUNK cells at a time.
+    sorted_key = key[order]
+    shifts = [k for k in range(-half, half + 1) if k != 0]
     for h in range(vec.shape[1]):
-        grid = np.full((uniq.size, width + 2 * half), complex(np.nan, np.nan))   # nan in both parts
         values = vec[order, h]
-        grid[group_of, position + half] = np.where(np.isfinite(values), values, complex(np.nan, np.nan))
-        shifts = [grid[:, half + k: half + k + width] for k in range(-half, half + 1) if k != 0]
-        stack = np.stack(shifts, axis=2)                          # (ngroup, width, 2 * half)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            med = np.nanmedian(stack.real, axis=2) + 1j * np.nanmedian(stack.imag, axis=2)
-        n_used = np.isfinite(stack).sum(axis=2)
-        med[n_used < 2] = np.nan + 0j
-        model[order, h] = med[group_of, position]
-        used[order, h] = n_used[group_of, position]
+        values = np.where(np.isfinite(values), values, complex(np.nan, np.nan))
+        for start in range(0, order.size, MODEL_CHUNK):
+            stop = min(start + MODEL_CHUNK, order.size)
+            here = np.arange(start, stop)
+            stack = np.full((here.size, len(shifts)), complex(np.nan, np.nan))
+            for j, k in enumerate(shifts):
+                there = np.clip(here + k, 0, order.size - 1)
+                same = (here + k >= 0) & (here + k < order.size) & (sorted_key[there] == sorted_key[here])
+                stack[same, j] = values[there[same]]
+            n_used = np.isfinite(stack).sum(axis=1)
+            med = _nanmedian_rows(stack.real) + 1j * _nanmedian_rows(stack.imag)
+            med[n_used < 2] = np.nan + 0j
+            model[order[start:stop], h] = med
+            used[order[start:stop], h] = n_used
     with np.errstate(invalid="ignore", divide="ignore"):
         base = thermal ** 2 * (1.0 + np.pi / (2.0 * np.maximum(used, 1)))
         r2 = np.abs(vec - model) ** 2
