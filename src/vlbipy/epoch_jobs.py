@@ -1,11 +1,13 @@
 """Memory-bounded epoch batches in fresh processes, each with the full CPU allowance."""
 from __future__ import annotations
 
+import json
 import os
 import pickle
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from pathlib import Path
 
@@ -16,6 +18,12 @@ logger = get_logger()
 EPOCH_BYTES_PER_PIXEL = 96
 EPOCH_RUNTIME_BYTES = 2 * 1024 ** 3
 SEARCH_BYTES_PER_PIXEL = 24
+#: The largest an epoch process of a project was seen to take, kept in its working directory (:func:`epoch_memory`).
+EPOCH_MEMORY_FILENAME = ".vlbipy_epoch_memory.json"
+#: Planned at this many times the largest seen.
+EPOCH_MEMORY_MARGIN = 1.25
+#: Seconds between two records of an epoch process's peak (a process the kernel kills still leaves one).
+EPOCH_PEAK_INTERVAL = 30.0
 _STATE_FIELDS = ("_metadata", "gaintables", "sources", "_cal_selection", "_cal_stages", "_snr_surveys",
                  "flag_statistics", "_selfcal_results", "_scratch", "_band_of")
 
@@ -31,13 +39,65 @@ def full_cpu_environment() -> dict:
 
 
 def epoch_memory(obs) -> int:
-    """Conservative peak for maps, checkpoints, visibility data and the isolated CASA runtime."""
+    """Conservative peak for maps, checkpoints, visibility data and the isolated CASA runtime; at least
+    :data:`EPOCH_MEMORY_MARGIN` times the most an epoch process of this project was seen to take (the formula
+    planned 8.6 GB for the GG087 epochs, whose processes reached 20 GB after self-calibration: two of them
+    together swapped the machine)."""
     from .backends.difmap import IMAGE_PIXELS, SEARCH_MAX_PIXELS
     cfg = obs.config.get("imaging", {})
     pixels = int(cfg.get("mapsize") or IMAGE_PIXELS)
     maps = EPOCH_BYTES_PER_PIXEL * pixels ** 2
     search = SEARCH_BYTES_PER_PIXEL * SEARCH_MAX_PIXELS ** 2 if cfg.get("search_fov", 1000.0) > 0 else 0
-    return max(maps, search) + EPOCH_RUNTIME_BYTES
+    planned = max(maps, search) + EPOCH_RUNTIME_BYTES
+    seen = recorded_epoch_peak(getattr(obs, "work_dir", None))
+    return max(planned, int(EPOCH_MEMORY_MARGIN * seen)) if seen else planned
+
+
+def recorded_epoch_peak(work_dir) -> int:
+    """The largest peak an epoch process of the project in ``work_dir`` recorded (0: none)."""
+    if not work_dir:
+        return 0
+    try:
+        return int(json.loads((Path(work_dir) / EPOCH_MEMORY_FILENAME).read_text()).get("peak", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def _peak_rss() -> int:
+    """This process's peak resident memory in bytes (0 when unknown)."""
+    try:
+        with open("/proc/self/status") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(peak) if sys.platform == "darwin" else int(peak) * 1024      # bytes on macOS, KiB on Linux
+    except (ImportError, OSError, ValueError):
+        return 0
+
+
+def record_epoch_peak(work_dir, peak: int) -> None:
+    """Keep ``peak`` in the project's :data:`EPOCH_MEMORY_FILENAME` when it is the largest seen."""
+    if not work_dir or peak <= recorded_epoch_peak(work_dir):
+        return
+    path = Path(work_dir) / EPOCH_MEMORY_FILENAME
+    try:
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps({"peak": int(peak)}))
+        os.replace(temporary, path)
+    except OSError as exc:
+        logger.debug("epoch memory: cannot record the peak in {} ({})", path, exc)
+
+
+def _watch_peak(work_dir, stop: threading.Event) -> None:
+    """Record this epoch process's peak every :data:`EPOCH_PEAK_INTERVAL` s until ``stop``, then once more."""
+    while not stop.wait(EPOCH_PEAK_INTERVAL):
+        record_epoch_peak(work_dir, _peak_rss())
+    record_epoch_peak(work_dir, _peak_rss())
 
 
 def epoch_spec(obs, force: bool) -> dict:
@@ -189,6 +249,14 @@ def run_epochs(observations: list, *, force: bool = False, failed: dict | None =
 if __name__ == "__main__":
     with open(sys.argv[1], "rb") as handle:
         specification = pickle.load(handle)
-    result = finish_epoch(specification)
+    done = threading.Event()
+    watcher = threading.Thread(target=_watch_peak, args=(specification.get("work_dir"), done),
+                               name="vlbipy-epoch-peak", daemon=True)
+    watcher.start()
+    try:
+        result = finish_epoch(specification)
+    finally:
+        done.set()
+        watcher.join(timeout=10)
     with open(sys.argv[2], "wb") as handle:
         pickle.dump(result, handle)

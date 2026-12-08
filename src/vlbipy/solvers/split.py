@@ -170,9 +170,54 @@ def split_job(*, specs: list[dict], engine: str, column: str, columns: list[str]
     return out
 
 
+def split_part_job(*, out: str, **kwargs) -> dict:
+    """Worker job: :func:`split_job`, its output columns saved to ``<out>.<column>.npy`` instead of returned.
+
+    The parent then holds only the small per-row columns of a source and copies the cubes (DATA, FLAG,
+    WEIGHT_SPECTRUM, SIGMA_SPECTRUM) into the new measurement set a block at a time: gathering every row of a
+    GG087B target in the parent took 19.6 GB, two epochs splitting at once more than the machine had.
+    """
+    rows = split_job(**kwargs)
+    if not rows:
+        return {}
+    for name, values in rows.items():
+        np.save(f"{out}.{name}.npy", np.asarray(values), allow_pickle=False)
+    return {"out": out, "nrow": int(len(rows["TIME"])), "names": list(rows)}
+
+
+class _Gathered:
+    """Rows ``order`` of the concatenation of ``arrays`` (memory maps of the parts), read ``rows`` at a time."""
+
+    def __init__(self, arrays: list, order: np.ndarray):
+        self.arrays, self.order = arrays, order
+        self.offsets = np.cumsum([0] + [len(a) for a in arrays])
+        self.cell = tuple(arrays[0].shape[1:])
+        self.dtype = arrays[0].dtype
+
+    def __len__(self) -> int:
+        return len(self.order)
+
+    def block(self, start: int, stop: int) -> np.ndarray:
+        wanted = self.order[start:stop]
+        part = np.searchsorted(self.offsets, wanted, side="right") - 1
+        out = np.empty((wanted.size,) + self.cell, dtype=self.dtype)
+        for index in np.unique(part):
+            chosen = part == index
+            local = wanted[chosen] - self.offsets[index]
+            out[chosen] = self.arrays[index][local]
+        return out
+
+
+#: Bulk columns of a split, kept on disk until written (:func:`split_part_job`), and the rows written at a time.
+_BULK = ("DATA", "FLAG", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM")
+WRITE_ROWS = 50_000
+
+
 def _write_ms(source_ms: Path, part: str, target: Path, rows: dict, field_id: int, setup: dict, chanbin: int,
-              column_names: list[str], engine: str) -> None:
+              column_names: list[str], engine: str, bulk: Optional[dict] = None) -> None:
     """Create ``target`` with the main-table columns of ``part`` and the averaged ``rows``, then its subtables.
+
+    ``bulk``: ``{column: _Gathered}``, columns written :data:`WRITE_ROWS` rows at a time after the table is made.
 
     Written with :mod:`vlbipy.casacore_format` (no casacore library): bulk columns in tiled storage managers,
     the scalars in a StandardStMan; subtables copied file by file, then FIELD reduced to the source and
@@ -192,9 +237,10 @@ def _write_ms(source_ms: Path, part: str, target: Path, rows: dict, field_id: in
         for child in Path(part).iterdir():
             if child.is_dir() and (child / "table.dat").is_file() and child.name not in subtables:
                 subtables[child.name] = child
+    bulk = bulk or {}
     dropped = {"CORRECTED_DATA", "MODEL_DATA"} | {c.name for c in descs if c.name not in column_names
                                                   and c.name != "FLAG_CATEGORY"}
-    if "WEIGHT_SPECTRUM" not in rows:
+    if "WEIGHT_SPECTRUM" not in rows and "WEIGHT_SPECTRUM" not in bulk:
         dropped |= {"WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"}
     columns = [c for c in descs if c.name not in dropped]
     nrow = len(rows["TIME"])
@@ -215,11 +261,19 @@ def _write_ms(source_ms: Path, part: str, target: Path, rows: dict, field_id: in
             continue
         if column.name in values:
             tiled[column.name] = [tuple(np.shape(values[column.name])[1:])] * nrow
+        elif column.name in bulk:
+            tiled[column.name] = [bulk[column.name].cell] * nrow
         else:
             tiled[column.name] = [None] * nrow                 # e.g. FLAG_CATEGORY: cells stay undefined
     keywords = {name: value for name, value in keywords.items() if name not in subtables}
     keywords.update({name: TableRef(f"././{name}") for name in subtables})
     create_table(target, columns, nrow, values, keywords=keywords, info=("Measurement Set", ""), tiled=tiled)
+    written = [column.name for column in columns if column.name in bulk]
+    if written and nrow:
+        with Table(target, readonly=False) as table:
+            for name in written:
+                for start in range(0, nrow, WRITE_ROWS):
+                    table.putcol(name, bulk[name].block(start, min(nrow, start + WRITE_ROWS)), start)
     for name, path in subtables.items():
         shutil.copytree(Path(path).resolve(), target / name)
     if field_id is not None:
@@ -322,17 +376,29 @@ def split(ms, target, field: str = "", *, column: str = "CORRECTED_DATA", chanbi
     jobs = [{"specs": run_specs(layout, group), "engine": engine, "column": column, "columns": layout["columns"],
              "scan_starts": {s: scan_starts[s] for s in {int(layout["scan"][i]) for i in group}},
              "timebin": float(timebin), "chanbin": int(chanbin), "view": view} for group in groups]
-    parts = [p for p in run_jobs("vlbipy.solvers.split:split_job", jobs, workers) if p]
-    if not parts:
-        raise RuntimeError(f"{ms.name}: no rows of {field!r}")
-    rows = {name: np.concatenate([p[name] for p in parts]) for name in parts[0]}
-    order = np.lexsort((rows["DATA_DESC_ID"], rows["ANTENNA2"], rows["ANTENNA1"], rows["TIME"]))
-    rows = {name: values[order] for name, values in rows.items()}
-    if "WEIGHT_SPECTRUM" not in layout["columns"]:
-        rows.pop("WEIGHT_SPECTRUM", None)
-        rows.pop("SIGMA_SPECTRUM", None)
-    _write_ms(ms, layout["parts"][0], target, rows, field_id, setup, chanbin,
-              [c for c in layout["columns"] if c not in ("CORRECTED_DATA", "MODEL_DATA")], engine)
+    # The averaged rows go through files next to the target (split_part_job): only the small columns are held.
+    scratch = target.parent / f".{target.name}.parts"
+    shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir(parents=True)
+    try:
+        for index, job in enumerate(jobs):
+            job["out"] = str(scratch / f"{index:05d}")
+        parts = [p for p in run_jobs("vlbipy.solvers.split:split_part_job", jobs, workers) if p and p["nrow"]]
+        if not parts:
+            raise RuntimeError(f"{ms.name}: no rows of {field!r}")
+        names = [name for name in parts[0]["names"]
+                 if "WEIGHT_SPECTRUM" in layout["columns"] or name not in ("WEIGHT_SPECTRUM", "SIGMA_SPECTRUM")]
+        rows = {name: np.concatenate([np.load(f"{p['out']}.{name}.npy") for p in parts])
+                for name in names if name not in _BULK}
+        order = np.lexsort((rows["DATA_DESC_ID"], rows["ANTENNA2"], rows["ANTENNA1"], rows["TIME"]))
+        rows = {name: values[order] for name, values in rows.items()}
+        bulk = {name: _Gathered([np.load(f"{p['out']}.{name}.npy", mmap_mode="r") for p in parts], order)
+                for name in names if name in _BULK}
+        _write_ms(ms, layout["parts"][0], target, rows, field_id, setup, chanbin,
+                  [c for c in layout["columns"] if c not in ("CORRECTED_DATA", "MODEL_DATA")], engine, bulk=bulk)
+        del bulk
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     report = {"rows_in": int(layout["nrow"][selected].sum()), "rows_out": int(len(rows["TIME"])),
               "seconds": _time.perf_counter() - started}
     logger.info("split[dask-ms]: {} field={} -> {} ({} -> {} rows, chanbin={}, timebin={:g}s{}) in {:.1f}s",

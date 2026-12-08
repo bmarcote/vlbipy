@@ -566,9 +566,8 @@ def _split_reference(ms, column, chanbin, timebin):
     return out
 
 
-def test_split_field_averages_like_mstransform(sim, tmp_path):
-    from vlbipy.solvers.split import split
-    pytest.importorskip("casacore.tables")
+def _add_carried_columns(sim) -> None:
+    """The main-table columns a split carries over, with flags (whole integrations too) and weights."""
     tb = casatools.table()
     tb.open(str(sim["ms"]), nomodify=False)
     nrow = tb.nrows()
@@ -587,6 +586,30 @@ def test_split_field_averages_like_mstransform(sim, tmp_path):
     tb.putcol("EXPOSURE", np.full(nrow, DT))
     tb.putcol("TIME_CENTROID", sim["time"] + 0.1)
     tb.close()
+
+
+def test_split_in_many_parts_writes_the_same_table(sim, tmp_path, monkeypatch):
+    """The averaged rows go through files and are written in blocks: the parts and blocks must not show."""
+    from vlbipy.solvers import split as split_module
+    pytest.importorskip("casacore.tables")
+    _add_carried_columns(sim)
+    whole = tmp_path / "whole.ms"
+    split_module.split(sim["ms"], whole, "CAL", column="DATA", chanbin=2, timebin=2 * DT, workers=2)
+    monkeypatch.setattr(split_module, "SPLIT_ROWS", 1)              # a part per scan
+    monkeypatch.setattr(split_module, "WRITE_ROWS", 7)
+    pieces = tmp_path / "pieces.ms"
+    split_module.split(sim["ms"], pieces, "CAL", column="DATA", chanbin=2, timebin=2 * DT, workers=2)
+    names = ["TIME", "ANTENNA1", "ANTENNA2", "DATA_DESC_ID", "UVW", "DATA", "FLAG", "WEIGHT", "SIGMA"]
+    for a, b in zip(_columns(whole, *names), _columns(pieces, *names)):
+        np.testing.assert_array_equal(a, b)
+    assert not any(p.name.endswith(".parts") for p in tmp_path.iterdir())
+    workers.close_pool()
+
+
+def test_split_field_averages_like_mstransform(sim, tmp_path):
+    from vlbipy.solvers.split import split
+    pytest.importorskip("casacore.tables")
+    _add_carried_columns(sim)
     target = tmp_path / "split.ms"
     report = split(sim["ms"], target, "CAL", chanbin=4, timebin=3 * DT, workers=2)
     expected = _split_reference(sim["ms"], "CORRECTED_DATA", 4, 3 * DT)

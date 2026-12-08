@@ -1,4 +1,5 @@
 import pickle
+from types import SimpleNamespace
 import pytest
 
 from vlbipy import VLBIObs
@@ -198,3 +199,23 @@ def test_campaign_queue_gate_uses_config_for_casa(tmp_path, monkeypatch, explici
     run._finish_campaign()
     assert events == (["queue"] if queued else ["A", "B"])
 
+
+
+def test_an_epoch_is_planned_from_the_most_its_process_took(tmp_path):
+    obs = SimpleNamespace(config={"imaging": {}}, work_dir=str(tmp_path))
+    planned = epoch_jobs.epoch_memory(obs)
+    epoch_jobs.record_epoch_peak(tmp_path, 4 * planned)
+    epoch_jobs.record_epoch_peak(tmp_path, planned)                  # a smaller peak does not lower it
+    assert epoch_jobs.recorded_epoch_peak(tmp_path) == 4 * planned
+    assert epoch_jobs.epoch_memory(obs) == int(epoch_jobs.EPOCH_MEMORY_MARGIN * 4 * planned)
+
+
+def test_an_epoch_process_records_its_peak_while_it_runs(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(epoch_jobs, "EPOCH_PEAK_INTERVAL", 0.01)
+    stop = threading.Event()
+    watcher = threading.Thread(target=epoch_jobs._watch_peak, args=(str(tmp_path), stop))
+    watcher.start()
+    stop.set()
+    watcher.join(5)
+    assert epoch_jobs.recorded_epoch_peak(tmp_path) == epoch_jobs._peak_rss() > 0
