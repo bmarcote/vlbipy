@@ -371,6 +371,36 @@ def snapshot_flags(ms_path: str) -> str:
     return target
 
 
+def read_flags(ms_path: str) -> tuple:
+    """``(FLAG, FLAG_ROW)`` of a split MS, as :func:`snapshot_flags` keeps them."""
+    from casatools import table
+    tb = table()
+    tb.open(str(ms_path))
+    try:
+        return np.asarray(tb.getcol("FLAG"), dtype=bool), np.asarray(tb.getcol("FLAG_ROW"), dtype=bool)
+    finally:
+        tb.close()
+
+
+def add_to_flag_snapshot(ms_path: str, before: tuple) -> None:
+    """Count the flags set in a split since ``before`` (:func:`read_flags`) as flags its parent has already.
+
+    For flags the pipeline writes to the parent and the split alike (calibration flags of tables applied in
+    place, phase-reference gaps): :func:`flag_commands_from_split` then does not carry them back, while a
+    flag set by hand in the split since the snapshot still is.
+    """
+    snap = Path(f"{ms_path}.flags0.npz")
+    if not snap.is_file():
+        return
+    flag, flag_row = read_flags(ms_path)
+    with np.load(snap) as old:
+        ref_flag, ref_row = old["flag"], old["flag_row"]
+    if ref_flag.shape != flag.shape or before[0].shape != flag.shape or ref_row.shape != flag_row.shape:
+        snapshot_flags(ms_path)
+        return
+    np.savez_compressed(snap, flag=ref_flag | (flag & ~before[0]), flag_row=ref_row | (flag_row & ~before[1]))
+
+
 def flag_commands_from_split(split_ms: str, *, field: str) -> list[str]:
     """``flagdata`` commands for the parent MS reproducing the flags *added* to ``split_ms``.
 

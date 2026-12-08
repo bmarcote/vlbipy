@@ -745,7 +745,9 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
         dropped = obs.drop_gaintables(joint_steps)
         if dropped:
             stale.add(obs.project_code)
-            obs.calibrate.apply(force=True)
+            # A table taken out cannot be applied away: these splits are made again (deferred: the split
+            # calibrates as it reads).
+            obs.calibrate.apply(force=True, defer=True)
             obs.export.per_source(force=True, uvfits=False)
         # The "before" of the comparison below must not contain a previous combination, and must be
         # imaged the way the "after" will be; images that already are stay.
@@ -793,8 +795,8 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
         # split has to carry that before it is modelled, as in the single-epoch sequence.
         for obs in having:
             if obs.project_code in changed:
-                obs.calibrate.apply(force=True, field=source)
-                obs.clean.split_ms(source, force=True)
+                obs.calibrate.apply(force=True, field=source, defer=True)
+                obs.clean.split_ms(source, force=True, update=True)
         try:
             measured = (report["variability"]["sources"].get(source) or {}).get("factors")
             record = refine_calibrator(having, source, root, name, config, factors=measured)
@@ -809,8 +811,9 @@ def combine_epochs(vlbi, *, force: bool = False) -> dict:
     for obs in observations:
         if obs.project_code not in changed | stale:
             continue
-        obs.calibrate.apply(force=True)
-        obs.export.per_source(force=True)
+        # The joint tables are gains per subband: the splits take them in place.
+        obs.calibrate.apply(force=True, defer=True)
+        obs.export.per_source(force=True, update=True)
         vlbi._image_all(obs, force=True, reimage=True)
         # The epoch's plots of its calibrated data (and so its pages) show the final calibration.
         vlbi._calibrated_diagnostics(obs)

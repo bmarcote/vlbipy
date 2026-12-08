@@ -732,6 +732,11 @@ class ExportOps(BackendComponent):
         """Split a source into its own measurement set; return its path."""
         raise self._unsupported("ms")
 
+    def update_split(self, project_code: str, source: str, **kwargs) -> Optional[str]:
+        """Bring an existing split of ``source`` up to the current calibration in place; its path, or None when
+        it has to be split again (the default: a backend that cannot)."""
+        return None
+
     def merge(self, project_codes: list[str], source_names: list[str], **kwargs) -> str:
         """Concatenate calibrated data across projects/epochs; return a handle."""
         raise self._unsupported("merge")

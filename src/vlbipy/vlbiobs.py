@@ -1008,9 +1008,7 @@ class VLBIObs:
             if obs.flag.smart_enabled():
                 obs.flag.smart_outliers(stage="target", force=force)
             obs.export.per_source(force=force)
-            gaps = obs.flag.phaseref_gaps(force=force)
-            if gaps.get("receivers"):
-                obs.export.per_source(force=True, sources=gaps["receivers"])
+            obs.flag.phaseref_gaps(force=force)      # flags the receivers' splits as well
         return results
 
     def _selfcal_all(self, obs: Optional[Observation] = None, *, force: bool = False) -> dict:

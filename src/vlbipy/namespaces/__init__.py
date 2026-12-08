@@ -1852,12 +1852,15 @@ class CalibrateNamespace(Namespace):
         return phaseref.transfer_chain(tables, obs.phaseref_plan(), obs.metadata,
                                        Path(obs.work_dir) / "caltables" / "phaseref")
 
-    def write_corrected(self) -> None:
+    def write_corrected(self, fields: Optional[list[str]] = None) -> None:
         """Write CORRECTED_DATA where an application was deferred (no-op when it is up to date, or on a
-        backend that does not defer)."""
+        backend that does not defer); ``fields`` (names) limits it to those fields."""
         ensure = getattr(self._backend.calibrate, "ensure_corrected", None)
         if ensure is not None:
-            ensure(self._code)
+            if fields is None:
+                ensure(self._code)
+            else:
+                ensure(self._code, fields=list(fields))
 
 
 class FlagNamespace(Namespace):
@@ -2509,7 +2512,8 @@ class FlagNamespace(Namespace):
         reference on each side is enough; default), "every" (the nearest scan of every reference), false.
 
         The pipeline runs it once the self-calibration chain is complete and every source is split, before the
-        amplitude corrections from the calibrators; the receivers are split again after it.
+        amplitude corrections from the calibrators. The flags go to the parent and to the receivers' splits,
+        which are not split again for them.
 
         Returns
         -------
@@ -2550,6 +2554,7 @@ class FlagNamespace(Namespace):
         if report["commands"] and not dry_run:
             self._backend.tasks.flagdata(vis=str(self._backend.ms_path(self._code)), mode="list",
                                          inpfile=report["commands"], flagbackup=False, action="apply")
+            self._flag_splits(report["commands"], {name: splits[name] for name in receivers})
         logger.info("phase-reference gaps [{}]: {} receiver scan x hand x subband cell(s) {} ({} command(s)): {}",
                     rule, sum(report["per_antenna"].values()), "would be flagged" if dry_run else "flagged",
                     len(report["commands"]), phaseref_gaps.summary(report, t0))
@@ -2562,6 +2567,23 @@ class FlagNamespace(Namespace):
         if not dry_run:
             obs._state.mark_complete(step, outputs=[f"{len(report['commands'])} commands"])
         return report
+
+    def _flag_splits(self, commands: list[str], splits: dict) -> None:
+        """Apply flag commands made for the parent (each naming its ``field``) to the splits of those fields,
+        so that they carry the flags without being split again."""
+        from ..interactive import add_to_flag_snapshot, read_flags
+        for name, split in splits.items():
+            mine = [c for c in commands if f"field='{name}'" in c]
+            if not mine or not Path(split).is_dir():
+                continue
+            before = read_flags(str(split)) if Path(f"{split}.flags0.npz").is_file() else None
+            self._backend.tasks.flagdata(vis=str(split), mode="list", inpfile=mine, flagbackup=False,
+                                         action="apply")
+            if before is not None:
+                try:
+                    add_to_flag_snapshot(str(split), before)       # the parent has them already
+                except Exception as exc:  # noqa: BLE001 - the snapshot is a convenience, not a product
+                    logger.debug("could not update the flag snapshot of {}: {}", split, exc)
 
     def from_file(self, path: str, *, force: bool = False) -> float:
         """Apply flags from an external flag command file."""
@@ -3352,7 +3374,11 @@ class PlotNamespace(Namespace):
                     stem(f"{label}.time_evolution.ref{entry['refant']}.spw{entry['subband']}"),
                     refant=entry["refant"], subband=entry["subband"]))
         if column == "corrected":
-            obs.calibrate.write_corrected()          # jplotter reads the column itself
+            # jplotter reads the column itself: written for the fields it draws (the calibrators', not a
+            # target's 40 M rows when those are all it reads; every field for the whole-track figures).
+            obs.calibrate.write_corrected(None if time_evolution or per_scan else
+                                          list(fields if fields is not None else
+                                               [s.name for s in (obs.sources.calibrators or obs.sources.targets)]))
         result = jplot.draw(self._backend.ms_path(self._code), figures,
                             column={"data": "DATA", "corrected": "CORRECTED_DATA"}[column],
                             log_dir=Path(obs.work_dir) / "logs")
@@ -3519,12 +3545,24 @@ class CleanNamespace(Namespace):
         """Image with difmapy (CLEAN on the per-source split, no self-calibration)."""
         return self._image(target, robust, "difmap", **kwargs)
 
-    def split_ms(self, source: str, *, force: bool = False) -> str:
-        """Path of the per-source calibrated measurement set, splitting it when missing (or forced)."""
+    def split_ms(self, source: str, *, force: bool = False, update: bool = False) -> str:
+        """Path of the per-source calibrated measurement set, splitting it when missing (or forced).
+
+        ``update`` (with ``force``): when the split exists, bring it up to the current calibration in place
+        rather than splitting it again, where the backend can (the tables solved since it was split, see
+        :mod:`vlbipy.solvers.split_record`). Only for a split nothing has flagged the parent behind since:
+        the parent's flags are not compared.
+        """
         obs = self._obs
         path = Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{source}.ms"
         if force or not path.is_dir():
             timebin, chanbin = obs.export.averaging(source)
+            updated = None
+            if update and path.is_dir():
+                updated = self._backend.export.update_split(self._code, source, timebin=timebin, chanbin=chanbin,
+                                                            metadata=obs.metadata)
+            if updated:
+                return updated
             path = Path(self._backend.export.ms(self._code, source, timebin=timebin, chanbin=chanbin,
                                                 metadata=obs.metadata))
             _flag_split_subarrays(obs, source, path)
@@ -3957,6 +3995,8 @@ class SelfcalNamespace(Namespace):
             self._snapshot_preselfcal()
         from ..errors import StaleCalibrationError
         failed: dict[str, Exception] = {}
+        # The calibrators split here: at the end they take the tables of the sessions after theirs in place.
+        split_here: set[str] = set()
         for name in finders + references:
             # One calibrator that cannot be self-calibrated (RSM06B: a one-scan fringe finder no antenna
             # detected, so every visibility of it is flagged) must not cost the others their session.
@@ -3965,6 +4005,7 @@ class SelfcalNamespace(Namespace):
                     # Deferred: only the split reads it, and calibrates while it reads (dask-ms).
                     obs.calibrate.apply(force=True, field=name, defer=True)
                     obs.clean.split_ms(name, force=True)
+                    split_here.add(name)
                 results[name] = self.calibrator(name, force=force, **overrides)
             except StaleCalibrationError:
                 raise
@@ -3987,15 +4028,18 @@ class SelfcalNamespace(Namespace):
             # The targets carry their final calibration now: their own outliers go before the split.
             if obs.flag.smart_enabled():
                 obs.flag.smart_outliers(stage="target", force=force)
-            obs.export.per_source(force=True)
+                split_here -= set(obs.flag._smart_fields("target"))
+            # Each source is split once: the calibrators split for their sessions take the tables solved
+            # after them in place, and every other source is split now. Whatever is solved or flagged from
+            # here on is applied to the splits as well, not split again (a pass over the whole parent: about
+            # 50 minutes for a 400 GB global epoch on a disk array).
+            obs.export.per_source(force=True, update=split_here)
             # Every flag of the references is in their splits now: the receiver scans no usable reference scan
-            # reaches are flagged before the receivers are split for good.
-            gaps = obs.flag.phaseref_gaps(force=force)
+            # reaches are flagged, in the parent and in the receivers' splits.
+            obs.flag.phaseref_gaps(force=force)
             if self._amplitude_from_calibrators(with_data, finders, references, force=force):
                 obs.calibrate.apply(force=True, defer=True)
-                obs.export.per_source(force=True)
-            elif gaps.get("receivers"):
-                obs.export.per_source(force=True, sources=gaps["receivers"])
+                obs.export.per_source(force=True, update=True)
             if emerlin_antennas(obs):
                 obs.calibrate.emerlin_check(stage="selfcal")
         return results
@@ -4194,7 +4238,7 @@ class ExportNamespace(Namespace):
         return self.per_source(sources=names, **kwargs)
 
     def per_source(self, *, force: bool = False, sources: Optional[list] = None,
-                   uvfits: Optional[bool] = None, **kwargs) -> dict[str, str]:
+                   uvfits: Optional[bool] = None, update=False, **kwargs) -> dict[str, str]:
         """Split every source with data into its own measurement set.
 
         The split writes the CORRECTED column into the output DATA column, so
@@ -4202,6 +4246,10 @@ class ExportNamespace(Namespace):
         Only measurement sets are written unless ``uvfits`` (default
         ``[export].export_uvfits``, false) asks for a UVFITS copy of each as well;
         ``obs.export.uvfits(source)`` writes one on demand.
+
+        ``update`` (True, or the names of the sources it holds for): a source split already is brought up to
+        the current calibration in place where the backend can, instead of split again (see
+        :meth:`CleanNamespace.split_ms`): one split per source, the tables solved after it applied to it.
 
         Returns
         -------
@@ -4221,9 +4269,16 @@ class ExportNamespace(Namespace):
                     ", ".join(f"{n} ({roles.get(n, 'unknown role')})" for n in names))
         kwargs.setdefault("metadata", obs.metadata)
         products: dict[str, str] = {}
+        in_place = set(names) if update is True else set(update or ())
         for name in names:
             timebin, chanbin = self.averaging(name)
             try:
+                if name in in_place and set(kwargs) <= {"metadata"}:
+                    updated = self._backend.export.update_split(self._code, name, timebin=timebin,
+                                                                chanbin=chanbin, metadata=kwargs["metadata"])
+                    if updated:
+                        products[name] = updated
+                        continue
                 products[name] = self._backend.export.ms(
                     self._code, name, **{"timebin": timebin, "chanbin": chanbin, **kwargs})
                 _flag_split_subarrays(obs, name, products[name])

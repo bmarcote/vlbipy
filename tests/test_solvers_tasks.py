@@ -791,6 +791,91 @@ def test_deferred_application_reads_exactly_like_the_written_one(sim, tmp_path):
 
 
 
+def test_a_split_takes_the_tables_solved_after_it_in_place(sim, tmp_path):
+    """One split, then the gains solved after it applied to it: the same data as splitting again."""
+    from vlbipy.interactive import add_to_flag_snapshot, read_flags, snapshot_flags
+    from vlbipy.solvers import split_record
+    from vlbipy.solvers.applycal import defer_to_ms
+    from vlbipy.solvers.split import split
+    pytest.importorskip("casacore.tables")
+    _add_split_columns(sim["ms"], np.random.default_rng(5))
+    entries = _chain(sim["ms"], tmp_path)
+    ms = tmp_path / "parent.ms"
+    shutil.copytree(sim["ms"], ms)
+    tb = casatools.table()
+    tb.open(str(ms), nomodify=False)                               # weights that differ by channel
+    spectrum = np.random.default_rng(6).uniform(0.5, 4.0, (tb.nrows(), NCHAN, NCORR)).astype(np.float32)
+    tb.addcols({"WEIGHT_SPECTRUM": _array("float", [NCORR, NCHAN]),
+                "SIGMA_SPECTRUM": _array("float", [NCORR, NCHAN])})
+    tb.putcol("WEIGHT_SPECTRUM", np.asfortranarray(spectrum.T))
+    tb.putcol("SIGMA_SPECTRUM", np.asfortranarray((1 / np.sqrt(spectrum)).T))
+    tb.close()
+    defer_to_ms(ms, {0: entries}, parang=True, workers=2)
+    once, again = tmp_path / "once.ms", tmp_path / "again.ms"
+    split(ms, once, "CAL", chanbin=4, timebin=3 * DT, workers=2)
+    assert split_record.record_split(once, ms, 0, chanbin=4, timebin=3 * DT)
+    assert split_record.plan(once, ms, 0, chanbin=4, timebin=3 * DT) == ([], "")
+    # Solved afterwards (a self-calibration): amplitude and phase per scan and subband, one solution flagged.
+    later = gaincal(str(sim["ms"]), str(tmp_path / "later.G"), field="CAL", solint="inf", calmode="ap",
+                    refant="A0", workers=1)
+    tb = casatools.table()
+    tb.open(str(later), nomodify=False)
+    gains = tb.getcol("CPARAM")
+    tb.putcol("CPARAM", gains * (1.3 * np.exp(0.4j)))           # far from one, so that a slip would show
+    for row in range(tb.nrows()):
+        if tb.getcell("ANTENNA1", row) == 2 and tb.getcell("SPECTRAL_WINDOW_ID", row) == 0:
+            tb.putcell("FLAG", row, np.ones_like(tb.getcell("FLAG", row)))
+    tb.close()
+    chain = entries + [{"path": str(later), "interp": "nearest", "calwt": True}]
+    defer_to_ms(ms, {0: chain}, parang=True, workers=2)
+    # A flag set by hand in the split (difmapy) before the update stays one to carry to the parent.
+    snapshot_flags(str(once))
+    tb.open(str(once), nomodify=False)
+    edited = np.asarray(tb.getcol("FLAG")).copy()
+    hand = tuple(int(i[0]) for i in np.nonzero(~edited))
+    edited[hand] = True
+    tb.putcol("FLAG", edited)
+    tb.close()
+    before = read_flags(str(once))
+    stats = split_record.update(once, ms, 0, chanbin=4, timebin=3 * DT, workers=2)
+    assert stats["tables"] == ["later.G"] and stats["rows"] > 0
+    add_to_flag_snapshot(str(once), before)
+    with np.load(f"{once}.flags0.npz") as snap:
+        not_in_parent = read_flags(str(once))[0] & ~snap["flag"]
+    assert list(zip(*np.nonzero(not_in_parent))) == [hand]
+    tb.open(str(once), nomodify=False)                            # as split: the parent has no such flag
+    unedited = np.asarray(tb.getcol("FLAG")).copy()
+    unedited[hand] = False
+    tb.putcol("FLAG", unedited)
+    tb.close()
+    split(ms, again, "CAL", chanbin=4, timebin=3 * DT, workers=2)
+    names = ("FLAG", "DATA", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "WEIGHT", "SIGMA")
+    flag, data, ws, ss, weight, sigma = _columns(once, *names)
+    flag2, data2, ws2, ss2, weight2, sigma2 = _columns(again, *names)
+    np.testing.assert_array_equal(flag, flag2)
+    assert flag.any() and not flag.all()
+    good = ~flag
+    np.testing.assert_allclose(data[good], data2[good], rtol=2e-5, atol=1e-6)
+    np.testing.assert_allclose(ws[good], ws2[good], rtol=2e-5)
+    np.testing.assert_allclose(ss[good], ss2[good], rtol=2e-5)
+    rows = good.any(axis=1)                                       # (row, corr) with an unflagged channel
+    rows[hand[2], hand[0]] = False                                # its mean was taken without the hand's flag
+    np.testing.assert_allclose(weight[rows], weight2[rows], rtol=2e-5)
+    np.testing.assert_allclose(sigma[rows], sigma2[rows], rtol=2e-5)
+    assert split_record.plan(once, ms, 0, chanbin=4, timebin=3 * DT) == ([], "")
+    # A table re-solved, a channel-dependent one added, or another averaging: only a new split will do.
+    gaincal(str(sim["ms"]), str(later), field="CAL", solint="20s", calmode="ap", refant="A0", workers=1)
+    defer_to_ms(ms, {0: chain}, parang=True, workers=2)
+    assert split_record.plan(once, ms, 0, chanbin=4, timebin=3 * DT)[0] is None
+    defer_to_ms(ms, {0: entries}, parang=True, workers=2)
+    split_record.record_split(once, ms, 0, chanbin=4, timebin=3 * DT)
+    defer_to_ms(ms, {0: entries + [dict(entries[0])]}, parang=True, workers=2)
+    entries_, why = split_record.plan(once, ms, 0, chanbin=4, timebin=3 * DT)
+    assert entries_ is None and "averaged channels" in why
+    assert split_record.plan(once, ms, 0, chanbin=2, timebin=3 * DT)[0] is None
+    workers.close_pool()
+
+
 def test_statwt_writes_a_deferred_calibration_in_the_same_pass(sim, tmp_path):
     """statwt(write_corrected=True) on a deferred chain leaves what applycal + statwt leave."""
     import shutil

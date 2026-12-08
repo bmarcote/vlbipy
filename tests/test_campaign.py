@@ -117,17 +117,17 @@ class _ObsNamespace:
 
 class FakeCalibrate(_ObsNamespace):
     def apply(self, *, force=False, field="", defer=False):
-        self._obs.events.append(("apply", self._obs.project_code, force, field))
+        self._obs.events.append(("apply", self._obs.project_code, force, field, defer))
 
 
 class FakeExportNs(_ObsNamespace):
-    def per_source(self, *, force=False, sources=None, uvfits=True):
-        self._obs.events.append(("per_source", self._obs.project_code, force, uvfits))
+    def per_source(self, *, force=False, sources=None, uvfits=True, update=False):
+        self._obs.events.append(("per_source", self._obs.project_code, force, uvfits, update))
 
 
 class FakeClean(_ObsNamespace):
-    def split_ms(self, source, *, force=False):
-        self._obs.events.append(("split", self._obs.project_code, source, force))
+    def split_ms(self, source, *, force=False, update=False):
+        self._obs.events.append(("split", self._obs.project_code, source, force, update))
         path = Path(self._obs.work_dir) / "splits" / f"{self._obs.project_code}.{source}.ms"
         path.parent.mkdir(parents=True, exist_ok=True)
         return str(path)
@@ -374,6 +374,9 @@ def test_combine_epochs_joint_model_then_refine_then_refresh_then_combine(rig):
     assert ("V589A", True) in refreshed and ("V589B", True) in refreshed and ("V589C", True) in refreshed
     assert [e[1] for e in rig.events if e[0] == "per_source" and e[2] is True] == \
         ["V589A", "V589B", "V589C"]
+    # Neither the parent's corrected column nor a new split: the joint tables go onto the splits in place.
+    assert all(e[4] is True for e in rig.events if e[0] == "apply")
+    assert all(e[4] is True for e in rig.events if e[0] == "per_source")
     assert [e[1] for e in rig.events if e[0] == "image_all"] == ["V589A", "V589B", "V589C"]
     assert [e[1] for e in rig.events if e[0] == "calibrated_diagnostics"] == ["V589A", "V589B", "V589C"]
     assert [e[1] for e in rig.events if e[0] == "final_plots"] == ["V589A", "V589B", "V589C"]
@@ -550,7 +553,7 @@ def test_multiple_calibrators_and_apply_order(rig):
     second_joint = [i for i, e in enumerate(rig.events) if e[0] == "joint_model"][1]
     assert all(rig.events.index(e) < second_joint for e in field_applies)
     refreshes = [e for e in rig.events if e[0] == "split" and e[2] == "JCAL2" and e[3] is True]
-    assert len(refreshes) == 3
+    assert len(refreshes) == 3 and all(e[4] is True for e in refreshes)
 
 
 # --------------------------------------------------------------------------- #
@@ -574,9 +577,10 @@ def test_stale_joint_tables_dropped_before_merging(rig):
     first_drop = min(i for i, e in enumerate(rig.events) if e[0] == "drop_gaintables")
     assert first_drop < min(i for i, e in enumerate(rig.events) if e[0] == "split")
     assert first_drop < min(i for i, e in enumerate(rig.events) if e[0] == "merge")
-    # Removing the tables invalidates the applied data: apply + per-source refresh ran.
-    assert ("apply", "V589A", True, "") in rig.events
-    assert ("per_source", "V589A", True, False) in rig.events
+    # Removing the tables invalidates the applied data: apply + per-source refresh ran, as a new split (a table
+    # taken out cannot be applied away in place).
+    assert ("apply", "V589A", True, "", True) in rig.events
+    assert ("per_source", "V589A", True, False, False) in rig.events
 
 
 # --------------------------------------------------------------------------- #

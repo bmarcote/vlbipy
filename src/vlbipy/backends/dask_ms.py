@@ -1064,14 +1064,20 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
     #: ``apply(defer=True)`` is understood (see :meth:`apply`).
     defers_apply = True
 
-    def ensure_corrected(self, project_code: str) -> list[int]:
-        """Write CORRECTED_DATA of every field whose calibration was deferred; returns those fields.
+    def ensure_corrected(self, project_code: str, fields: Optional[list[str]] = None) -> list[int]:
+        """Write CORRECTED_DATA of every field (of ``fields``, names) whose calibration was deferred; returns
+        those fields.
 
         For anything that reads the column itself rather than through the native readers: CASA tasks and
         tools, jplotter, a look at the data by hand.
         """
         from ..solvers.corrected import write_pending
-        return write_pending(self.backend.ms_path(project_code))
+        from ..solvers.msio import read_setup
+        ms = self.backend.ms_path(project_code)
+        if fields is None:
+            return write_pending(ms)
+        names = read_setup(ms)["field_names"]
+        return write_pending(ms, [names.index(name) for name in fields if name in names])
 
     #: :meth:`reweight` reads a deferred calibration itself (DATA corrected as it is read): CORRECTED_DATA need
     #: not be written first. It does not write the column either: the next deferred apply would make it stale
@@ -1447,6 +1453,9 @@ class DaskMsExportOps(CasaExportOps):
         column = {"corrected": "CORRECTED_DATA", "data": "DATA"}.get(str(datacolumn).lower())
         # The output table is created with python-casacore; where it is broken (some macOS builds) use CASA.
         if kwargs or not keepflags or seconds is None or column is None or table_engine() != "casacore":
+            from ..solvers import split_record
+            split_record.forget(Path(outputvis) if outputvis else
+                                self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms")
             return super().ms(project_code, source, datacolumn=datacolumn, chanbin=chanbin, timebin=timebin,
                               keepflags=keepflags, outputvis=outputvis, metadata=metadata, **kwargs)
         ms = self.backend.ms_path(project_code)
@@ -1460,15 +1469,71 @@ class DaskMsExportOps(CasaExportOps):
                         source, n_channels, chanbin)
             chanbin = 1
         width = n_channels if chanbin == -1 else max(chanbin, 1)
+        from ..solvers import split_record
+        split_record.forget(target)
         try:
             split(ms, target, source, column=column, chanbin=width, timebin=seconds)
         except (RuntimeError, ValueError) as exc:
             raise BackendError(f"{project_code}: split of {source!r} failed: {exc}") from exc
+        if column == "CORRECTED_DATA":
+            try:
+                split_record.record_split(target, ms, self._field_id(ms, source), chanbin=width, timebin=seconds)
+            except Exception as exc:  # noqa: BLE001 - without a record the source is only split again
+                logger.debug("could not record the calibration of {}: {}", target, exc)
         try:
             from ..interactive import snapshot_flags
             snapshot_flags(str(target))      # reference for flag.from_split after difmapy editing
         except Exception as exc:  # noqa: BLE001 - the snapshot is a convenience, not a product
             logger.debug("could not snapshot the flags of {}: {}", target, exc)
+        return str(target)
+
+    @staticmethod
+    def _field_id(ms, source: str) -> int:
+        from ..solvers.msio import read_setup
+        return read_setup(ms)["field_names"].index(source)
+
+    def _split_width(self, project_code: str, chanbin: int, metadata: Optional[ObsMetadata]) -> int:
+        n_channels = (metadata or self.backend.data.get_metadata(project_code, [], "")).freq_setup.n_channels
+        chanbin = int(chanbin)
+        if chanbin > n_channels:
+            chanbin = 1
+        return n_channels if chanbin == -1 else max(chanbin, 1)
+
+    def update_split(self, project_code: str, source: str, *, chanbin: int = -1, timebin: str = "",
+                     metadata: Optional[ObsMetadata] = None, outputvis: str = "") -> Optional[str]:
+        """Bring the split of ``source`` up to the current calibration in place (the tables solved since it was
+        split, :mod:`vlbipy.solvers.split_record`); returns its path, or None when it has to be split again."""
+        from ..solvers import split_record
+        seconds = _timebin_seconds(timebin)
+        target = Path(outputvis) if outputvis else self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
+        if seconds is None or not target.is_dir() or table_engine() != "casacore":
+            return None
+        ms = self.backend.ms_path(project_code)
+        from ..interactive import add_to_flag_snapshot, read_flags
+        before = None
+        try:
+            width = self._split_width(project_code, chanbin, metadata)
+            field_id = self._field_id(ms, source)
+            entries, _ = split_record.plan(target, ms, field_id, chanbin=width, timebin=seconds)
+            if entries and Path(f"{target}.flags0.npz").is_file():
+                before = read_flags(str(target))
+            stats = split_record.update(target, ms, field_id, chanbin=width, timebin=seconds)
+        except Exception as exc:  # noqa: BLE001 - the split is made again
+            logger.warning("split: could not update {} in place ({}); splitting it again", target.name, exc)
+            split_record.forget(target)
+            return None
+        if stats is None:
+            return None
+        if stats["tables"]:
+            logger.info("split[dask-ms]: {} brought up to date in place with {} ({} row(s), {:.1f}s)", target.name,
+                        ", ".join(stats["tables"]), stats["rows"], stats["seconds"])
+            if before is not None:
+                try:
+                    add_to_flag_snapshot(str(target), before)    # the calibration flags are the parent's too
+                except Exception as exc:  # noqa: BLE001 - the snapshot is a convenience, not a product
+                    logger.debug("could not update the flag snapshot of {}: {}", target, exc)
+        else:
+            logger.info("split[dask-ms]: {} already holds the current calibration", target.name)
         return str(target)
 
     def merge(self, project_codes: list[str], source_names: list[str], *, inputs: Optional[list[str]] = None,

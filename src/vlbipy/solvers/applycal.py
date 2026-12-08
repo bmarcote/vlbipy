@@ -277,7 +277,7 @@ def _row_runs(mask: np.ndarray):
 
 def apply_part_job(*, path: str, segments: list[dict], entries_by_field: dict, setup: dict, engine: str,
                    columns: list[str], parang: bool, write_flags: bool, chunk_rows: int,
-                   source: str = "DATA", write_weights: bool = True) -> dict:
+                   source: str = "DATA", write_weights: bool = True, target: str = "CORRECTED_DATA") -> dict:
     """Worker job: correct the row ranges ``segments`` of one table part in place.
 
     Parameters
@@ -302,6 +302,10 @@ def apply_part_job(*, path: str, segments: list[dict], entries_by_field: dict, s
         DATA, or CORRECTED_DATA to apply on top of the corrected column (weights then scaled from WEIGHT).
     write_weights : bool
         Write the calibrated weights (False leaves the WEIGHT columns as they are).
+    target : str
+        Column the corrected visibilities go to: CORRECTED_DATA, or DATA to calibrate a calibrated measurement
+        set further in place (:func:`apply_in_place`; the weights are then scaled from WEIGHT, and SIGMA follows
+        them).
 
     Returns
     -------
@@ -310,14 +314,15 @@ def apply_part_job(*, path: str, segments: list[dict], entries_by_field: dict, s
     """
     stats = {"rows": 0, "samples": 0, "flagged_before": 0, "flagged_after": 0}
     has_weight_spectrum = "WEIGHT_SPECTRUM" in columns
+    in_place = target == "DATA"
     handle = open_table(path, readonly=False, engine=engine)
     try:
         for start, nrow, vis, flag, weight, weighted, flagged_before in corrected_chunks(
                 handle, segments, entries_by_field=entries_by_field, setup=setup, columns=columns, parang=parang,
                 chunk_rows=chunk_rows, source=source,
-                weights=None if not write_weights else "sigma" if source == "DATA" else "weight"):
+                weights=None if not write_weights else "sigma" if source == "DATA" and not in_place else "weight"):
             flagged_after = int(np.count_nonzero(flag))
-            handle.putcol("CORRECTED_DATA", vis, start)
+            handle.putcol(target, vis, start)
             # Calibration only ever adds flags, so an unchanged count means an unchanged column: skip the
             # write (every pass after the first one, typically).
             if write_flags and flagged_after != flagged_before:
@@ -327,7 +332,17 @@ def apply_part_job(*, path: str, segments: list[dict], entries_by_field: dict, s
                 for first, stop in ([(0, nrow)] if weighted is None else _row_runs(weighted)):
                     if has_weight_spectrum:
                         handle.putcol("WEIGHT_SPECTRUM", weight[first:stop], start + first)
-                    handle.putcol("WEIGHT", weight[first:stop].mean(axis=1), start + first)
+                    if in_place:
+                        # DATA is the calibrated data of a split now: its sigmas follow the weights, and the
+                        # row values are the split's (:func:`_split_row_weights`).
+                        sigma_spectrum, row_weight, row_sigma = _split_row_weights(weight[first:stop],
+                                                                                   flag[first:stop])
+                        if "SIGMA_SPECTRUM" in columns:
+                            handle.putcol("SIGMA_SPECTRUM", sigma_spectrum, start + first)
+                        handle.putcol("WEIGHT", row_weight, start + first)
+                        handle.putcol("SIGMA", row_sigma, start + first)
+                    else:
+                        handle.putcol("WEIGHT", weight[first:stop].mean(axis=1), start + first)
             stats["rows"] += nrow
             stats["samples"] += int(flag.size)
             stats["flagged_before"] += flagged_before
@@ -335,6 +350,21 @@ def apply_part_job(*, path: str, segments: list[dict], entries_by_field: dict, s
     finally:
         handle.close()
     return stats
+
+
+def _split_row_weights(weight: np.ndarray, flag: np.ndarray) -> tuple:
+    """SIGMA_SPECTRUM, WEIGHT and SIGMA of rows (``weight``, ``flag``: (nrow, nchan, ncorr)) as the split
+    writes them (:mod:`vlbipy.solvers.split`): ``1 / sqrt`` of the weight (-1 without weight), and the row
+    values the means over the unflagged channels (over all of them when every one is flagged)."""
+    weight = np.asarray(weight, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sigma = np.where(weight > 0, 1.0 / np.sqrt(np.where(weight > 0, weight, 1.0)), -1.0)
+    good = ~np.asarray(flag, dtype=bool)
+    n_good = good.sum(axis=1)
+    has_good = n_good > 0
+    row_weight = np.where(has_good, np.where(good, weight, 0).sum(axis=1) / np.maximum(n_good, 1), weight.mean(axis=1))
+    row_sigma = np.where(has_good, np.where(good, sigma, 0).sum(axis=1) / np.maximum(n_good, 1), sigma.mean(axis=1))
+    return sigma.astype(np.float32), row_weight.astype(np.float32), row_sigma.astype(np.float32)
 
 
 def flag_part_job(*, path: str, segments: list[dict], entries_by_field: dict, setup: dict, engine: str,
@@ -484,6 +514,38 @@ def apply_to_ms(ms, entries_by_field: dict, *, parang: bool = True, applymode: s
                 " on top of CORRECTED_DATA" if source != "DATA" else "",
                 total["flagged_before"] / max(total["samples"], 1),
                 total["flagged_after"] / max(total["samples"], 1), total["seconds"])
+    return total
+
+
+def apply_in_place(ms, entries_by_field: dict, *, applymode: str = "calflagstrict", workers: Optional[int] = None,
+                   chunk_rows: int = APPLY_ROWS) -> dict:
+    """Calibrate the visibilities in DATA of an already calibrated measurement set further, in place.
+
+    For a per-source split: its DATA holds the chain it was split with, and the tables solved after it (the
+    self-calibration and amplitude gains, one value per subband) apply to the averaged rows as they would have
+    to the rows they were averaged from. DATA, FLAG (calibration flags, unless ``applymode='calonly'``) and the
+    weights (WEIGHT scaled by the tables that calibrate them; SIGMA follows) are rewritten; CORRECTED_DATA is
+    neither read nor written, and no feed rotation is applied (the split carries it). Not idempotent: the caller
+    keeps the record of what the data hold (:mod:`vlbipy.solvers.split_record`).
+
+    ``entries_by_field``: ``{field id of ms: entries}`` (normalised tuples, or dicts as for :func:`apply_to_ms`).
+    Returns the statistics of :func:`apply_to_ms`.
+    """
+    mode = str(applymode or "calflagstrict").lower()
+    if mode not in APPLY_MODES:
+        raise NotImplementedError(f"applymode={applymode!r} is not supported by the dask-ms apply")
+    started = _time.perf_counter()
+    engine = table_engine()
+    setup = read_setup(ms, engine=engine)
+    resolved = _resolve(ms, entries_by_field, setup)
+    layout = read_layout(ms, engine=engine)
+    jobs = _part_jobs(layout, resolved, entries_by_field=resolved, setup=setup, engine=engine,
+                      columns=layout["columns"], parang=False, write_flags=mode != "calonly",
+                      chunk_rows=int(chunk_rows), source="DATA", target="DATA", write_weights=True)
+    results = run_jobs("vlbipy.solvers.applycal:apply_part_job", jobs, workers)
+    total = {name: sum(result[name] for result in results)
+             for name in ("rows", "samples", "flagged_before", "flagged_after")}
+    total.update(parts=len(jobs), seconds=_time.perf_counter() - started)
     return total
 
 
