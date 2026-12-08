@@ -926,18 +926,23 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
     #: ``apply`` keywords the fast application understands; anything else is passed to CASA's applycal.
     _FAST_APPLY_KEYWORDS = ("applymode", "workers", "chunk_rows", "flagbackup")
 
-    def _run_fast(self, label: str, function, params: dict, casa_task) -> None:
-        """Run ``function(**params)``; if it does not cover the request, warn and run the CASA task instead."""
+    def _run_fast(self, label: str, function, params: dict, casa_task) -> bool:
+        """Run ``function(**params)``; if it does not cover the request, warn and run the CASA task instead.
+        Returns whether the native function did it."""
         try:
             function(**params)
         except NotImplementedError as exc:
             warnings.warn(f"{label}: {exc}; running the CASA task instead")
             casa_task(params)
+            return False
+        return True
 
     def _run_fringefit_task(self, params: dict) -> None:
         """Fringe fit with :func:`vlbipy.solvers.fringefit.fringefit` (same keywords, same table format)."""
         from ..solvers.fringefit import fringefit
-        self._run_fast("fringefit", fringefit, params, super()._run_fringefit_task)
+        # Its SNR column tells "no data" (0) from "below minsnr"; the lower-SNR retry relies on that.
+        self._fringefit_native = False
+        self._fringefit_native = self._run_fast("fringefit", fringefit, params, super()._run_fringefit_task)
 
     def _run_gencal_task(self, params: dict) -> None:
         """``gencal(caltype='tsys')`` with :func:`vlbipy.solvers.apriori.tsys` (22 min -> 26 s on

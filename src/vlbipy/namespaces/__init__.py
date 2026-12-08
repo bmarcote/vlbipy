@@ -1259,6 +1259,9 @@ class CalibrateNamespace(Namespace):
             return {}
         cfg = dict(obs.config.get("calibration", {}).get("reweight", {}))
         cfg.pop("enabled", None)
+        # The step's own flag snapshot (pipeline_reweight) holds the flags statwt starts from: a statwt_<n> copy of
+        # every flag would be a second one (2 minutes and 2 GB for a 400 GB global epoch).
+        cfg.setdefault("flagbackup", False)
         cfg.update(kwargs)
         # statwt reads the corrected column. A backend whose statwt corrects the data as it reads them
         # writes the column in that same pass; otherwise materialize it once first. Either way it is

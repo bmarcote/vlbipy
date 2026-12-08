@@ -33,6 +33,10 @@ from .base import (TIME_EVOLUTION_CHANNEL_FRACTION, Backend, CalibrationOps, Dat
 
 logger = get_logger()
 
+
+class _NothingToRetry(Exception):
+    """No scan left for the lower-SNR fringe re-solve."""
+
 #: A-priori caltable name suffix and apply-interpolation per calibration type.
 APRIORI_TABLE_SPECS = {"accor": (".accor", "nearest"), "tsys": (".tsys", "nearest"),
                        "gc": (".gcal", "nearest"), "eop": (".eop", "nearest"),
@@ -3733,23 +3737,41 @@ class CasaCalibrationOps(CalibrationOps):
             logger.info("fringefit: on {}, solved at SNR >= {:g} on few of the scans observed: {}", source,
                         params["minsnr"], ", ".join(f"{name} {len(solved.get(name, set()) & scans)}/{len(scans)}"
                                                     for (name, src), scans in sorted(weak.items()) if src == source))
-        retry_scans = sorted(set().union(*(scans - solved.get(name, set()) for (name, _), scans in weak.items())))
+        unsolved = {name: scans - solved.get(name, set()) for (name, _), scans in weak.items()}
+        # Where the first solve had no data for an antenna at all (SNR 0: nothing on its baselines to the
+        # reference) a lower threshold finds nothing either: only scans it found a peak on are solved again.
+        # GG087A: DE, HO and MP, dead in that epoch, made the re-solve 225 of 320 scans, at 40-70% of the cost
+        # of the solve itself, three times per fringe table, for no solution.
+        peaks = self._peak_scans(table_path) if str(table_path) in self._native_fringe_tables else None
+        if peaks is not None:
+            empty = sorted(name for name, scans in unsolved.items() if scans and not scans & peaks.get(name, set()))
+            if empty:
+                logger.info("fringefit: no data to find a fringe in on the unsolved scans of {} (SNR 0): not "
+                            "solved again at a lower SNR", ", ".join(empty))
+            unsolved = {name: scans & peaks.get(name, set()) for name, scans in unsolved.items()}
+        retry_scans = sorted(set().union(*unsolved.values()))
         retry_path = table_path.with_name(table_path.name + ".retry")
         retry = dict(params, caltable=str(retry_path), minsnr=minsnr, scan=",".join(map(str, retry_scans)))
         # Only weak scans are re-solved here: their neighbours in this run are no basis for a prediction.
         for name in NATIVE_FRINGEFIT_KEYS:
             retry.pop(name, None)
         weak_names = sorted({name for name, _ in weak})
-        logger.info("fringefit: retrying {} on their {} unsolved scan(s) with minsnr={:g}",
-                    ", ".join(weak_names), len(retry_scans), minsnr)
+        if retry_scans:
+            logger.info("fringefit: retrying {} on their {} unsolved scan(s) with minsnr={:g}",
+                        ", ".join(sorted(name for name, scans in unsolved.items() if scans)), len(retry_scans),
+                        minsnr)
         scans_of = {source: set().union(*(scans for (_, src), scans in observed.items() if src == source))
                     for source in weak_sources}
         original = {source: self._delay_series(table_path, scans=scans_of[source]) for source in weak_sources}
         try:
             try:
+                if not retry_scans:
+                    raise _NothingToRetry
                 self._fringefit(project_code, retry, gaintable, field=field, callib=callib)
                 recovered = self._solved_scans(retry_path)
                 retried = {source: self._delay_series(retry_path, scans=scans_of[source]) for source in weak_sources}
+            except _NothingToRetry:
+                recovered, retried = {}, {source: {} for source in weak_sources}
             except BackendError as exc:
                 warnings.warn(f"{project_code}: the lower-SNR fringe fit of {', '.join(weak_names)} failed "
                               f"({exc}); judging them on their original solutions")
@@ -4043,6 +4065,31 @@ class CasaCalibrationOps(CalibrationOps):
             return int(kept.sum())
         finally:
             handle.close()
+
+    #: Fringe tables written by the native solver in this process, whose SNR is 0 exactly where an antenna had no
+    #: data (:func:`vlbipy.solvers.fringe._fft_snr`); CASA's tables do not say so. Paths are per project.
+    _native_fringe_tables: set = set()
+
+    def _peak_scans(self, table_path: Path) -> dict[str, set[int]]:
+        """Per antenna name, the scans on which a fringe search found a peak (SNR above 0, flagged or not)."""
+        from ..solvers.fringe import REFANT_SNR_SENTINEL
+        names = self._table_antenna_names(table_path)
+        handle = self.backend.tools.table()
+        if not handle.open(str(table_path)):
+            raise BackendError(f"could not open {table_path} to read its SNRs")
+        try:
+            antennas = np.asarray(handle.getcol("ANTENNA1"))
+            scans = np.asarray(handle.getcol("SCAN_NUMBER"))
+            snr = np.asarray(handle.getcol("SNR"), dtype=float)
+        finally:
+            handle.close()
+        snr = snr.reshape(-1, snr.shape[-1])
+        found = ((snr > 0) & (snr != REFANT_SNR_SENTINEL)).any(axis=0)
+        peaks: dict[str, set[int]] = {}
+        for antenna, scan in zip(antennas[found], scans[found]):
+            name = names[int(antenna)] if int(antenna) < len(names) else f"#{int(antenna)}"
+            peaks.setdefault(name, set()).add(int(scan))
+        return peaks
 
     def _solved_scans(self, table_path: Path) -> dict[str, set[int]]:
         """Per antenna name, the scans holding at least one unflagged solution in a calibration table."""
@@ -4482,6 +4529,10 @@ class CasaCalibrationOps(CalibrationOps):
         if table_path.exists():
             shutil.rmtree(table_path)
         solve_path.rename(table_path)
+        if getattr(self, "_fringefit_native", False):
+            self._native_fringe_tables.add(str(table_path))
+        else:
+            self._native_fringe_tables.discard(str(table_path))
 
     def _run_fringefit_task(self, params: dict) -> None:
         """Run the fringe-fit engine with CASA ``fringefit`` task parameters (the single override point).

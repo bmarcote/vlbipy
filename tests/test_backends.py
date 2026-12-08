@@ -776,6 +776,37 @@ def test_fringe_retry_adopts_an_antenna_it_recovers_and_drops_one_it_does_not(tm
     assert list(store["FPARAM"][0, 0]) == [1.0] * 5 + [2.0, 2.0] + [1.0] * 5   # only BB's recovered rows copied
 
 
+def test_fringe_retry_skips_the_scans_an_antenna_had_no_data_on(tmp_path, monkeypatch):
+    """A native table's SNR 0 is "no data": a lower threshold cannot find a fringe there, so only the scans
+    with a peak below minsnr are solved again, and none at all when every weak antenna is dead."""
+    from vlbipy.backends.casa import CasaCalibrationOps
+    from vlbipy.models import ObsMetadata, Scan
+    ops = _fringe_ops(monkeypatch)
+    main = tmp_path / "X.mbd"
+    monkeypatch.setattr(CasaCalibrationOps, "_native_fringe_tables", {str(main)})
+    scans = [1, 2, 3, 4]
+    store = _fringe_store(np.repeat([0, 1, 2], 4), scans * 3, [1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+    store["SNR"][:, :, 5:7] = 4.0                  # BB: peaks below minsnr on scans 2 and 3; CC: no data at all
+    _FakeCalTables.stores = {str(main): store}
+    meta = ObsMetadata.__new__(ObsMetadata)
+    meta.scans = [Scan(scan_number=n, source="CAL", antennas=["AA", "BB", "CC"]) for n in scans]
+    calls = []
+    monkeypatch.setattr(ops, "_fringefit", lambda project_code, params, *a, **k: calls.append(params))
+    monkeypatch.setattr(ops, "_solved_scans", lambda path: {"AA": set(scans), "BB": {1}} if path == main else {})
+    ops._retry_weak_antennas("X", {"caltable": str(main), "minsnr": 5.0}, [], meta, field="CAL", callib=False,
+                             minsnr=3.0, keep_fraction=0.5)
+    assert [c["scan"] for c in calls] == ["2,3"]
+    store["SNR"][:, :, 5:7] = 0.0                  # BB dead as well: nothing is solved again
+    calls.clear()
+    assert ops._retry_weak_antennas("X", {"caltable": str(main), "minsnr": 5.0}, [], meta, field="CAL",
+                                    callib=False, minsnr=3.0, keep_fraction=0.5) == []
+    assert calls == []
+    monkeypatch.setattr(CasaCalibrationOps, "_native_fringe_tables", set())   # a CASA table: every scan
+    ops._retry_weak_antennas("X", {"caltable": str(main), "minsnr": 5.0}, [], meta, field="CAL", callib=False,
+                             minsnr=3.0, keep_fraction=0.5)
+    assert [c["scan"] for c in calls] == ["1,2,3,4"]
+
+
 def test_fringe_retry_does_nothing_when_every_antenna_is_mostly_solved(tmp_path, monkeypatch):
     from vlbipy.models import ObsMetadata, Scan
     ops = _fringe_ops(monkeypatch)
