@@ -247,3 +247,22 @@ def test_shared_reads_give_every_reader_what_its_own_read_gives(ms, monkeypatch)
     assert shared.passes == 1 and shared.rows == nrows and blocks == -(-nrows // 37)
     for name in reads:
         _assert_same(alone[name], together[name])
+
+
+def test_the_layout_is_read_once_until_the_rows_change(ms, monkeypatch):
+    from vlbipy.solvers import msio
+    reads = []
+    real = msio._read_layout
+    monkeypatch.setattr(msio, "_read_layout", lambda *args: reads.append(1) or real(*args))
+    first = msio.read_layout(ms["path"])
+    again = msio.read_layout(ms["path"])
+    assert len(reads) == 1 and again["nrows"] == first["nrows"]
+    np.testing.assert_array_equal(again["start"], first["start"])
+    with pytest.raises(ValueError):
+        again["start"][0] = 5                                     # shared between callers: read-only
+    tb = casatools.table()
+    tb.open(str(ms["path"]), nomodify=False)
+    tb.addrows(3)
+    tb.close()
+    assert msio.read_layout(ms["path"])["nrows"] == first["nrows"] + 3
+    assert len(reads) == 2

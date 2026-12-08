@@ -669,8 +669,9 @@ def save_uvdistance(uvdata: dict, path: Union[str, Path]) -> Path:
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Not compressed: noisy floats hardly compress, and compressing the 3.5 M points of a GG087A target took 32 s.
     with open(path, "wb") as handle:                      # a file handle: numpy would otherwise append ".npz"
-        np.savez_compressed(handle, uvdist_mlambda=np.asarray(uvdata.get("uvdist_mlambda", []), dtype=float),
+        np.savez(handle, uvdist_mlambda=np.asarray(uvdata.get("uvdist_mlambda", []), dtype=float),
                             values=np.asarray(uvdata.get("values", []), dtype=complex),
                             polarizations=np.asarray(list(uvdata.get("polarizations") or []), dtype=str),
                             field=str(uvdata.get("field", "")), column=str(uvdata.get("column", "")),
@@ -952,18 +953,19 @@ def plot_baseline_corner(spectra: dict, plot_dir: Union[str, Path], project_code
         norm_kw = {"vmin": float(np.nanpercentile(finite, 2)),
                    "vmax": float(np.nanpercentile(finite, 98))}
 
-    # n-1 rows/columns: the diagonal (an antenna with itself) is never a baseline.
-    figure, axes = plt.subplots(n - 1, n - 1, figsize=(1.7 * (n - 1) + 2.0, 1.7 * (n - 1) + 1.5),
-                                squeeze=False, layout="constrained")
+    # n-1 rows/columns: the diagonal (an antenna with itself) is never a baseline. A fixed grid, in inches:
+    # constrained layout took 150 of the 230 s of a 29-antenna figure (784 panels), every panel being alike.
+    width, height = 1.7 * (n - 1) + 2.0, 1.7 * (n - 1) + 1.5
+    left, bottom, top, right = 0.45, 0.35, 0.8, 1.0
+    figure = plt.figure(figsize=(width, height))
+    grid = figure.add_gridspec(n - 1, n - 1, left=left / width, right=1 - right / width, bottom=bottom / height,
+                               top=1 - top / height, wspace=0.04, hspace=0.04)
     image = None
     for row in range(n - 1):
-        for column in range(n - 1):
-            axis = axes[row][column]
+        for column in range(row + 1):              # the upper triangle would be the conjugate duplicates
+            axis = figure.add_subplot(grid[row, column])
             axis.set_xticks([])
             axis.set_yticks([])
-            if column > row:                       # upper triangle = conjugate duplicate
-                axis.set_visible(False)
-                continue
             pair = (antennas[column], antennas[row + 1])
             values = baselines.get(pair)
             if values is None:
@@ -984,12 +986,15 @@ def plot_baseline_corner(spectra: dict, plot_dir: Union[str, Path], project_code
             if row == n - 2:
                 axis.set_xlabel(antennas[column], fontsize=8, fontweight="bold")
     if image is not None:
-        colorbar = figure.colorbar(image, ax=axes, fraction=0.03, pad=0.01)
+        span = 1 - (top + bottom) / height                 # the colour bar: the middle 60% of the grid's height
+        cax = figure.add_axes((1 - (right - 0.15) / width, bottom / height + 0.2 * span, 0.2 / width, 0.6 * span))
+        colorbar = figure.colorbar(image, cax=cax)
         colorbar.set_label(cbar_label, fontsize=9)
     stokes = "Stokes I" if spectra.get("stokes_i") else "parallel hands"
     figure.suptitle(f"{project_code} — {cbar_label} per baseline, time (vertical) vs frequency "
                     f"(horizontal)\n{spectra.get('field', '')}, {spectra.get('column', '')} data, "
-                    f"{stokes}; grey = no data", x=0.01, ha="left", fontsize=11, fontweight="bold")
+                    f"{stokes}; grey = no data", x=0.01, y=1 - 0.1 / height, ha="left", va="top", fontsize=11,
+                    fontweight="bold")
     suffix = f".{label}" if label else ""
     outfile = plot_dir / f"{project_code}{suffix}.corner.{quantity}.png"
     figure.savefig(outfile, dpi=dpi)

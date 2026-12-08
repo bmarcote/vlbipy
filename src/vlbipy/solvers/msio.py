@@ -29,6 +29,7 @@ import functools
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -275,8 +276,30 @@ def read_setup(ms, *, engine: Optional[str] = None) -> dict:
             "ncorr": int(np.asarray(columns["POLARIZATION.NUM_CORR"]).reshape(-1)[0])}
 
 
+#: :func:`read_layout` results of this process, by measurement set: ``{ms: (stamp, layout)}``.
+_LAYOUTS: dict = {}
+_LAYOUTS_LOCK = threading.Lock()
+
+
+def _layout_stamp(parts: list[str]) -> Optional[tuple]:
+    """What changes when the rows or the columns of ``parts`` do: each part's ``table.dat`` (its row count and
+    column descriptions live there; writing DATA or FLAG leaves it alone). None when one cannot be read."""
+    stamp = []
+    for part in parts:
+        try:
+            info = os.stat(Path(part) / "table.dat")
+        except OSError:
+            return None
+        stamp.append((part, info.st_mtime_ns, info.st_size, info.st_ino))
+    return tuple(stamp)
+
+
 def read_layout(ms, *, engine: Optional[str] = None) -> dict:
     """Index the main table: one entry per run of consecutive rows sharing part, field, scan and DDID.
+
+    Kept for the process until a part's rows or columns change (:func:`_layout_stamp`): reading it means
+    reading four columns of every row (45-90 s for the 72.5 M rows of GG087A), which every plot of a set and
+    every solve did again. The arrays returned are read-only.
 
     Returns
     -------
@@ -286,6 +309,24 @@ def read_layout(ms, *, engine: Optional[str] = None) -> dict:
         ``t_max`` [MJD s]. ``nrows`` is the total row count.
     """
     parts = ms_parts(ms)
+    stamp = _layout_stamp(parts)
+    key = str(Path(ms).resolve())
+    with _LAYOUTS_LOCK:
+        cached = _LAYOUTS.get(key)
+    if stamp is not None and cached is not None and cached[0] == stamp:
+        return dict(cached[1], parts=list(cached[1]["parts"]), columns=list(cached[1]["columns"]))
+    layout = _read_layout(parts, engine)
+    for value in layout.values():
+        if isinstance(value, np.ndarray):
+            value.flags.writeable = False
+    if stamp is not None:
+        with _LAYOUTS_LOCK:
+            _LAYOUTS[key] = (stamp, layout)
+    return dict(layout, parts=list(layout["parts"]), columns=list(layout["columns"]))
+
+
+def _read_layout(parts: list[str], engine: Optional[str]) -> dict:
+    """:func:`read_layout`, read from the tables."""
     runs = {name: [] for name in ("part", "start", "nrow", "field", "scan", "ddid", "t_min", "t_max")}
     columns: list[str] = []
     total = 0
