@@ -89,6 +89,8 @@ class _Machine:
         monkeypatch.setattr(workers, "available_memory", lambda hard=False: self.free)
         monkeypatch.setattr(workers, "process_rss", lambda pid: self.rss.get(pid, 0))
         monkeypatch.setattr(workers, "_signal_tree", lambda pid, pause: self.signals.append((pid, pause)) or True)
+        self.pressure = 0.0
+        monkeypatch.setattr(workers, "memory_pressure", lambda: self.pressure)
         monkeypatch.setenv("VLBIPY_MEMORY_RESERVE", "4G")
 
 
@@ -147,6 +149,45 @@ def test_below_half_the_reserve_the_largest_job_is_stopped(monkeypatch):
     machine.free = GB
     scheduler._check()
     assert stopped == ["b"] and "b" in scheduler.stopped
+
+
+def test_a_long_stall_on_memory_stops_the_largest_job(monkeypatch):
+    """Swapping at the limit keeps ~1 GB free, above the stop line: the stall itself must stop a job."""
+    machine = _Machine(monkeypatch, free=20 * GB)
+    stopped = []
+    scheduler = workers.MemoryScheduler()
+    scheduler.close()
+    for key, pid in (("a", 101), ("b", 102)):
+        scheduler.admit(key, "pkg:job", pid=pid, stop=lambda key=key: stopped.append(key))
+    machine.rss.update({101: GB, 102: 3 * GB})
+    machine.free, machine.pressure = 3 * GB, 75.0                       # above half the 4 GB reserve
+    clock = [1000.0]
+    monkeypatch.setattr(workers.time, "monotonic", lambda: clock[0])
+    scheduler._check()
+    assert stopped == []                                                 # a short stall is let be
+    clock[0] += workers.GUARD_PRESSURE_FOR
+    scheduler._check()
+    assert stopped == ["b"] and "stalled on memory" in scheduler.stopped["b"]
+    scheduler._check()
+    assert stopped == ["b"]                                              # the next one only after as long again
+
+
+def test_no_job_starts_while_the_work_stalls_on_memory(monkeypatch):
+    machine = _Machine(monkeypatch, free=64 * GB)
+    machine.pressure = 60.0
+    scheduler = workers.MemoryScheduler()                               # open: a closed one admits everything
+    scheduler.admit("a", "pkg:job", pid=101, stop=lambda: None)         # the first job always starts
+    import threading
+    admitted = threading.Event()
+    thread = threading.Thread(target=lambda: (scheduler.admit("b", "pkg:job", pid=102, stop=lambda: None),
+                                              admitted.set()), daemon=True)
+    thread.start()
+    assert not admitted.wait(1.5)
+    machine.pressure = 0.0
+    try:
+        assert admitted.wait(5)
+    finally:
+        scheduler.close()
 
 
 def test_another_vlbipy_stops_its_own_job_first(monkeypatch):
@@ -387,3 +428,63 @@ def test_a_job_paused_too_long_is_resumed(monkeypatch):
     scheduler._check()
     assert "b" not in scheduler.paused or scheduler.running["b"]["paused_at"] > 0
     assert (102, False) in machine.signals
+
+
+def test_a_paused_job_is_not_resumed_while_the_work_stalls_on_memory(monkeypatch):
+    machine = _Machine(monkeypatch, free=20 * GB)
+    scheduler = _scheduler_with_two_jobs(machine)
+    machine.rss.update({101: GB // 2, 102: 3 * GB})
+    machine.free = 3 * GB
+    scheduler._check()
+    assert scheduler.paused == ["b"]
+    monkeypatch.setattr(workers, "GUARD_PAUSE_MAX", 0.0)
+    machine.pressure = 60.0                                              # swapping: it would only swap more
+    scheduler._check()
+    assert scheduler.paused == ["b"]
+    machine.pressure = 0.0
+    scheduler._check()
+    assert scheduler.paused == []
+
+
+def test_worker_jobs_are_planned_from_the_jobs_of_their_step():
+    """One function, two steps of very different sizes: the small one must not set the plan of the large one."""
+    scheduler = workers.MemoryScheduler()
+    scheduler.close()
+    function = "pkg:solve_job"
+    for step, growth in (("fringefit", GB), ("fringefit", GB), ("scan_snr", 4 * GB)):
+        scheduler.running["k"] = {"function": function, "step": step, "together": 1}
+        scheduler._learn(scheduler.running.pop("k"), growth)
+    assert scheduler.expected(function, step="fringefit") == int(workers.GUARD_MARGIN * GB)
+    assert scheduler.expected(function, step="scan_snr") == int(workers.GUARD_MARGIN * 4 * GB)
+    # A step never seen yet is planned at no less than a job never measured.
+    assert scheduler.expected(function, step="other") >= scheduler.default
+
+
+def test_a_job_outgrowing_the_plan_raises_it_for_the_jobs_still_to_start(monkeypatch):
+    machine = _Machine(monkeypatch, free=64 * GB)
+    scheduler = workers.MemoryScheduler()
+    scheduler.close()
+    scheduler.learnt["pkg:job@scan_snr"] = GB
+    scheduler.admit("a", "pkg:job", pid=101, stop=lambda: None, step="scan_snr")
+    assert scheduler.running["a"]["expected"] == int(workers.GUARD_MARGIN * GB)
+    machine.rss[101] = 5 * GB
+    scheduler._check()
+    assert scheduler.expected("pkg:job", step="scan_snr") == int(workers.GUARD_MARGIN * 5 * GB)
+
+
+def test_a_pool_job_is_planned_under_the_step_that_started_it(monkeypatch):
+    from vlbipy.logging_utils import warnings as run_warnings
+    seen = []
+    real = workers.MemoryScheduler.admit
+
+    def admit(self, key, function, **kwargs):
+        seen.append(kwargs.get("step"))
+        return real(self, key, function, **kwargs)
+
+    monkeypatch.setattr(workers.MemoryScheduler, "admit", admit)
+    run_warnings.step = "scan_snr"
+    try:
+        workers.run_jobs("os.path:basename", [{"p": "/a/b"}, {"p": "/c/d"}], workers=2)
+    finally:
+        run_warnings.step = ""
+    assert seen and set(seen) == {"scan_snr"}

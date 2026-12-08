@@ -22,6 +22,9 @@ def _private_memory_ledger(tmp_path_factory, monkeypatch):
     runtime = tmp_path_factory.mktemp("runtime")
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
     memory_ledger._reset_for_tests()
+    # Nor do the stalls of this machine's cgroup (a run swapping at its limit) hold a test's jobs back.
+    from vlbipy.solvers import workers
+    monkeypatch.setattr(workers, "memory_pressure", lambda: None)
     yield
 
 

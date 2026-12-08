@@ -106,6 +106,11 @@ def run_epochs(observations: list, *, force: bool = False, failed: dict | None =
     limit = usable_cpus() if str(setting).lower() in ("auto", "0", "") else max(1, int(setting))
     fraction = float(cfg.get("epoch_memory_fraction", 0.6))
     pending = sorted(observations, key=epoch_memory, reverse=True)
+    # The epochs run in processes of their own, each with its own workers: this process's idle workers and the
+    # heap its calibration freed would otherwise stay held for the whole of them.
+    from .solvers.workers import close_pool, release_freed_memory
+    close_pool()
+    release_freed_memory()
     images, failures = {}, []
     with tempfile.TemporaryDirectory(prefix="vlbipy_epochs_") as scratch:
         while pending:

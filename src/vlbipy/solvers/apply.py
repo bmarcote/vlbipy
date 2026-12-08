@@ -214,6 +214,29 @@ def _match_param_grid(column, param_shape, name, path) -> np.ndarray:
 _TABLE_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
 #: How many tables :data:`_TABLE_CACHE` keeps (a chain holds about a dozen).
 TABLE_CACHE_SIZE = 32
+#: And how many bytes, with the row indices built on them: the TEC, autolevel and Tsys tables of a GG087A epoch
+#: take 0.2-0.4 GB each, and a campaign process keeps the tables of all its epochs (32 of them could be 4 GB).
+TABLE_CACHE_BYTES = 3 << 30
+
+
+def table_nbytes(table) -> int:
+    """Bytes of the arrays of a table, its row indices included (shared arrays are counted once)."""
+    seen, total, stack = set(), 0, [vars(table)]
+    while stack:
+        item = stack.pop()
+        for value in (item.values() if isinstance(item, dict) else item):
+            if isinstance(value, np.ndarray):
+                if id(value) not in seen:
+                    seen.add(id(value))
+                    total += value.nbytes
+            elif isinstance(value, (dict, list, tuple)):
+                stack.append(value)
+    return total
+
+
+def cache_nbytes(tables) -> int:
+    """Bytes held by the tables of a cache (:func:`table_nbytes` each)."""
+    return sum(table_nbytes(table) for table in tables if hasattr(table, "__dict__"))
 
 
 def _signature(path: Path) -> tuple:
@@ -240,7 +263,8 @@ def load_caltable(path) -> CalTableData:
     table = _read_caltable(path)
     _TABLE_CACHE[key] = (signature, table)
     _TABLE_CACHE.move_to_end(key)
-    while len(_TABLE_CACHE) > TABLE_CACHE_SIZE:
+    while len(_TABLE_CACHE) > TABLE_CACHE_SIZE or (
+            len(_TABLE_CACHE) > 1 and cache_nbytes(t for _, t in _TABLE_CACHE.values()) > TABLE_CACHE_BYTES):
         _TABLE_CACHE.popitem(last=False)
     return copy.copy(table)
 

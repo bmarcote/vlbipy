@@ -424,3 +424,29 @@ def test_flagdata_falls_back_to_casa_for_what_it_cannot_do_natively(ms, monkeypa
     assert calls == []
     tasks.flagdata(vis=str(ms), mode="tfcrop", datacolumn="data", flagbackup=False)
     assert calls and calls[0]["mode"] == "tfcrop"
+
+
+def test_the_row_index_picks_the_rows_of_a_pass_over_every_row():
+    from vlbipy.solvers.flagdata import _RowIndex, _base_rows
+    rng = np.random.default_rng(3)
+    nrows, nant = 5000, 6
+    ant1 = rng.integers(0, nant, nrows)
+    ant2 = np.where(rng.random(nrows) < 0.1, ant1, rng.integers(0, nant, nrows))
+    meta = {"ant1": ant1, "ant2": ant2, "time": np.round(rng.uniform(0, 100, nrows), 1),
+            "ddid": rng.integers(0, 4, nrows), "field": rng.integers(0, 3, nrows), "scan": rng.integers(1, 9, nrows)}
+    ddid_to_spw = np.array([0, 1, 2, 3])
+    index = _RowIndex(meta)
+    for _ in range(400):
+        antennas = sorted(rng.choice(nant, rng.integers(1, 3), replace=False).tolist()) if rng.random() < 0.3 else None
+        baselines = ([tuple(sorted(rng.choice(nant, 2, replace=False).tolist()))] if rng.random() < 0.5 else None)
+        start = rng.uniform(0, 100)
+        selection = {"unflag": False, "antennas": antennas, "baselines": baselines,
+                     "autocorr": antennas is None and baselines is None and rng.random() < 0.2,
+                     "times": [(start, start + rng.uniform(0, 20)), (50.0, 50.0)] if rng.random() < 0.5 else None,
+                     "fields": [int(rng.integers(0, 3))] if rng.random() < 0.3 else None,
+                     "scans": sorted(set(rng.integers(1, 10, 2).tolist())) if rng.random() < 0.6 else None,
+                     "spw": {1: np.ones(4, bool)} if rng.random() < 0.3 else None, "corr": None, "quack": None}
+        expected = np.flatnonzero(_base_rows(selection, meta, ddid_to_spw))
+        found = index.rows(selection, ddid_to_spw)
+        if found is not None:
+            np.testing.assert_array_equal(found, expected)

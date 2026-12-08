@@ -374,42 +374,80 @@ def _base_rows(selection: dict, meta: dict, ddid_to_spw: np.ndarray) -> np.ndarr
     return rows
 
 
-class _ScanBaselineIndex:
-    """Rows of a part grouped by (scan, baseline), built on first use: the distribution flagging writes tens of
-    thousands of commands of one scan and one baseline each, which a full-part scan per command makes take hours."""
+class _RowIndex:
+    """Rows of a part grouped by (scan, baseline), by scan and by time, each built on first use.
+
+    A flag file holds thousands of commands (the distribution flagging tens of thousands), each touching a few rows
+    of a part of millions; a pass over every row per command makes applying them take hours. The index hands back a
+    small superset of a selection's rows, which :func:`_base_rows` then filters exactly.
+    """
+
+    _KEY = 100_000
 
     def __init__(self, meta: dict):
         self._meta = meta
-        self._order = self._starts = self._keys = None
+        self._nant = int(max(meta["ant1"].max(), meta["ant2"].max())) + 1 if meta["ant1"].size else 0
+        self._by_baseline = self._by_scan = self._by_time = None
 
     @staticmethod
-    def applies(selection: dict) -> bool:
-        return (selection["scans"] is not None and bool(selection["baselines"]) and not selection["antennas"]
-                and not selection["autocorr"] and selection["fields"] is None and selection["times"] is None
-                and selection["quack"] is None)
+    def _groups(keys: np.ndarray) -> tuple:
+        order = np.argsort(keys, kind="stable")
+        unique, starts = np.unique(keys[order], return_index=True)
+        return order, unique, np.append(starts, keys.size)
 
-    def rows(self, selection: dict, ddid_to_spw: np.ndarray) -> np.ndarray:
-        """Sorted row indices of a selection for which :meth:`applies` holds (same rows as :func:`_base_rows`)."""
-        meta = self._meta
-        if self._order is None:
-            ant1, ant2 = meta["ant1"], meta["ant2"]
-            keys = (meta["scan"] * 100_000 + np.minimum(ant1, ant2)) * 100_000 + np.maximum(ant1, ant2)
-            keys[ant1 == ant2] = -1                          # autocorrelations are never in a baseline selection
-            self._order = np.argsort(keys, kind="stable")
-            self._keys, self._starts = np.unique(keys[self._order], return_index=True)
-            self._starts = np.append(self._starts, keys.size)
-        wanted = np.array(sorted({(scan * 100_000 + min(a, b)) * 100_000 + max(a, b)
-                                  for scan in selection["scans"] for a, b in selection["baselines"]}), dtype=np.int64)
-        slot = np.searchsorted(self._keys, wanted)
-        found = slot < self._keys.size
-        found[found] = self._keys[slot[found]] == wanted[found]
-        if not found.any():
+    @staticmethod
+    def _take(groups: tuple, wanted) -> np.ndarray:
+        order, unique, starts = groups
+        wanted = np.unique(np.asarray(wanted, dtype=np.int64))
+        slot = np.searchsorted(unique, wanted)
+        found = slot < unique.size
+        found[found] = unique[slot[found]] == wanted[found]
+        slots = slot[found]
+        if not slots.size:
             return np.zeros(0, dtype=np.int64)
-        rows = np.sort(np.concatenate([self._order[self._starts[i]:self._starts[i + 1]] for i in slot[found]]))
-        if selection["spw"] is not None:
-            allowed = [ddid for ddid, spw in enumerate(ddid_to_spw) if int(spw) in selection["spw"]]
-            rows = rows[np.isin(meta["ddid"][rows], allowed)]
-        return rows
+        return np.concatenate([order[starts[i]:starts[i + 1]] for i in slots])
+
+    def candidates(self, selection: dict) -> Optional[np.ndarray]:
+        """Sorted superset of the rows of ``selection``, or None when only a pass over every row will do."""
+        meta, key = self._meta, self._KEY
+        if selection["quack"] is not None:
+            return None
+        if selection["scans"] is not None:
+            if selection["autocorr"] or not (selection["antennas"] or selection["baselines"]):
+                if self._by_scan is None:
+                    self._by_scan = self._groups(meta["scan"])
+                rows = self._take(self._by_scan, selection["scans"])
+            else:
+                pairs = {(min(a, b), max(a, b)) for a, b in selection["baselines"] or ()}
+                for a in selection["antennas"] or ():
+                    pairs.update((min(a, b), max(a, b)) for b in range(self._nant) if b != a)
+                if self._by_baseline is None:
+                    ant1, ant2 = meta["ant1"], meta["ant2"]
+                    self._by_baseline = self._groups((meta["scan"] * key + np.minimum(ant1, ant2)) * key
+                                                     + np.maximum(ant1, ant2))
+                rows = self._take(self._by_baseline, [(scan * key + a) * key + b
+                                                      for scan in selection["scans"] for a, b in pairs])
+        elif selection["times"] is not None:
+            if self._by_time is None:
+                order = np.argsort(meta["time"], kind="stable")
+                self._by_time = (order, meta["time"][order])
+            order, times = self._by_time
+            ranges = np.asarray(selection["times"], dtype=np.float64).reshape(-1, 2)
+            low = np.searchsorted(times, ranges[:, 0], side="left")
+            high = np.searchsorted(times, ranges[:, 1], side="right")
+            pieces = [order[a:b] for a, b in zip(low, high) if b > a]
+            rows = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.int64)
+        else:
+            return None
+        return np.unique(rows)
+
+    def rows(self, selection: dict, ddid_to_spw: np.ndarray) -> Optional[np.ndarray]:
+        """Sorted row indices of a selection (the rows of :func:`_base_rows`), or None if the index cannot help."""
+        found = self.candidates(selection)
+        if found is None or not found.size:
+            return found
+        subset = {name: column[found] for name, column in self._meta.items()}
+        return found[_base_rows(selection, subset, ddid_to_spw)]
 
 
 def _quack_keys(meta: dict, rows: np.ndarray) -> np.ndarray:
@@ -471,13 +509,22 @@ def flag_part_job(*, path: str, selections: list[dict], setup: dict, engine: str
         # a-priori flag file holds thousands of commands, each touching a few rows of a part of millions.
         steps = []
         index_type = np.int32 if nrows < np.iinfo(np.int32).max else np.int64
-        index = _ScanBaselineIndex(meta)
+        index = _RowIndex(meta)
+        masks: dict = {}
+
+        def cell_mask(selection):
+            spw = selection["spw"]
+            key = (None if spw is None else tuple((k, v.tobytes()) for k, v in sorted(spw.items())),
+                   None if selection["corr"] is None else selection["corr"].tobytes())
+            if key not in masks:           # shared: thousands of commands select the same subbands and correlations
+                masks[key] = _cell_mask(selection, ddid_to_spw, nchan, ncorr)
+            return masks[key]
+
         for selection in selections:
-            if index.applies(selection):
-                found = index.rows(selection, ddid_to_spw)
+            found = index.rows(selection, ddid_to_spw)
+            if found is not None:
                 if found.size:
-                    steps.append((selection["unflag"], found.astype(index_type),
-                                  _cell_mask(selection, ddid_to_spw, nchan, ncorr)))
+                    steps.append((selection["unflag"], found.astype(index_type), cell_mask(selection)))
                 continue
             rows = _base_rows(selection, meta, ddid_to_spw)
             if selection["quack"] is not None:
@@ -487,23 +534,27 @@ def flag_part_job(*, path: str, selections: list[dict], setup: dict, engine: str
                 first = np.array([starts.get(int(k), np.inf) for k in keys]) if keys.size else np.zeros(0)
                 rows[candidates] = meta["time"][candidates] <= first + selection["quack"]
             if rows.any():
-                steps.append((selection["unflag"], np.flatnonzero(rows).astype(index_type),
-                              _cell_mask(selection, ddid_to_spw, nchan, ncorr)))
+                steps.append((selection["unflag"], np.flatnonzero(rows).astype(index_type), cell_mask(selection)))
         if not steps:
             return stats
         touched = np.zeros(nrows, dtype=bool)
         for _, rows, _ in steps:
             touched[rows] = True
         stats["rows_touched"] = int(touched.sum())
+        first = np.array([rows[0] for _, rows, _ in steps])
+        last = np.array([rows[-1] for _, rows, _ in steps])
         for start in range(0, nrows, chunk_rows):
             stop = min(nrows, start + chunk_rows)
             if not touched[start:stop].any():
                 continue
+            # Only the steps with rows in this chunk, in their order: a scan's commands touch a few chunks only.
+            active = np.flatnonzero((first < stop) & (last >= start))
             flag = np.asarray(handle.getcol("FLAG", start, stop - start), dtype=bool)
             before = flag.copy()
             row_flag = row_before = None
             ddid = meta["ddid"][start:stop]
-            for unflag, rows, cells in steps:
+            for step in active:
+                unflag, rows, cells = steps[step]
                 local = rows[np.searchsorted(rows, start):np.searchsorted(rows, stop)] - start
                 if not local.size:
                     continue

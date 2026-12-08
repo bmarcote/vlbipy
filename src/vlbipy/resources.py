@@ -144,6 +144,28 @@ def cgroup_memory_room(hard: bool = False) -> Optional[int]:
     return room
 
 
+def memory_pressure() -> Optional[float]:
+    """Percentage of the last 10 s in which all tasks of this process's cgroup (or of one above it) were stalled
+    waiting for memory: Linux PSI ``full avg10``, the highest of them. None without PSI (macOS, old kernels).
+
+    Near a cgroup's limit the kernel keeps some memory free by swapping, so free memory alone does not show that
+    the work has stopped: a GG087B fringe fit sat at 0.9-1.2 GB free, never below the guard's stop line, while
+    its scope was stalled three quarters of the time."""
+    worst = None
+    for directory in _cgroup_dirs("memory"):
+        text = _read(directory / "memory.pressure")
+        for line in (text or "").splitlines():
+            if line.startswith("full "):
+                for field in line.split()[1:]:
+                    name, _, value = field.partition("=")
+                    if name == "avg10":
+                        try:
+                            worst = max(worst or 0.0, float(value))
+                        except ValueError:
+                            pass
+    return worst
+
+
 def cgroup_cpu_limit() -> Optional[float]:
     """CPUs' worth of time this process's cgroups allow (quota / period, the tightest of them), or None."""
     limit = None

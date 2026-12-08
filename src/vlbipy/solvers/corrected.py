@@ -257,10 +257,10 @@ def view(ms, column: str = "CORRECTED_DATA", field_ids=None, *, setup: Optional[
         stale = {f: chain for f, chain in stale.items() if f in wanted}
     if not stale:
         return None
-    from .apply import normalise_entries
+    from .apply import TABLE_CACHE_BYTES, cache_nbytes, normalise_entries
     from .msio import read_setup
     setup = setup or read_setup(ms)
-    if len(_FROZEN_CACHE) > 32:
+    if len(_FROZEN_CACHE) > 32 or cache_nbytes(_FROZEN_CACHE.values()) > TABLE_CACHE_BYTES:
         _FROZEN_CACHE.clear()
     entries = {f: normalise_entries(frozen_entries(ms, chain), calwt=True, cache=_FROZEN_CACHE,
                                     field_dirs=setup["field_dirs"], target_field=f)

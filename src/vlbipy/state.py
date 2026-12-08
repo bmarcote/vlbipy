@@ -173,6 +173,8 @@ class StepState:
         self._admitted = None
         scheduler = self._scheduler()
         if scheduler is not None:
+            from .solvers.workers import release_freed_memory
+            release_freed_memory()       # before the release: the next steps are admitted against what is left
             scheduler.release(key)
             scheduler.save(self.work_dir / MEMORY_FILENAME)
 

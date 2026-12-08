@@ -54,7 +54,8 @@ from typing import Optional
 import numpy as np
 
 from ..logging_utils import get_logger
-from ..resources import available_memory, memory_limit, memory_reserve, parse_size, process_rss, usable_cpus
+from ..resources import (available_memory, memory_limit, memory_pressure, memory_reserve, parse_size,
+                         process_rss, usable_cpus)
 
 logger = get_logger()
 
@@ -313,7 +314,27 @@ GUARD_PAUSE_MAX = 60.0
 #: A job waiting for memory this long (seconds) has its worker restarted if it holds memory from earlier jobs
 #: (:meth:`WorkerPool._shed`): a restart costs about a second, so brief waits are left alone.
 GUARD_SHED_AFTER = 10.0
+#: Memory stall (PSI ``full avg10``, percent; :func:`vlbipy.resources.memory_pressure`) above which no new job
+#: starts, and above which, held for :data:`GUARD_PRESSURE_FOR` seconds, the guard stops the job that grew most
+#: (it runs again once memory allows), as when memory runs out.
+GUARD_PRESSURE_ADMIT = 20.0
+GUARD_PRESSURE_STOP = 50.0
+GUARD_PRESSURE_FOR = 20.0
 RECYCLE_INTERVAL = 2.0
+
+
+def _estimate_key(function: str, step: str = "") -> str:
+    """What the memory of ``function`` jobs started by pipeline ``step`` is learnt under (``function@step``)."""
+    return f"{function}@{step}" if step else function
+
+
+def _current_step() -> str:
+    """The pipeline step running in this thread ("" outside one)."""
+    from ..logging_utils import warnings
+    try:
+        return warnings.step
+    except Exception:  # noqa: BLE001 - only an estimate depends on it
+        return ""
 
 
 def _quantile(values) -> float:
@@ -399,20 +420,30 @@ class MemoryScheduler:
         self._closed = False
         self._waiting_logged = 0.0
         self._short_since: Optional[float] = None
+        self._stalled_since: Optional[float] = None
         self._pools: "weakref.WeakSet" = weakref.WeakSet()
         self._recycled = 0.0
         self._thread = threading.Thread(target=self._watch, name="vlbipy-memory-scheduler", daemon=True)
         self._thread.start()
 
     # -- planning --
-    def expected(self, function: str, size_gb: Optional[float] = None, kind: str = "job") -> int:
+    def expected(self, function: str, size_gb: Optional[float] = None, kind: str = "job", step: str = "") -> int:
         """Bytes a job of ``function`` (a step, with ``kind="step"``, of a ``size_gb`` GB measurement set) is
         planned to take: per GB of data when that was learnt and the size is known (a larger epoch takes more),
-        else the most it was seen to take, with :data:`GUARD_MARGIN`."""
+        else the most it was seen to take, with :data:`GUARD_MARGIN`.
+
+        A worker job started by pipeline ``step`` is planned from the jobs of that step: one function serves
+        steps of very different sizes (a GG087A fringe-fit scan job took 1.2 GB in the MBD fits and 4-5 GB in
+        ``scan_snr``, and 16 of them planned at 1.2 GB swapped the machine). Never seen in that step, it is
+        planned at no less than :attr:`default`."""
         if size_gb and function in self.per_gb:
             return int(GUARD_MARGIN * self.per_gb[function] * size_gb)
+        keyed = _estimate_key(function, step)
+        if keyed in self.learnt:
+            return int(GUARD_MARGIN * self.learnt[keyed])
         if function in self.learnt:
-            return int(GUARD_MARGIN * self.learnt[function])
+            planned = int(GUARD_MARGIN * self.learnt[function])
+            return max(planned, self.default) if keyed != function and kind == "job" else planned
         return self.default if kind == "job" else worker_memory()
 
     def _remaining(self, job: dict) -> int:
@@ -452,21 +483,25 @@ class MemoryScheduler:
 
     # -- jobs and steps --
     def admit(self, key, function: str, *, pid: Optional[int] = None, kind: str = "job",
-              size_gb: Optional[float] = None, stop=None, label: str = "", on_wait=None) -> None:
+              size_gb: Optional[float] = None, stop=None, label: str = "", on_wait=None, step: str = "") -> None:
         """Wait until a job of ``function`` (``kind`` "job": a worker process ``pid`` that ``stop()`` kills; "step":
         a pipeline step of this process) fits in memory, then account it under ``key``.
 
         ``pid`` may be a callable, read once the job is admitted. ``on_wait()``, when given, is called (without the
         scheduler's lock) each time the job has to wait: a pool uses it to restart the worker the job will run in
-        when that worker holds memory from earlier jobs, which an idle-worker recycle cannot reach."""
-        expected = self.expected(function, size_gb, kind)
+        when that worker holds memory from earlier jobs, which an idle-worker recycle cannot reach. ``step``:
+        the pipeline step that started a worker job, whose jobs it is planned from (:meth:`expected`)."""
         waiting_since = time.monotonic()
         with self._cond:
+            expected = self.expected(function, size_gb, kind, step)
             while not self._closed and any(job["kind"] == kind for job in self.running.values()):
+                # Planned anew each time: a running job of the same kind may have outgrown the estimate meanwhile.
+                expected = self.expected(function, size_gb, kind, step)
                 free = available_memory()
                 if free is None:
                     break
-                if free - self.reserve >= expected + self._still_to_grow() + self._others():
+                if free - self.reserve >= expected + self._still_to_grow() + self._others() and \
+                        (memory_pressure() or 0.0) < GUARD_PRESSURE_ADMIT:
                     break
                 # Memory short: idle workers give back what they hold before anything waits for long.
                 self._cond.release()
@@ -494,7 +529,8 @@ class MemoryScheduler:
             baseline = process_rss(pid)
             self.running[key] = {"function": function, "pid": pid, "kind": kind, "size_gb": size_gb,
                                  "stop": stop, "expected": expected, "baseline": baseline or 0,
-                                 "measured": baseline is not None, "growth": 0, "rate": 0, "together": 1}
+                                 "measured": baseline is not None, "growth": 0, "rate": 0, "together": 1,
+                                 "step": step}
             if kind == "step":
                 # Steps share one process: its growth is theirs together, so each learns its share.
                 steps = [job for job in self.running.values() if job["kind"] == "step"]
@@ -522,6 +558,9 @@ class MemoryScheduler:
         function = job["function"]
         growth = growth / job.get("together", 1)
         self.learnt[function] = int(_add_sample(self.samples, function, growth))
+        keyed = _estimate_key(function, job.get("step", ""))
+        if keyed != function:
+            self.learnt[keyed] = int(_add_sample(self.samples, keyed, growth))
         if job.get("size_gb"):
             self.per_gb[function] = _add_sample(self.per_gb_samples, function, growth / job["size_gb"])
 
@@ -605,6 +644,11 @@ class MemoryScheduler:
                 # A job outgrowing its plan is planned anew, so what it may still take keeps others waiting.
                 if job["measured"] and job["growth"] > job["expected"]:
                     job["expected"] = int(GUARD_MARGIN * job["growth"])
+                # ... and so is every job of its kind not started yet, before its own estimate is learnt.
+                if job["measured"] and job["kind"] == "job" and job.get("together", 1) == 1:
+                    keyed = _estimate_key(job["function"], job.get("step", ""))
+                    if job["growth"] > self.learnt.get(keyed, 0):
+                        self.learnt[keyed] = job["growth"]
             soft, free = available_memory(), _hard_available()
             if free is None:
                 return
@@ -616,6 +660,14 @@ class MemoryScheduler:
                 self._short_since = None
             else:
                 victim = self._victim(free)
+            pressure = memory_pressure()
+            if pressure is None or pressure < GUARD_PRESSURE_STOP:
+                self._stalled_since = None
+            elif self._stalled_since is None:
+                self._stalled_since = time.monotonic()
+            elif victim is None and time.monotonic() - self._stalled_since >= GUARD_PRESSURE_FOR:
+                victim = self._victim(free, pressure=pressure)
+                self._stalled_since = time.monotonic()      # the next stop only if the stall goes on as long again
         if short or self.paused:
             self._recycle_idle()
         self._publish()
@@ -652,7 +704,9 @@ class MemoryScheduler:
             self.paused.pop(0)
             return
         nothing_else = not self._workers(paused=False)
-        overdue = time.monotonic() - job.get("paused_at", 0.0) > GUARD_PAUSE_MAX and free >= self.reserve / 2
+        # Not while the work stalls on memory: a job resumed then only swaps (and is stopped by the stall guard).
+        overdue = time.monotonic() - job.get("paused_at", 0.0) > GUARD_PAUSE_MAX and free >= self.reserve / 2 \
+            and (memory_pressure() or 0.0) < GUARD_PRESSURE_ADMIT
         if nothing_else or overdue or free - self.reserve >= self._remaining(job) + self._still_to_grow(exclude=key) \
                 + self._others():
             if _signal_tree(job["pid"], pause=False) or nothing_else:
@@ -660,8 +714,9 @@ class MemoryScheduler:
                 logger.info("memory scheduler: resumed the paused {} job", _job_desc(job["function"]))
                 self._cond.notify_all()
 
-    def _victim(self, free: int):
-        """Below half the reserve: stop the job that grew most (paused ones included); returns (function, reason)."""
+    def _victim(self, free: int, pressure: Optional[float] = None):
+        """Below half the reserve, or stalled on memory (``pressure``, percent): stop the job that grew most (paused
+        ones included); returns (function, reason)."""
         candidates = [key for key in self._workers() if key not in self.stopped]
         if not candidates:
             return None
@@ -679,8 +734,11 @@ class MemoryScheduler:
                 pass
         elsewhere = (" (the memory went to another process: the pipeline itself, another job's children or "
                      "another program)" if job["growth"] < GUARD_SMALL_GROWTH else "")
-        reason = (f"stopped by the vlbipy memory guard: {free / 2**30:.1f} GB of memory left (less than half "
-                  f"of the {self.reserve / 2**30:.1f} GB kept free for the machine) while this job had grown "
+        situation = (f"{free / 2**30:.1f} GB of memory left (less than half of the {self.reserve / 2**30:.1f} GB "
+                     f"kept free for the machine)" if pressure is None else
+                     f"the work stalled on memory {pressure:.0f}% of the time for {GUARD_PRESSURE_FOR:.0f} s "
+                     f"(swapping at the memory limit)")
+        reason = (f"stopped by the vlbipy memory guard: {situation} while this job had grown "
                   f"by {job['growth'] / 2**30:.1f} GB{elsewhere}; it runs again once memory allows, else "
                   f"resume the run (the step re-runs) or set {WORKERS_ENV} lower")
         self.stopped[key] = reason
@@ -823,7 +881,7 @@ class WorkerPool:
         """Threads each of ``together`` jobs running at once may use for its array work (its share of the cores)."""
         return max(1, _cpus() // max(1, min(int(together), self.size)))
 
-    def _run(self, job: tuple, digests: Optional[dict] = None, threads: int = 1) -> object:
+    def _run(self, job: tuple, digests: Optional[dict] = None, threads: int = 1, step: str = "") -> object:
         """Send one job to an idle worker and return its result (raises :class:`WorkerError` on failure).
 
         ``digests`` caches shared-object digests by object id for one call (:meth:`run` or :meth:`map`): two
@@ -832,7 +890,7 @@ class WorkerPool:
         """
         for attempt in range(GUARD_RETRIES + 1):
             try:
-                return self._run_once(job, digests, threads)
+                return self._run_once(job, digests, threads, step)
             except WorkerStoppedError as exc:
                 if attempt == GUARD_RETRIES or self.closed:
                     raise
@@ -843,7 +901,7 @@ class WorkerPool:
                 _wait_for_memory()
         raise AssertionError("unreachable")
 
-    def _run_once(self, job: tuple, digests: Optional[dict], threads: int) -> object:
+    def _run_once(self, job: tuple, digests: Optional[dict], threads: int, step: str = "") -> object:
         """One attempt of :meth:`_run`."""
         index = self._idle.get()
         if self.closed:
@@ -854,7 +912,7 @@ class WorkerPool:
             try:
                 self.guard.admit(key, job[0], pid=lambda: self._processes[index].pid,
                                  stop=functools.partial(self._stop_worker, index),
-                                 on_wait=functools.partial(self._shed, index))
+                                 on_wait=functools.partial(self._shed, index), step=step)
             except BaseException:
                 self._idle.put(index)
                 raise
@@ -870,8 +928,8 @@ class WorkerPool:
                 held.move_to_end(digest)
             while len(held) > WORKER_CACHE_SIZE:
                 held.popitem(last=False)
-            connection.send((function_path, kwargs, outgoing, threads))
-            ok, payload, not_implemented, *measured = connection.recv()
+            _send_message(connection, (function_path, kwargs, outgoing, threads))
+            ok, payload, not_implemented, *measured = _recv_message(connection)
             peak = measured[0] if measured else None
         except (EOFError, OSError) as exc:
             # The worker died (stopped by the scheduler, out of memory, a crash in a C library): a fresh one
@@ -984,9 +1042,11 @@ class WorkerPool:
             self._processes[index], self._connections[index] = process, connection
             self._held[index] = OrderedDict()
 
-    def run(self, function_path: str, kwargs: dict) -> object:
-        """Run ``function(**kwargs)`` in an idle worker (waiting for one) and return its result."""
-        return self._run((function_path, kwargs), digests={}, threads=self.threads_for(self.size))
+    def run(self, function_path: str, kwargs: dict, step: Optional[str] = None) -> object:
+        """Run ``function(**kwargs)`` in an idle worker (waiting for one) and return its result. ``step``: the
+        pipeline step it is for (default: the one running in this thread)."""
+        return self._run((function_path, kwargs), digests={}, threads=self.threads_for(self.size),
+                         step=_current_step() if step is None else step)
 
     def map(self, function_path: str, jobs: list[dict], on_done=None, workers: Optional[int] = None) -> list:
         """Run ``function(**kwargs)`` for every kwargs dict of ``jobs``, at most ``workers`` (default: the pool
@@ -1006,7 +1066,9 @@ class WorkerPool:
         executor = self._threads if together >= self.size else ThreadPoolExecutor(max_workers=together)
         futures: list[Future] = []
         try:
-            futures = [executor.submit(self._run, (function_path, kwargs), digests, threads) for kwargs in jobs]
+            step = _current_step()             # of this thread: the executor's threads run no step
+            futures = [executor.submit(self._run, (function_path, kwargs), digests, threads, step)
+                       for kwargs in jobs]
             results = [None] * len(futures)
             positions = {future: index for index, future in enumerate(futures)}
             for future in as_completed(positions):
@@ -1112,20 +1174,21 @@ def submit_jobs(function_path: str, jobs: list[dict], workers: int) -> list[Futu
         return [_run_here(function_path, kwargs) for kwargs in jobs]
     pool = get_pool()
     executor = ThreadPoolExecutor(max_workers=max(1, min(int(workers), pool.size)))
-    futures = [executor.submit(_run_retrying, pool, function_path, kwargs) for kwargs in jobs]
+    step = _current_step()
+    futures = [executor.submit(_run_retrying, pool, function_path, kwargs, step) for kwargs in jobs]
     executor.shutdown(wait=False)       # the submitted jobs still run; the threads end with the last one
     return futures
 
 
-def _run_retrying(pool: "WorkerPool", function_path: str, kwargs: dict) -> object:
+def _run_retrying(pool: "WorkerPool", function_path: str, kwargs: dict, step: str = "") -> object:
     """``pool.run`` (a job the memory scheduler stops runs again there); in a fresh shared pool when this one
     was closed meanwhile."""
     try:
-        return pool.run(function_path, kwargs)
+        return pool.run(function_path, kwargs, step)
     except RuntimeError as exc:
         if not pool.closed or isinstance(exc, WorkerError):
             raise
-        return get_pool().run(function_path, kwargs)
+        return get_pool().run(function_path, kwargs, step)
 
 
 def _run_here(function_path: str, kwargs: dict) -> Future:
@@ -1153,6 +1216,36 @@ def kwargs_digests(value, depth: int = 0) -> list[str]:
     return []
 
 
+def _send_message(connection, message) -> None:
+    """Send ``message`` with its arrays out of band (pickle protocol 5): they are written from their own memory.
+
+    ``Connection.send`` pickles the whole message into one buffer first: every job that carried the calibration
+    tables to a fresh worker copied them in this process, and with the pool's threads sending at once a GG087A,
+    GG087B and GG088 campaign process held 13 GB of such copies (and the epochs then ran out of memory).
+    """
+    import io
+    import pickle
+    from multiprocessing.reduction import ForkingPickler
+    stream, buffers = io.BytesIO(), []
+    ForkingPickler(stream, 5, True, buffers.append).dump(message)   # positional: its __init__ takes *args
+    views = [buffer.raw() for buffer in buffers]
+    connection.send_bytes(pickle.dumps((stream.getvalue(), [view.nbytes for view in views]), protocol=5))
+    for view in views:
+        connection.send_bytes(view)
+
+
+def _recv_message(connection):
+    """Receive what :func:`_send_message` sent, each array straight into its own (writable) memory."""
+    import pickle
+    header, sizes = pickle.loads(connection.recv_bytes())
+    buffers = []
+    for size in sizes:
+        buffer = bytearray(size)
+        connection.recv_bytes_into(buffer)
+        buffers.append(buffer)
+    return pickle.loads(header, buffers=buffers)
+
+
 def _connect(address: str, authkey: bytes, attempts: int = 50, pause: float = 0.1):
     """Connect back to the pool, retrying a refused connection (a momentarily full listen backlog)."""
     for attempt in range(attempts):
@@ -1167,11 +1260,13 @@ def _connect(address: str, authkey: bytes, attempts: int = 50, pause: float = 0.
 _MALLOC_TRIM = None
 
 
-def _release_freed_memory() -> None:
-    """Give the memory a finished job freed back to the system (glibc ``malloc_trim``; no-op elsewhere).
+def release_freed_memory() -> None:
+    """Give the memory a finished job or step freed back to the system (glibc ``malloc_trim``; no-op elsewhere).
 
     glibc keeps freed heap for reuse, so an idle worker went on holding about twice what it needs: 12 idle
-    workers of an RM015 run held 12 GB, and the memory guard (rightly) let the next jobs run one at a time.
+    workers of an RM015 run held 12 GB, and the memory guard (rightly) let the next jobs run one at a time. The
+    pipeline process too: with every project thread idle, the campaign process of GG087A/GG087B/GG088 held 15 GB
+    after an AI step peaked at 32 GB (freed heap of the threads' arenas), and the epochs then ran out of memory.
     """
     global _MALLOC_TRIM
     if _MALLOC_TRIM is None:
@@ -1277,7 +1372,7 @@ def _serve(address: str) -> None:
     cache: OrderedDict = OrderedDict()
     while True:
         try:
-            function_path, kwargs, shared, _JOB_THREADS = connection.recv()
+            function_path, kwargs, shared, _JOB_THREADS = _recv_message(connection)
         except (EOFError, OSError):
             return
         meter = _PeakMeter()
@@ -1291,9 +1386,9 @@ def _serve(address: str) -> None:
             reply = (False, traceback.format_exc(), str(exc))
         except BaseException:  # noqa: BLE001 - every failure must travel back to the caller
             reply = (False, traceback.format_exc(), None)
-        connection.send(reply + (meter.growth(),))
+        _send_message(connection, reply + (meter.growth(),))
         reply = kwargs = None
-        _release_freed_memory()
+        release_freed_memory()
 
 
 if __name__ == "__main__":

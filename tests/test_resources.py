@@ -218,3 +218,19 @@ def test_storage_kind(tmp_path, monkeypatch):
     assert resources.storage_kind(tmp_path) == "hdd" and resources.io_workers(tmp_path) == 2
     monkeypatch.setattr(resources, "_SYS_ROOT", tmp_path / "missing")
     assert resources.storage_kind(tmp_path) == "unknown"
+
+
+def test_memory_pressure_is_the_worst_stall_of_the_cgroups_above(fake_host):
+    proc, cgroup = fake_host
+    _write(proc, {"self/cgroup": "0::/user.slice/run.scope\n"})
+    _write(cgroup, {"user.slice/run.scope/memory.pressure": "some avg10=80.00 avg60=1 avg300=1 total=5\n"
+                                                             "full avg10=74.78 avg60=73.30 avg300=45.41 total=3\n",
+                    "user.slice/memory.pressure": "some avg10=2.00 avg60=0 avg300=0 total=1\n"
+                                                  "full avg10=1.50 avg60=0 avg300=0 total=1\n"})
+    assert resources.memory_pressure() == pytest.approx(74.78)
+
+
+def test_memory_pressure_is_unknown_without_psi(fake_host):
+    proc, _ = fake_host
+    _write(proc, {"self/cgroup": "0::/user.slice\n"})
+    assert resources.memory_pressure() is None
