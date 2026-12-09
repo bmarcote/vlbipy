@@ -315,6 +315,55 @@ def test_collect_casa_logs_skips_its_own_directory(tmp_path):
     assert (logs / "casa-20260101-120000.log").is_file()
 
 
+def test_a_worker_appends_to_its_parents_casa_log_instead_of_leaving_one_in_its_cwd(tmp_path):
+    """casatools opens a log named for the moment it is imported, in the current directory. Every worker
+    imports it, so a run used to leave hundreds of casa-<time>.log files where it was launched; a worker
+    now appends to the log its parent exported."""
+    pytest.importorskip("casatools")
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    import vlbipy
+    from vlbipy.tools import CASA_LOG_ENV
+    cwd = tmp_path / "launched-here"
+    cwd.mkdir()
+    parent_log = tmp_path / "logs" / "casa-parent.log"
+    parent_log.parent.mkdir()
+    parent_log.write_text("parent line\n")
+    env = dict(os.environ, PYTHONPATH=str(Path(vlbipy.__file__).parent.parent), **{CASA_LOG_ENV: str(parent_log)})
+    subprocess.run([sys.executable, "-c", "import vlbipy, casatools"], cwd=cwd, env=env, check=True, timeout=300)
+    assert not list(cwd.iterdir())
+    text = parent_log.read_text()
+    assert text.startswith("parent line\n") and "::casa" in text
+
+
+def test_the_casa_backend_hands_its_log_on_and_leaves_its_parents_where_it_is(tmp_path, monkeypatch):
+    """The backend exports its log path to the processes it starts. A log it inherited from its own parent
+    (an epoch process started by the campaign) stays in the parent's directory: the sweep that folds the
+    old log in must not move another project's CASA logs into this one."""
+    pytest.importorskip("casatools")
+    import os
+    from pathlib import Path
+    import casatasks
+    from vlbipy.backends.casa import CasaBackend
+    from vlbipy.tools import CASA_LOG_ENV
+    parent_logs = tmp_path / "parent" / "logs"
+    parent_logs.mkdir(parents=True)
+    (parent_logs / "casa-earlier.log").write_text("the parent's")
+    parent_log = parent_logs / "casa-parent.log"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(CASA_LOG_ENV, str(parent_log))
+    casatasks.casalog.setlogfile(str(parent_log))        # what route_casa_log_from_env did at import
+
+    backend = CasaBackend(work_dir=str(tmp_path / "child"))
+    child_log = Path(casatasks.casalog.logfile())
+    assert child_log.parent == backend.log_dir()
+    assert os.environ[CASA_LOG_ENV] == str(child_log)
+    assert (parent_logs / "casa-earlier.log").is_file() and parent_log.is_file()
+    assert not list(backend.log_dir().glob("casa-earlier*.log"))
+
+
 def test_write_callib_declares_each_table(tmp_path):
     """The cal library is the record of what was applied; it must be complete."""
     pytest.importorskip("casatools")

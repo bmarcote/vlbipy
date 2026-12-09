@@ -15,6 +15,9 @@ reduction through callable namespaces. In this milestone all work runs on an
 in-memory ``dummy`` backend (no CASA, no files). See ``docs/PRD.md``.
 """
 from ._version import __version__
+from .tools import route_casa_log_from_env
+
+route_casa_log_from_env()        # before anything imports casatools: see the function
 from .config import load_config
 from .errors import BackendError, ConfigError, PluginError, SourceNotFoundError, StepError
 from .fitsidi import find_fitsidi_files, inspect_fitsidi

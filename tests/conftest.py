@@ -29,6 +29,19 @@ def _private_memory_ledger(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _casa_log_path_restored():
+    """A CASA backend a test builds exports its log path to the processes it starts (``VLBIPY_CASA_LOG``);
+    that must not reach the workers of later tests."""
+    import os
+    saved = os.environ.get("VLBIPY_CASA_LOG")
+    yield
+    if saved is None:
+        os.environ.pop("VLBIPY_CASA_LOG", None)
+    else:
+        os.environ["VLBIPY_CASA_LOG"] = saved
+
+
+@pytest.fixture(autouse=True)
 def _no_archive_network(monkeypatch):
     """Tests never reach the archives: an http(s) fetch the code under test tries fails as if offline (local
     ``file://`` URLs still work; tests that exercise a download monkeypatch these themselves)."""

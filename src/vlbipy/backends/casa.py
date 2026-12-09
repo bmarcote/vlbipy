@@ -16,6 +16,7 @@ import copy
 import datetime as dt
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 from typing import Optional
@@ -27,7 +28,7 @@ from ..logging_utils import get_logger, warnings
 from ..models import (Antenna, CalTable, FreqSetup, ObsMetadata, QualityMetrics, Scan, ScanSNRSurvey,
                       Stokes)
 from ..results import Image
-from ..tools import ensure_casa_data_dir, fetch_eop_file, mjdsec2datetime, space_available_gb
+from ..tools import CASA_LOG_ENV, ensure_casa_data_dir, fetch_eop_file, mjdsec2datetime, space_available_gb
 from .base import (TIME_EVOLUTION_CHANNEL_FRACTION, Backend, CalibrationOps, DataOps, ExportOps, FlagOps,
                    ImagingOps, PlotOps)
 
@@ -7445,11 +7446,16 @@ class CasaBackend(Backend):
                            "to the current directory", target, exc)
             return Path(previous or target)
 
+        # The processes this one starts write to the same log (route_casa_log_from_env).
+        inherited = os.environ.get(CASA_LOG_ENV)
+        os.environ[CASA_LOG_ENV] = os.path.abspath(target)
+
         # The old file is closed now that the logger moved: fold it in, then sweep.
         # The project directory is swept too — a log loose beside the data is as
-        # much clutter as one in the shell's cwd.
+        # much clutter as one in the shell's cwd. A log inherited from the parent
+        # process is the parent's, and stays where the parent keeps it.
         search_dirs = {Path.cwd(), self.work_dir}
-        if previous:
+        if previous and not (inherited and Path(previous).resolve() == Path(inherited).resolve()):
             search_dirs.add(Path(previous).parent)
         collect_casa_logs(log_dir, search_dirs=search_dirs)
         logger.info("CASA log -> {}", target)

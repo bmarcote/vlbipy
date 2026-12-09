@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -42,6 +43,30 @@ def ensure_casa_data_dir(path: Union[str, Path] = CASA_DATA_DIR) -> Path:
         target.mkdir(parents=True, exist_ok=True)
         logger.info("created the CASA data directory {} (measures data are fetched there by casaconfig)", target)
     return target
+
+
+#: Environment variable through which a vlbipy process hands its CASA log path to the processes it starts.
+CASA_LOG_ENV = "VLBIPY_CASA_LOG"
+
+
+def route_casa_log_from_env() -> None:
+    """Point this process's CASA log at the file its parent vlbipy process writes to.
+
+    casatools opens a log the moment it is imported, named for that moment and placed in the current
+    directory, and every worker vlbipy starts (pool workers, difmap and flagdata jobs, epoch processes)
+    imports it. Left alone, a run scatters hundreds of ``casa-<time>.log`` files over the directory it was
+    launched from. The parent exports its log path in :data:`CASA_LOG_ENV`; setting casaconfig's ``logfile``
+    before casatools is imported makes the worker append to that file instead. Does nothing without the
+    variable, after casatools is already imported, or without CASA installed.
+    """
+    path = os.environ.get(CASA_LOG_ENV)
+    if not path or "casatools" in sys.modules:
+        return
+    try:
+        from casaconfig import config
+        config.logfile = path
+    except Exception:  # noqa: BLE001 - no CASA, or a config it rejects: the log is not worth failing over
+        pass
 
 
 def mjd2datetime(mjd: float) -> dt.datetime:
