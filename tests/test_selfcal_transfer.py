@@ -256,3 +256,33 @@ def test_the_amplitude_corrections_reach_every_field_and_the_band_part_the_recei
     by_type = {t.cal_type: t.apply_to for t in obs.gaintables}
     assert by_type == {"ampcal_subband": "", "ampcal_band": "TGT,CHK"}
     assert obs._chain_changed_after_selfcal
+
+
+def test_anchor_shift_measures_how_far_the_held_stations_move_the_others():
+    """GG087A: Jb held, every other station x0.57 in 14 subbands: a 43% move of the array's flux scale."""
+    from vlbipy.backends.difmap import anchor_shift
+    report = {"stations": [{"station": "JB", "has_data": True}, {"station": "EF", "has_data": True},
+                           {"station": "MC", "has_data": True}, {"station": "MP", "has_data": False}],
+              "corrections_per_if": {"JB": [1.0, 1.0], "EF": [0.56, 0.95], "MC": [0.58, 0.97], "MP": [1.0, 1.0]}}
+    assert anchor_shift(report, ["JB"]) == pytest.approx(0.43)
+    assert anchor_shift(report, ["JB", "EF", "MC"]) is None
+
+
+@pytest.mark.parametrize("coords, expected", [
+    # The near check source (0.12 deg, inside the 0.33 deg to the phase calibrator) refines; the far one does not.
+    ({"PC": (287.927, 19.867), "TGT": (288.265, 19.773), "CHK": (288.205, 19.667), "CHK2": (291.35, 21.10)},
+     {"CHK": ["TGT"]}),
+    # Both further from the target than its phase calibrator: neither.
+    ({"PC": (288.2, 19.78), "TGT": (288.265, 19.773), "CHK": (288.205, 19.667), "CHK2": (291.35, 21.10)}, {}),
+])
+def test_a_target_takes_its_nearest_check_source_only(tmp_path, coords, expected):
+    obs = _with_check_source(_obs(tmp_path))
+    obs.metadata = SimpleNamespace(source_names=FIELDS + ["CHK2"], source_coords=coords)
+    assert SelfcalNamespace(obs)._check_assignment(["CHK", "CHK2"], ["TGT"]) == expected
+
+
+def test_without_coordinates_one_check_source_refines():
+    obs = SimpleNamespace(metadata=SimpleNamespace(source_names=FIELDS), config={})
+    namespace = object.__new__(SelfcalNamespace)
+    namespace._obs = obs
+    assert namespace._check_assignment(["CHK", "CHK2"], ["TGT"]) == {"CHK": ["TGT"]}

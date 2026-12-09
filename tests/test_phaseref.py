@@ -463,9 +463,12 @@ def _derived_phase(path, antenna=1):
 
 
 def test_connected_phases_do_not_extrapolate_the_rates(three_field_ms, tmp_path):
-    """A rate that turns the phase by tens of turns over the gap only says how the phase moved inside its scan."""
+    """A rate that turns the phase by tens of turns over the gap, and the other way in the next scan (the
+    atmosphere at X band), only says how the phase moved inside its scan: it neither extrapolates nor decides
+    the turns between the solutions."""
     rate = 5e-12                                                    # 8.4 GHz: 0.26 rad/s
-    rows = [(field, antenna, T0 + dt, (0.2 if field == 0 else 1.2) * (antenna > 0), rate * (antenna > 0))
+    rows = [(field, antenna, T0 + dt, (0.2 if field == 0 else 1.2) * (antenna > 0),
+             rate * (antenna > 0) * (1.0 if dt == 0.0 else -1.0))
             for field in (0, 1) for antenna in range(NANT) for dt in (0.0, 600.0)]
     source = _fringe_series(tmp_path / "mbd", three_field_ms, rows)
     times = T0 + np.arange(0, 600.1, 60.0)
@@ -556,3 +559,74 @@ def test_a_decided_strategy_survives_a_change_of_the_transfer_settings(tmp_path,
     obs.config["phase_referencing"]["brightness_ratio"] = 2.0
     obs._phaseref = None
     assert obs.phaseref_plan().strategy == "sequential"
+
+
+def test_connect_puts_the_phase_on_the_turn_the_rates_predict():
+    """GG087A: a VLBA clock rate turned the phase ~300 deg between two phase-calibrator scans 6 min apart; the
+    shorter way round (-60 deg) put the target half a turn off at mid-gap and it vanished from the VLBA baselines."""
+    omega = np.radians(300.0) / 360.0                                       # rad/s
+    times, truth = np.array([0.0, 360.0, 720.0]), np.radians([10.0, 310.0, 610.0])
+    wrapped = np.angle(np.exp(1j * truth))
+    target = np.array([180.0, 540.0])
+    shortest, _ = phaseref.connect_phases(times, wrapped, target)
+    connected, gap = phaseref.connect_phases(times, wrapped, target, rates=np.full(3, omega))
+    expected = np.angle(np.exp(1j * np.radians([160.0, 460.0])))
+    assert np.allclose(np.angle(np.exp(1j * (connected - expected))), 0, atol=1e-9)
+    assert np.all(np.abs(np.angle(np.exp(1j * (shortest - expected)))) > np.radians(170))
+    assert gap.tolist() == [180.0, 180.0]
+    # A slow rate leaves the shorter way round, as before.
+    slow, _ = phaseref.connect_phases(times, wrapped, target, rates=np.full(3, omega / 10))
+    assert np.allclose(slow, shortest, atol=1e-6)
+
+
+def test_the_turns_follow_the_median_rate_not_one_scan():
+    times = np.arange(30) * 360.0
+    rates = np.full(30, 2.0e-3)
+    rates[12] = -8.0e-3                                                     # one scan's atmosphere
+    smoothed, scatter = phaseref.ambiguity_rates(times, rates, window=3600.0)
+    assert np.allclose(smoothed, 2.0e-3) and np.allclose(scatter, 0.0)
+    rates[:] = np.nan
+    smoothed, scatter = phaseref.ambiguity_rates(times, rates)
+    assert np.all(smoothed == 0.0) and np.all(np.isinf(scatter))
+
+
+def test_rates_that_scatter_leave_the_shorter_way_round():
+    """Where the rates do not predict the change across the gap to a quarter turn, the turns stay undecided."""
+    times = np.array([0.0, 360.0, 720.0])
+    wrapped = np.angle(np.exp(1j * np.radians([10.0, 310.0, 610.0])))
+    omega = np.full(3, np.radians(300.0) / 360.0)
+    shortest, _ = phaseref.connect_phases(times, wrapped, [180.0])
+    steady, _ = phaseref.connect_phases(times, wrapped, [180.0], omega, rate_errors=omega / 100)
+    noisy, _ = phaseref.connect_phases(times, wrapped, [180.0], omega, rate_errors=omega)
+    assert np.allclose(noisy, shortest) and not np.allclose(steady, shortest, atol=1.0)
+
+
+def test_a_steady_clock_rate_winds_the_connected_phase(three_field_ms, tmp_path):
+    """One reference, a clock rate turning the phase 300 deg between its solutions 10 min apart: the derived
+    table follows the turns (the shorter way round went -60 deg per gap, half a turn off at mid-gap)."""
+    source = _fringe_series(tmp_path / "probe", three_field_ms, [(0, 1, T0, 0.0, 1e-13)])
+    freq = float(load_caltable(source).spw_chan_freq[0, load_caltable(source).spw_chan_freq.shape[1] // 2])
+    omega = np.radians(300.0) / 600.0
+    rate = omega / (2 * np.pi * freq)
+    rows = [(0, antenna, T0 + dt, float(np.angle(np.exp(1j * omega * dt))) * (antenna > 0), rate * (antenna > 0))
+            for antenna in range(NANT) for dt in np.arange(0.0, 3001.0, 600.0)]
+    source = _fringe_series(tmp_path / "mbd", three_field_ms, rows)
+    times = T0 + np.array([300.0, 900.0, 1500.0])
+    phaseref.interpolated_table((source, "CAL_A"), None, 0.0, "TARGET", times, tmp_path / "derived")
+    _, phase, _ = _derived_phase(tmp_path / "derived")
+    assert np.allclose(np.angle(np.exp(1j * (phase - omega * (times - T0)))), 0.0, atol=1e-3)
+
+
+def test_a_source_far_from_every_reference_is_not_phase_referenced():
+    """GG087A: 3C286, 76 deg from J191142+1952, took its phase-referenced table, whose gaps flagged every e-MERLIN
+    visibility of the flux calibrator before the e-MERLIN amplitudes could be set on it."""
+    coords = {"J191142+1952": (287.93, 19.87), "GRB": (288.26, 19.77), "J1925+2106": (291.35, 21.10),
+              "3C286": (202.78, 30.51)}
+    assert phaseref.distant_sources(["GRB", "J1925+2106", "3C286"], ["J191142+1952"], coords) == ["3C286"]
+    assert phaseref.distant_sources(["GRB", "3C286"], ["J191142+1952"], coords, 80.0) == []
+    assert phaseref.distant_sources(["GRB", "X"], ["J191142+1952"], coords) == []          # X: no coordinates
+    assert PhaseRefSettings.from_config({"max_separation": 5}).max_separation == 5.0
+    with pytest.raises(ConfigError):
+        PhaseRefSettings.from_config({"max_separation": 0})
+    plan = resolve_plan(PhaseRefSettings(max_separation=7.0), ["A"], ["T"])
+    assert PhaseRefPlan.from_dict(plan.to_dict()).max_separation == 7.0

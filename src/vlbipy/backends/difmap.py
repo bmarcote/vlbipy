@@ -243,6 +243,29 @@ def amplitude_calibration(obs, prefix: str, parent_ms: str, *, models=("current"
     return summary
 
 
+#: The furthest [fraction] holding the ``fixed`` stations may move the flux scale of the rest of the array in a
+#: subband (the median correction of the stations not held) before the hold is refused and the scale left to the
+#: median station: a held station whose own a-priori calibration is off drags every other station with it (GG087A:
+#: Jb alone held 14 of the 16 subbands, its ANTAB 3x off in power, and every other station was scaled x0.57).
+MAX_ANCHOR_SHIFT = 0.2
+
+
+def anchor_shift(report: dict, fixed) -> Optional[float]:
+    """How far [fraction] the held stations moved the flux scale of the others: the largest ``|median - 1|`` over
+    the subbands of the corrections of the stations with data that were not held. None without them."""
+    held = {str(name).lower() for name in fixed}
+    stations = {s.get("station"): s for s in report.get("stations") or []}
+    per_if = report.get("corrections_per_if") or {}
+    columns = [np.asarray(v, dtype=float) for name, v in per_if.items()
+               if str(name).lower() not in held and (stations.get(name) or {}).get("has_data", True)]
+    if not columns:
+        return None
+    values = np.vstack(columns)
+    medians = np.nanmedian(np.where(values > 0, values, np.nan), axis=0)
+    medians = medians[np.isfinite(medians)]
+    return float(np.max(np.abs(medians - 1.0))) if medians.size else None
+
+
 #: A time-dependent amplitude correction more than this factor from the station's median flags the data instead:
 #: the station had (almost) no signal then (EB104G: T6 asked for x124 in its weakest scans).
 TIME_AMPLITUDE_MAX = 5.0
@@ -919,7 +942,8 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                      fix_stage1: bool = True, bayes_per_if: bool = True, bayes_if_sigma: Optional[float] = 0.1,
                      time_amplitude: str = "scan",
                      time_amplitude_min_improvement: float = 0.01, model_components: int = 1,
-                     structure_components: int = 0, **imaging_kwargs) -> dict:
+                     structure_components: int = 0, max_anchor_shift: float = MAX_ANCHOR_SHIFT,
+                     **imaging_kwargs) -> dict:
     """Full difmapy calibrator sequence: model, phase ladder, amplitude gains, phase ladder again, images, tables.
 
     Products (``prefix`` is a path stem, e.g. ``<work_dir>/selfcal/<code>.<source>``):
@@ -997,9 +1021,21 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
         rounds += stage3
         logger.info("difmapy: self-calibrated against a {}-component model (rchisq {:.4g})",
                     len(obs.model), float(structured["rchisq"]))
-    amplitude = amplitude_calibration(obs, f"{prefix}.amp", parent_ms, models=bayes_models, prior_sigma=prior_sigma,
-                                      workers=workers, allow_clean=imaging_kwargs.get("method", "modelfit") == "clean",
-                                      per_if=bayes_per_if, if_sigma=bayes_if_sigma, fixed=fixed)
+    amplitude_options = dict(models=bayes_models, prior_sigma=prior_sigma, workers=workers,
+                             allow_clean=imaging_kwargs.get("method", "modelfit") == "clean", per_if=bayes_per_if,
+                             if_sigma=bayes_if_sigma)
+    amplitude = amplitude_calibration(obs, f"{prefix}.amp", parent_ms, fixed=fixed, **amplitude_options)
+    moved = anchor_shift(amplitude.get("report") or {}, fixed) if fixed else None
+    if moved is not None and max_anchor_shift and moved > float(max_anchor_shift):
+        # Only phases were self-calibrated before: resetting the amplitudes returns to the data before the solve.
+        logger.warning("difmapy: holding {} would move the flux scale of the other stations by up to {:.0%} (more "
+                       "than {:.0%}): their own amplitudes are off; the median station keeps the scale instead",
+                       ", ".join(fixed), moved, float(max_anchor_shift))
+        obs.uncalib(amp=True, phase=False)
+        refused = list(fixed)
+        fixed = []
+        amplitude = amplitude_calibration(obs, f"{prefix}.amp", parent_ms, fixed=(), **amplitude_options)
+        amplitude["anchor_refused"] = {"stations": refused, "shift": moved}
     gains = write_gain_record(obs, f"{prefix}.gains.json", amplitude)
     # The phase ladder always runs again once the station amplitudes are levelled: while a-priori amplitude errors
     # dominate the chi-squared, a phase step cannot show its gain (V589D 1057-797: AT x0.39, TI x2.5, reduced

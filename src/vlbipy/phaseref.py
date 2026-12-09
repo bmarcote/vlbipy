@@ -50,8 +50,16 @@ so both backends and CASA's own applycal apply them like any other table.
 
 ``connect`` (default)
     A rate corrects the phase of its own scan: every field with fringe solutions of its own (the references,
-    the fringe finders) takes only those. Between the solutions the phase is *connected* - interpolated as a
-    vector, the rates not extrapolated - and that is what a receiver gets: at X band, an atmospheric rate
+    the fringe finders) takes only those. Between the solutions the phase is *connected* - interpolated
+    linearly, the rates not extrapolated - and that is what a receiver gets. The rates still decide how many
+    turns the phase makes between two solutions (AIPS CLCAL's ``AMBG``): the running median of the reference's
+    rates over :data:`AMBIGUITY_WINDOW` predicts the phase change across the gap, and the measured change is
+    put on the branch nearest that prediction. Without it the phase took the shorter way round, wrong whenever
+    the change exceeds half a turn: on GG087A (C band, 6-min cycle) the VLBA's clock rates of 1.2-2.6 mHz
+    turned 150-330 deg per cycle, 42-89% of the VLBA intervals were connected on the wrong turn, and the
+    target vanished from the VLBA baselines (10.6 uJy against 75.5 on the EVN ones; 79.6 once connected on
+    the rates' turn). The prediction is a median over an hour, so the atmospheric rate of one scan, which
+    predicts the next one worse than nothing at X band, does not decide it: at X band, an atmospheric rate
     measured over a 100-s scan predicts the phase 3 to 6 min later worse than no rate at all, even at a fringe
     SNR above 1000 (V589, 2026-12-02: 46-76 deg rms change between two scans of a calibrator without the
     rates, 57-74 deg with them; on a bright fringe finder 3 min apart the rates do help, 32 -> 19 deg). With
@@ -92,16 +100,29 @@ logger = get_logger()
 
 #: Keys of ``[phase_referencing]`` that are settings, not target names of the target -> calibrator map.
 SETTING_KEYS = ("inverse", "strategy", "brightness_ratio", "order", "max_extrapolation", "max_gap", "rates",
-                "differential_window")
+                "differential_window", "max_separation")
 STRATEGIES = ("auto", "sequential", "interpolate", "time")
 RATE_MODES = ("connect", "extrapolate")
 #: Settings that only change how the solutions reach the receivers, not how the references are solved: a plan
 #: already decided keeps its strategy when only these change (:meth:`vlbipy.observation.Observation.phaseref_plan`).
-TRANSFER_KEYS = ("max_extrapolation", "max_gap", "rates", "differential_window")
+TRANSFER_KEYS = ("max_extrapolation", "max_gap", "rates", "differential_window", "max_separation")
+#: A source further than this [deg] from every reference is not phase-referenced (``max_separation``): its phases
+#: would be those of another part of the sky, and a gap in the references' solutions would flag its data. GG087A:
+#: the e-MERLIN flux calibrator 3C286, 76 deg from J191142+1952, lost every visibility to the transferred table.
+MAX_SEPARATION = 10.0
 #: Self-calibration tables registered once per reference source, as ``<kind>_<source>``.
 PER_SOURCE_KINDS = ("selfcal", "selfamp", "selfphase", "joint")
 #: Spacing of the rows of a derived table inside each scan of its field [s].
 DERIVED_CADENCE = 30.0
+#: Window [s] of the running median of a reference's fringe rates that sets how many turns its phase makes between
+#: two of its solutions (:func:`connect_phases`): long enough to average the atmospheric rate of single scans out,
+#: short enough to follow a station's clock rate and the slow geometric terms.
+AMBIGUITY_WINDOW = 3600.0
+#: The turns between two solutions are taken from the rates only where the rates predict the phase change across
+#: the gap to better than this [rad] (the standard error of their median in :data:`AMBIGUITY_WINDOW`, times the
+#: gap): a clock rate is known well from a few scans (GG087A, Br: 2.17 +- 0.07 mHz), rates that are atmospheric
+#: noise around zero are not (V589, X band), and there the shorter way round stays.
+AMBIGUITY_TOLERANCE = np.pi / 2
 TWO_PI = 2.0 * np.pi
 
 
@@ -117,6 +138,7 @@ class PhaseRefSettings:
     max_gap: float = 600.0
     rates: str = "connect"
     differential_window: float = 1200.0
+    max_separation: float = MAX_SEPARATION
 
     @classmethod
     def from_config(cls, section: Optional[dict]) -> "PhaseRefSettings":
@@ -147,13 +169,18 @@ class PhaseRefSettings:
         window = float(section.get("differential_window", 1200.0))
         if window < 0:
             raise ConfigError(f"[phase_referencing] differential_window must be >= 0 (seconds), got {window}")
+        separation = float(section.get("max_separation", MAX_SEPARATION))
+        if separation <= 0:
+            raise ConfigError(f"[phase_referencing] max_separation must be positive (degrees), got {separation}")
         return cls(inverse=inverse, strategy=strategy, brightness_ratio=ratio, order=order,
-                   max_extrapolation=extrapolation, max_gap=max_gap, rates=rates, differential_window=window)
+                   max_extrapolation=extrapolation, max_gap=max_gap, rates=rates, differential_window=window,
+                   max_separation=separation)
 
     def to_dict(self) -> dict:
         return {"inverse": self.inverse, "strategy": self.strategy, "brightness_ratio": self.brightness_ratio,
                 "order": list(self.order), "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap,
-                "rates": self.rates, "differential_window": self.differential_window}
+                "rates": self.rates, "differential_window": self.differential_window,
+                "max_separation": self.max_separation}
 
 
 def target_map(section: Optional[dict]) -> dict:
@@ -180,7 +207,7 @@ class PhaseRefPlan:
         Fringe SNR of each reference that the decision used (empty when unknown).
     reason : str
         Why this strategy, for the log and the report.
-    max_extrapolation, max_gap, rates, differential_window
+    max_extrapolation, max_gap, rates, differential_window, max_separation
         As in the settings.
     """
 
@@ -194,12 +221,13 @@ class PhaseRefPlan:
     max_gap: float = 600.0
     rates: str = "connect"
     differential_window: float = 1200.0
+    max_separation: float = MAX_SEPARATION
 
     def to_dict(self) -> dict:
         return {"strategy": self.strategy, "references": list(self.references), "receivers": list(self.receivers),
                 "inverse": self.inverse, "brightness": dict(self.brightness), "reason": self.reason,
                 "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap, "rates": self.rates,
-                "differential_window": self.differential_window}
+                "differential_window": self.differential_window, "max_separation": self.max_separation}
 
     @classmethod
     def from_dict(cls, data: dict) -> "PhaseRefPlan":
@@ -208,7 +236,8 @@ class PhaseRefPlan:
                    brightness=dict(data.get("brightness", {})), reason=str(data.get("reason", "")),
                    max_extrapolation=float(data.get("max_extrapolation", 1.0)),
                    max_gap=float(data.get("max_gap", 600.0)), rates=str(data.get("rates", "connect")),
-                   differential_window=float(data.get("differential_window", 1200.0)))
+                   differential_window=float(data.get("differential_window", 1200.0)),
+                   max_separation=float(data.get("max_separation", MAX_SEPARATION)))
 
     def apply_to(self, source: str, others: Iterable[str]) -> Optional[str]:
         """The fields the self-calibration tables of reference ``source`` go to; None = the default ones.
@@ -245,7 +274,8 @@ def resolve_plan(settings: PhaseRefSettings, references: list, receivers: list,
     order = listed + [name for name in ranked if name not in listed]
     common = dict(references=order, receivers=list(receivers), inverse=settings.inverse,
                   brightness=brightness, max_extrapolation=settings.max_extrapolation,
-                  max_gap=settings.max_gap, rates=settings.rates, differential_window=settings.differential_window)
+                  max_gap=settings.max_gap, rates=settings.rates, differential_window=settings.differential_window,
+                  max_separation=settings.max_separation)
     if len(order) <= 1:
         return PhaseRefPlan("single", reason="one reference source", **common)
     if settings.strategy != "auto":
@@ -280,6 +310,15 @@ def _tangent(ra_deg, dec_deg, ra0_deg, dec0_deg) -> np.ndarray:
     x = np.cos(dec) * np.sin(ra - ra0) / cos_c
     y = (np.cos(dec0) * np.sin(dec) - np.sin(dec0) * np.cos(dec) * np.cos(ra - ra0)) / cos_c
     return np.array([x, y])
+
+
+def distant_sources(names, references, coords: dict, limit: float = MAX_SEPARATION) -> list:
+    """The ``names`` further than ``limit`` [deg] from every one of ``references`` (none without coordinates)."""
+    known = [coords[r] for r in references if r in coords]
+    if not known:
+        return []
+    return [name for name in names if name in coords and name not in references
+            and min(separation_deg(coords[name], ref) for ref in known) > limit]
 
 
 def separation_deg(a, b) -> float:
@@ -460,13 +499,18 @@ def _combine(first: dict, second: dict, x: float, kind: str, group, times) -> di
 # ----------------------------------------------------------------------------------------------------------------
 # Connected transfer (rates = "connect")
 # ----------------------------------------------------------------------------------------------------------------
-def connect_phases(solution_times, phases, times) -> tuple:
+def connect_phases(solution_times, phases, times, rates=None, rate_errors=None) -> tuple:
     """Phases [rad] at ``times`` connected between solutions, without extrapolating any rate.
 
-    Between two solutions the phase is the argument of their unit phasors weighted linearly in time (the
-    shorter way round); before the first and after the last it is the nearest one. Returns ``(phase, gap)``,
-    ``gap`` [s] the larger of the distances to the solutions used (:func:`bracket_gaps` inside, the distance to
-    the end solution outside); both are NaN/inf without solutions.
+    Without ``rates``, between two solutions the phase is the argument of their unit phasors weighted linearly
+    in time (the shorter way round). With ``rates`` [rad/s, one per solution: the phase's rate of change, see
+    :func:`ambiguity_rates`] the change between two consecutive solutions is put on the branch nearest
+    ``(rate_0 + rate_1) / 2 * (t_1 - t_0)`` and the phase interpolated linearly along it: the shorter way round
+    is wrong whenever the phase turns more than half a turn between them. With ``rate_errors`` [rad/s] that
+    happens only where the prediction is good to :data:`AMBIGUITY_TOLERANCE`; elsewhere the shorter way stays. Before the first solution and after
+    the last it is the nearest one. Returns ``(phase, gap)``, ``gap`` [s] the larger of the distances to the
+    solutions used (:func:`bracket_gaps` inside, the distance to the end solution outside); both are NaN/inf
+    without solutions.
     """
     solution_times = np.asarray(solution_times, dtype=np.float64)
     phases = np.asarray(phases, dtype=np.float64)
@@ -480,9 +524,49 @@ def connect_phases(solution_times, phases, times) -> tuple:
     i0 = np.clip(np.searchsorted(solution_times, times, side="right") - 1, 0, last)
     span = solution_times[i1] - solution_times[i0]
     weight = np.where(span > 0, np.clip((times - solution_times[i0]) / np.where(span > 0, span, 1.0), 0, 1), 0.0)
-    phase = np.angle((1.0 - weight) * np.exp(1j * phases[i0]) + weight * np.exp(1j * phases[i1]))
     gap = np.maximum(np.abs(times - solution_times[i0]), np.abs(solution_times[i1] - times))
-    return phase, gap
+    if rates is None or solution_times.size < 2:
+        phase = np.angle((1.0 - weight) * np.exp(1j * phases[i0]) + weight * np.exp(1j * phases[i1]))
+        return phase, gap
+    rates = np.asarray(rates, dtype=np.float64)[order]
+    rates = np.where(np.isfinite(rates), rates, 0.0)
+    step = np.angle(np.exp(1j * np.diff(phases)))
+    predicted = 0.5 * (rates[:-1] + rates[1:]) * np.diff(solution_times)
+    turns = np.round((predicted - step) / TWO_PI)
+    if rate_errors is not None:
+        errors = np.asarray(rate_errors, dtype=np.float64)[order]
+        errors = np.where(np.isfinite(errors), errors, np.inf)
+        uncertain = 0.5 * (errors[:-1] + errors[1:]) * np.diff(solution_times) >= AMBIGUITY_TOLERANCE
+        turns = np.where(uncertain, 0.0, turns)
+    step += TWO_PI * turns
+    continuous = phases[0] + np.concatenate([[0.0], np.cumsum(step)])
+    phase = (1.0 - weight) * continuous[i0] + weight * continuous[i1]
+    return np.angle(np.exp(1j * phase)), gap
+
+
+def ambiguity_rates(times, rates, window: float = AMBIGUITY_WINDOW) -> tuple:
+    """``(median, error)`` of ``rates`` within +-``window``/2 of each time: what decides the turns between
+    solutions (:func:`connect_phases`), and how well: the standard error of the median (1.2533 times the scaled
+    median absolute deviation over the square root of the number of rates; the median itself for a lone rate,
+    which nothing confirms). NaN rates are left out; a time with none near it gets 0 and inf."""
+    times = np.asarray(times, dtype=np.float64)
+    rates = np.asarray(rates, dtype=np.float64)
+    median, scatter = np.zeros_like(rates), np.full(rates.shape, np.inf)
+    if rates.size == 0:
+        return median, scatter
+    order = np.argsort(times, kind="stable")
+    t, r = times[order], rates[order]
+    lo = np.searchsorted(t, t - window / 2.0, side="left")
+    hi = np.searchsorted(t, t + window / 2.0, side="right")
+    m, e = np.zeros(r.size), np.full(r.size, np.inf)
+    for index, (a, b) in enumerate(zip(lo, hi)):
+        near = r[a:b][np.isfinite(r[a:b])]
+        if near.size:
+            m[index] = np.median(near)
+            e[index] = 1.2533 * 1.4826 * np.median(np.abs(near - m[index])) / np.sqrt(near.size) \
+                if near.size > 1 else abs(m[index])
+    median[order], scatter[order] = m, e
+    return median, scatter
 
 
 def unwrap_robust(times, phases, nback: int = 3) -> np.ndarray:
@@ -518,14 +602,30 @@ def running_mean(times, values, window: float) -> np.ndarray:
     return out
 
 
-def reference_solutions(table, field_ids, antenna: int, spw: int, hand: int) -> tuple:
-    """``(time, phase)`` of the unflagged fringe solutions of ``field_ids`` for one antenna, spw and hand, in time
-    order (the rows of several fields pooled)."""
+def reference_solutions(table, field_ids, antenna: int, spw: int, hand: int, f_ref: Optional[float] = None) -> tuple:
+    """``(time, phase, rate, rate_error)`` of the unflagged fringe solutions of ``field_ids`` for one antenna, spw
+    and hand, in time order (the rows of several fields pooled). ``rate`` [rad/s] is the running median of the
+    fringe rates at ``f_ref`` [Hz] and ``rate_error`` their scatter (:func:`ambiguity_rates`), which decide the
+    turns between solutions; None without ``f_ref``."""
     column = 4 * hand
     rows = np.flatnonzero((table.antenna1 == antenna) & (table.spw_id == spw)
                           & np.isin(table.field_id, list(field_ids)) & ~table.flag[:, 0, column])
     rows = rows[np.argsort(table.time[rows], kind="stable")]
-    return table.time[rows].astype(np.float64), np.real(table.param[rows, 0, column]).astype(np.float64)
+    times = table.time[rows].astype(np.float64)
+    phases = np.real(table.param[rows, 0, column]).astype(np.float64)
+    if f_ref is None:
+        return times, phases, None, None
+    rate = np.real(table.param[rows, 0, column + 2]).astype(np.float64)
+    rate = np.where(table.flag[rows, 0, column + 2], np.nan, rate)
+    median, scatter = ambiguity_rates(times, rate)
+    return times, phases, TWO_PI * float(f_ref) * median, TWO_PI * float(f_ref) * scatter
+
+
+def _connect(reference: tuple, times) -> tuple:
+    """:func:`connect_phases` through the solutions ``(time, phase[, rate, rate_error])`` of one reference."""
+    rates = reference[2] if len(reference) > 2 else None
+    errors = reference[3] if len(reference) > 3 else None
+    return connect_phases(reference[0], reference[1], times, rates, errors)
 
 
 def differential_phase(first: tuple, second: tuple, max_gap: Optional[float], window: float) -> Optional[tuple]:
@@ -537,12 +637,12 @@ def differential_phase(first: tuple, second: tuple, max_gap: Optional[float], wi
     seconds (:func:`running_mean`). Returns ``(times, difference)`` sorted in time, or None with fewer than two
     samples.
     """
-    (ta, pa), (tb, pb) = first, second
+    ta, pa, tb, pb = first[0], first[1], second[0], second[1]
     if ta.size == 0 or tb.size == 0:
         return None
     limit = np.inf if max_gap is None else float(max_gap)
-    pa_at_b, gap_b = connect_phases(ta, pa, tb)
-    pb_at_a, gap_a = connect_phases(tb, pb, ta)
+    pa_at_b, gap_b = _connect(first, tb)
+    pb_at_a, gap_a = _connect(second, ta)
     times = np.concatenate([ta, tb])
     raw = np.concatenate([pb_at_a - pa, pb - pa_at_b])
     keep = np.concatenate([gap_a, gap_b]) <= limit
@@ -568,18 +668,23 @@ def connected_receiver_phase(first: tuple, second: Optional[tuple], x: float, ti
     """
     times = np.asarray(times, dtype=np.float64)
     if second is None or second[0].size == 0:
-        return connect_phases(*first, times)[0]
+        return _connect(first, times)[0]
     if first[0].size == 0:
-        return connect_phases(*second, times)[0]
+        return _connect(second, times)[0]
     delta = differential_phase(first, second, max_gap, window)
     if delta is None:
         nearer = first if x <= 0.5 else second
-        return connect_phases(*nearer, times)[0]
+        return _connect(nearer, times)[0]
     dt, dd = delta
     moved_t = np.concatenate([first[0], second[0]])
     moved_p = np.concatenate([first[1] + x * np.interp(first[0], dt, dd),
                               second[1] - (1.0 - x) * np.interp(second[0], dt, dd)])
-    return connect_phases(moved_t, moved_p, times)[0]
+    rates = errors = None
+    if len(first) > 3 and len(second) > 3 and first[2] is not None and second[2] is not None:
+        # Both references' rates, in time order: the difference between them is a slow term next to a clock rate.
+        rates = np.concatenate([first[2], second[2]])
+        errors = np.concatenate([first[3], second[3]])
+    return connect_phases(moved_t, moved_p, times, rates, errors)[0]
 
 
 def connection_rates(phase, times, group, f_ref, max_gap: float = 3 * DERIVED_CADENCE) -> np.ndarray:
@@ -608,9 +713,10 @@ def _connected_fringe(ta, tb, ids_a, ids_b, x: Optional[float], antenna, spw, t,
     for key in np.unique(group):
         points = np.flatnonzero(group == key)
         ant, sp = int(antenna[points[0]]), int(spw[points[0]])
+        freq = float(ta.spw_chan_freq[sp, ta.spw_chan_freq.shape[1] // 2])
         for hand in range(2):
-            first = reference_solutions(ta, ids_a, ant, sp, hand)
-            second = None if tb is None else reference_solutions(tb, ids_b, ant, sp, hand)
+            first = reference_solutions(ta, ids_a, ant, sp, hand, f_ref=freq)
+            second = None if tb is None else reference_solutions(tb, ids_b, ant, sp, hand, f_ref=freq)
             value = connected_receiver_phase(first, second, 0.0 if x is None else x, t[points], max_gap, window)
             usable = np.isfinite(value)
             phase[points[usable], hand] = value[usable]
@@ -811,7 +917,7 @@ def _derive_cached(sources: tuple, x: Optional[float], receiver: str, times: np.
     stamp = out_path.with_name(out_path.name + ".json")
     signature = _signature(sorted({path for path, _ in sources}),
                            [sources, None if x is None else round(x, 9), receiver, times.size, float(times[0]),
-                            float(times[-1]), max_gap, rates, window])
+                            float(times[-1]), max_gap, rates, window, ("ambiguity", AMBIGUITY_WINDOW)])
     if out_path.is_dir() and stamp.is_file() and json.loads(stamp.read_text()).get("signature") == signature:
         return True
     second = sources[1] if len(sources) > 1 else None
@@ -874,6 +980,8 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
     * every receiver without solutions of its own takes a derived table (:func:`interpolated_table`) with the
       phases connected: ``interpolate`` between the two references nearest to it on the sky, any other
       strategy from the references the table was solved on, pooled in time;
+    * a field further than ``max_separation`` from every reference, not a receiver, takes none of it (a flux
+      calibrator on the other side of the sky solves its own phases);
     * the table as solved keeps the fields left (none: it leaves the chain).
 
     ``interpolate`` also pairs the per-reference self-calibration tables (``selfcal_<source>``,
@@ -903,6 +1011,8 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
             if source in refs and table.gainfield == source:
                 per_kind.setdefault(kind, {})[source] = table
     transfer = _transfer_tables(chain, refs) if connect else []
+    far = set(distant_sources([n for n in every if n not in plan.receivers], plan.references, coords,
+                              float(getattr(plan, "max_separation", MAX_SEPARATION))))
     own: dict = {}
     for table, _, fields in transfer:
         mine = [name for name in fields if name in every and _applies_to(table, name)]
@@ -916,6 +1026,12 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
                     "; ".join(f"{t.cal_type}: {', '.join(sorted(own[id(t)]))}" for t, _, _ in transfer
                               if own.get(id(t))))
     replaced: dict = {id(table): set(names) for table, names in ((t, own.get(id(t), set())) for t, _, _ in transfer)}
+    for table, _, _ in transfer:
+        left = {name for name in far if name not in replaced[id(table)] and _applies_to(table, name)}
+        if left:
+            logger.info("phaseref: {} take(s) no {} (further than {:.0f} deg from {})", ", ".join(sorted(left)),
+                        table.cal_type, plan.max_separation, ", ".join(plan.references))
+            replaced[id(table)] |= left
     for receiver in plan.receivers:
         if receiver not in every:
             continue

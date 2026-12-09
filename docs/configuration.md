@@ -319,6 +319,8 @@ Controls `obs.selfcal`. Not implemented for the CASA backend yet — see
 | `check_refine` | bool or list | `true` | Phase-self-calibrate a check source the phase referencing detects at `check_min_snr` or more, and apply its phases to the targets (its own images stay phase-referenced: the check). A list names the check sources allowed to do so; the others stay pure checks (e.g. a phase calibrator demoted to check source) |
 | `check_min_snr` | float | `20.0` | Peak of the check source's phase-referenced robust-0 image over the thermal noise its weights predict, needed for `check_refine` |
 | `check_solint` | string | `"30min"` | Solution interval of the check source's phase self-calibration |
+| `check_max_separation` | float | `1.0` | Degrees. Each target takes the phases of one check source at most: the nearest, if it is within this and closer to the target than the target's phase calibrator. Phases from further away correct another direction (GG087A: J1925+2106, 3 deg away, cost the target 12% of its flux) |
+| `max_anchor_shift` | float | `0.2` | The held stations (the e-MERLIN antennas set on 3C286) may move the median amplitude correction of the other stations by this much in any subband; beyond it their scale is not trusted, the amplitudes are solved again with nothing held, and the report records `anchor_refused`. 0 turns the guard off |
 
 ### `[imaging]`
 

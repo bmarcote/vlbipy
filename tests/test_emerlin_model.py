@@ -205,3 +205,18 @@ def test_a_resumed_run_takes_the_roles_an_earlier_run_inferred():
     namespace._obs = obs
     assert namespace.reuse_source_roles() == {"FF": SourceType.FRINGE_FINDER}
     assert adopted == [({"FF": SourceType.FRINGE_FINDER}, False)]
+
+
+@pytest.mark.parametrize("factors, expected", [({}, []), ({"DA": {"0": [1.1, 1.1]}}, ["DA"]),
+                                               ({"DA": {}, "KN": {}, "JB": {}}, ["DA", "KN", "JB"])])
+def test_only_the_antennas_the_table_solved_are_held(tmp_path, factors, expected):
+    """GG087A: no 3C286 data to solve on, the table held every e-MERLIN antenna and Jb at unit gain, and
+    self-calibration then scaled the whole array to Jb's a-priori amplitudes (its ANTAB 3x off)."""
+    import json
+    from vlbipy.namespaces import emerlin_antennas
+    table = tmp_path / "x.emgain"
+    table.mkdir()
+    Path(f"{table}.json").write_text(json.dumps({"factors": factors, "filled": {"DA": 32, "KN": 32, "JB": 32}}))
+    obs = SimpleNamespace(gaintables=[CalTable(cal_type="emgain", path=str(table))],
+                          metadata=SimpleNamespace(antennas={"EF": 0, "DA": 1, "KN": 2, "JB": 3}), config={})
+    assert emerlin_antennas(obs) == expected

@@ -421,7 +421,8 @@ def emerlin_antennas(obs) -> list[str]:
     """The e-MERLIN antennas of the array whose amplitudes the ``emgain`` table set, as named in the data: the
     outstations and Jb, or only the outstations with ``[calibration.emerlin].hold_reference``. Empty without an
     ``emgain`` table in the chain. Self-calibration holds their amplitudes."""
-    if not any(t.cal_type == "emgain" for t in obs.gaintables):
+    table = next((t for t in obs.gaintables if t.cal_type == "emgain"), None)
+    if table is None:
         return []
     names = list(obs.metadata.antennas) if obs.metadata else []
     outstations = {s.lower() for s in CalibrateNamespace.EMERLIN_OUTSTATIONS}
@@ -429,6 +430,23 @@ def emerlin_antennas(obs) -> list[str]:
     if not obs.config.get("calibration", {}).get("emerlin", {}).get("hold_reference", False):
         reference = CalibrateNamespace.EMERLIN_REFERENCE.lower()
         chosen += [n for n in names if n.lower().startswith(reference)][:1]
+    # Only the antennas the table actually solved are set against the flux calibrator. The record next to the
+    # table lists them (``factors``); the others it holds at unit gain (``filled``), at their a-priori amplitudes.
+    # Holding those would pin the whole array to one station's a-priori calibration: GG087A, where 3C286 left no
+    # e-MERLIN data to solve on, held Jb - its ANTAB 3x off - and every other station was scaled x0.57.
+    record = Path(f"{getattr(table, 'path', '') or ''}.json")
+    if getattr(table, "path", "") and record.is_file():
+        try:
+            solved = {str(name).lower() for name in (json.loads(record.read_text()).get("factors") or {})}
+        except (OSError, ValueError):
+            solved = None
+        if solved is not None:
+            held = [n for n in chosen if n.lower() in solved]
+            dropped = [n for n in chosen if n.lower() not in solved]
+            if dropped:
+                logger.warning("e-MERLIN flux scale: {} not solved against the flux calibrator; self-calibration "
+                               "does not hold {}", ", ".join(dropped), "them" if len(dropped) > 1 else "it")
+            return held
     return chosen
 
 
@@ -1443,9 +1461,16 @@ class CalibrateNamespace(Namespace):
         amplitude. The ``emgain`` table enters the apply chain and corrects only those antennas; self-calibration
         then holds their amplitudes (:meth:`emerlin_antennas`), so the rest of the array is scaled to them.
 
+        Before solving, the unflagged data of ``field`` on the baselines among them are counted
+        (:func:`vlbipy.solvers.fluxcheck.coverage`): with fewer than three antennas left with data there is
+        nothing to solve, and the e-MERLIN antennas stay with the rest of the array (a-priori amplitudes, then
+        self-calibration with nothing held) instead of being held at a table of unit gains. Antennas without
+        data are left out of the solve. ``field`` is solved with the chain as it applies to it
+        (:meth:`transfer_chain`): no phase-referenced table, as it is far from every reference source.
+
         Once applied, the calibrated amplitudes of ``field`` on those baselines are compared with the model in
-        every subband and hand (:meth:`emerlin_check`); the self-calibration repeats the check at its end.
-        Re-running the step replaces the previous table.
+        every subband and hand and plotted against it (:meth:`emerlin_check`); the self-calibration repeats the
+        check at its end. Re-running the step replaces the previous table.
         """
         obs = self._obs
         present = {n.lower(): n for n in (obs.metadata.antennas if obs.metadata else {})}
@@ -1477,11 +1502,16 @@ class CalibrateNamespace(Namespace):
             obs._state.mark_complete("emerlin_scale", outputs=["no model"])
             return None
         obs.drop_gaintables({"emerlin_scale"})
+        selected = self._emerlin_coverage(field, antennas, jb)
+        if selected is None:
+            obs._state.mark_complete("emerlin_scale", outputs=[f"no {field} data on the e-MERLIN baselines"])
+            return None
+        antennas, jb = selected
         nspw = int(obs.metadata.freq_setup.n_subbands) if obs.metadata.freq_setup else 0
         logger.info("emerlin_scale: {} on the baselines among {} and {} (model {})", field, ", ".join(antennas), jb,
                     Path(model).name)
         table = self._backend.calibrate.emerlin_scale(
-            self._code, field, antennas, jb, model=model, gaintable=list(obs.gaintables),
+            self._code, field, antennas, jb, model=model, gaintable=self.transfer_chain(),
             callib=obs.config.get("calibration", {}).get("callib", False),
             hold_reference=bool(cfg.get("hold_reference", False)), phase_solint=str(cfg.get("phase_solint", "30s")),
             minsnr=float(cfg.get("minsnr", 3.0)), nspw=nspw)
@@ -1494,6 +1524,38 @@ class CalibrateNamespace(Namespace):
         self.emerlin_check(stage="emerlin_scale")
         obs._state.mark_complete("emerlin_scale", outputs=["emgain"])
         return table
+
+    def _emerlin_coverage(self, field: str, antennas: list, reference: str) -> Optional[tuple]:
+        """``(outstations, reference)`` with unflagged data of ``field`` on the baselines among them, or None
+        when fewer than three antennas have any (warned). The reference stays Jb when it has data, else the
+        outstation with the most. Counting needs the measurement set; without it everything is kept."""
+        from ..solvers.fluxcheck import coverage
+        members = [*antennas, reference]
+        if not self._backend.requires_data_files:
+            return list(antennas), reference
+        try:
+            cover = coverage(self._backend.ms_path(self._code), field, members)
+        except Exception as exc:  # noqa: BLE001 - the solve itself reports what it cannot do
+            logger.warning("emerlin_scale: could not count the {} data on the e-MERLIN baselines ({})", field, exc)
+            return list(antennas), reference
+        cells = {name: int(cover["antennas"].get(name, 0)) for name in members}
+        with_data = [name for name in members if cells[name] > 0]
+        logger.info("emerlin_scale: unflagged {} visibilities on the e-MERLIN baselines: {} in total; per antenna "
+                    "{}; per subband {}", field, cover["total"], ", ".join(f"{n} {c}" for n, c in cells.items()),
+                    ", ".join(f"spw{s} {c}" for s, c in sorted(cover["spws"].items())) or "none")
+        if len(with_data) < 3:
+            warnings.warn(f"{self._code}: {field} has no usable data on the baselines among the e-MERLIN antennas "
+                          f"(unflagged visibilities: {', '.join(f'{n} {c}' for n, c in cells.items())}): their "
+                          "amplitudes cannot be set against its model. They keep their a-priori amplitudes and are "
+                          "self-calibrated like the rest of the array")
+            return None
+        dropped = [name for name in members if name not in with_data]
+        if dropped:
+            logger.warning("emerlin_scale: {} without {} data: left out of the solve (a-priori amplitudes, "
+                           "self-calibrated like the rest of the array)", ", ".join(dropped), field)
+        if reference not in with_data:
+            reference = max((n for n in antennas if n in with_data), key=lambda n: cells[n])
+        return [n for n in antennas if n in with_data and n != reference], reference
 
     def emerlin_check(self, *, stage: str = "") -> dict:
         """Compare the calibrated amplitudes of the flux calibrator on the e-MERLIN baselines with its model.
@@ -1526,6 +1588,18 @@ class CalibrateNamespace(Namespace):
             return {}
         tolerance = float(cfg.get("check_tolerance", 0.05))
         report.update(stage=stage, tolerance=tolerance)
+        try:
+            from ..solvers.fluxcheck import model_plot
+            plot = model_plot(self._backend.ms_path(self._code), field, members, model,
+                              Path(obs.work_dir) / "plots" / "emerlin" /
+                              f"{self._code}.emerlin{'_' + stage if stage else ''}.{field}.png",
+                              title=f"{self._code}: {field} on the e-MERLIN baselines{' after ' + stage if stage else ''}"
+                                    " - calibrated data (colour) and model (black)")
+            if plot is not None:
+                report["plot"] = str(plot)
+                logger.info("emerlin_check: {} against its model on the e-MERLIN baselines: {}", field, plot)
+        except Exception as exc:  # noqa: BLE001 - the numbers stand without the picture
+            logger.warning("emerlin_check: could not plot {} against its model ({})", field, exc)
         name = f"emerlin_check_{stage}.json" if stage else "emerlin_check.json"
         Path(obs.work_dir, name).write_text(json.dumps(report, indent=2), encoding="utf-8")
         spws = sorted(report["spws"], key=int)
@@ -3884,6 +3958,7 @@ class SelfcalNamespace(Namespace):
             model_components=int(kwargs.pop("model_components",
                                             cfg.get("model_components", difmap.DEFAULT_MAX_COMPONENTS)) or 1),
             structure_components=int(cfg.get("structure_components", 3) or 0),
+            max_anchor_shift=float(cfg.get("max_anchor_shift", difmap.MAX_ANCHOR_SHIFT) or 0.0),
             **{**_search_settings(img_cfg), **kwargs})
         _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
         apply_to = self._apply_to(src)
@@ -4119,7 +4194,10 @@ class SelfcalNamespace(Namespace):
         Its table (``selfphase_<source>``) is applied to the targets only: the check source's own images stay
         phase-referenced, the check of the transfer. ``[selfcal].check_refine`` (true; or the names of the check
         sources allowed to refine, the others stay pure checks), ``check_min_snr`` (20) and ``check_solint``
-        ("30min"). Returns ``{source: report}``; a failure warns and leaves the targets as they were.
+        ("30min"). Each target takes one check source at most, the one :meth:`_check_assignment` picks: its
+        corrections are what the phase referencing left wrong in *its* direction, so one far from the target
+        corrects it wrongly, and two applied in turn correct what they both see twice. Returns
+        ``{source: report}``; a failure warns and leaves the targets as they were.
         """
         from ..backends import difmap
         from ..errors import StaleCalibrationError
@@ -4138,6 +4216,15 @@ class SelfcalNamespace(Namespace):
                             ", ".join(left))
             checks = [name for name in checks if name in allowed]
         if not checks or not targets or not refine:
+            return {}
+        assignment = self._check_assignment(checks, targets)
+        left = [name for name in checks if name not in assignment]
+        if left:
+            logger.info("selfcal: check source(s) {} refine no target (another is nearer, or they are further "
+                        "from it than its phase calibrator or [selfcal].check_max_separation): phase-referenced "
+                        "check only", ", ".join(left))
+        checks = [name for name in checks if name in assignment]
+        if not checks:
             return {}
         settings = difmap.imaging_settings(obs.config.get("imaging", {}))
         out_dir = Path(obs.work_dir) / "selfcal"
@@ -4168,12 +4255,38 @@ class SelfcalNamespace(Namespace):
             reports[name] = report
             if report.get("used") and Path(report["table"]).is_dir():
                 obs.add_gaintable(CalTable(cal_type=f"selfphase_{name}", path=report["table"], field=name,
-                                           gainfield=name, interp="linear", apply_to=",".join(targets), snr=0.0),
-                                  step)
+                                           gainfield=name, interp="linear", apply_to=",".join(assignment[name]),
+                                           snr=0.0), step)
                 logger.info("selfcal[{}]: check source at SNR {:.0f}; its phases ({}) go to {}", name, report["snr"],
-                            report["solint"], ", ".join(targets))
+                            report["solint"], ", ".join(assignment[name]))
             obs._state.mark_complete(step, outputs=[t.path for t in obs.gaintables if t.step == step])
         return reports
+
+    def _check_assignment(self, checks: list, targets: list) -> dict:
+        """``{check source: [targets]}``: the check source whose phases refine each target.
+
+        A target takes the check source nearest to it on the sky, and only one that is closer to it than its phase
+        calibrator (the nearest phase-reference source) and within ``[selfcal].check_max_separation`` (1 deg):
+        further away, its corrections are not those of the target's direction (GG087A: J1925+2106, 3 deg off with
+        30 deg rms of phase corrections, cost the target 12% of its flux on top of the nearby check source's).
+        Without coordinates, the first check source refines every target, the others none.
+        """
+        from ..phaseref import separation_deg
+        obs = self._obs
+        coords = dict(getattr(obs.metadata, "source_coords", None) or {}) if obs.metadata else {}
+        if not all(name in coords for name in list(checks) + list(targets)):
+            return {checks[0]: list(targets)} if checks else {}
+        limit = float(self._config().get("check_max_separation", 1.0))
+        references = [name for name in obs.phaseref_plan().references if name in coords]
+        out: dict = {}
+        for target in targets:
+            reach = limit
+            if references:
+                reach = min(reach, min(separation_deg(coords[r], coords[target]) for r in references))
+            near = sorted((separation_deg(coords[c], coords[target]), c) for c in checks)
+            if near and near[0][0] <= reach:
+                out.setdefault(near[0][1], []).append(target)
+        return out
 
     def _snapshot_preselfcal(self) -> list[str]:
         """Save every source's radplot data as calibrated before self-calibration (drawn grey under the final

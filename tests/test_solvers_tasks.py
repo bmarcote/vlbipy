@@ -1293,6 +1293,22 @@ def test_setjy_fills_an_unwritten_model_column_and_the_check_finds_the_gains(sim
         for entry in check["spws"][spw].values():
             ratios = [entry["antennas"][f"A{i}"] for i in range(NANT)]
             np.testing.assert_allclose(ratios, amplitude, rtol=1e-4)
+    # The data counted before the solve, and the picture of data against model after it.
+    from vlbipy.solvers.fluxcheck import coverage, model_plot
+    cover = coverage(ms, "CAL", ["A0", "A1", "A2"])
+    assert set(cover["antennas"]) == {"A0", "A1", "A2"} and cover["total"] > 0
+    assert sorted(cover["spws"]) == list(range(NSPW))
+    assert coverage(ms, "NOPE", ["A0", "A1"])["total"] == 0
+    tb.open(str(ms), nomodify=False)
+    flags = tb.getcol("FLAG")
+    a1, a2 = tb.getcol("ANTENNA1"), tb.getcol("ANTENNA2")
+    flags[..., (a1 == 1) | (a2 == 1)] = True
+    tb.putcol("FLAG", flags)
+    tb.close()
+    cover = coverage(ms, "CAL", ["A0", "A1", "A2"])
+    assert cover["antennas"]["A1"] == 0 and cover["antennas"]["A0"] > 0
+    png = model_plot(ms, "CAL", [f"A{i}" for i in range(NANT)], image, Path(ms).parent / "plots" / "cal.png")
+    assert png is not None and png.stat().st_size > 10000
 
 
 def test_a_new_model_column_holds_the_unit_model_everywhere(sim):

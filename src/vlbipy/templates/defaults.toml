@@ -37,6 +37,7 @@ max_gap = 600.0             # seconds; furthest a reference is carried in time t
 rates = "connect"           # connect: rates correct their own scan, phases connected between scans (receivers);
                             # extrapolate: CASA's rate-aware interpolation everywhere
 differential_window = 1200.0  # interpolate + connect: smoothing of the references' phase difference (s)
+max_separation = 10.0       # deg; a source further from every reference is not phase-referenced (e.g. 3C286)
 
 [import]
 scan_gap = 15                # seconds; gap defining a new scan boundary
@@ -348,6 +349,10 @@ check_refine = true          # phase-self-calibrate a check source detected at c
                              # or a list of the check sources allowed to (the others stay pure checks)
 check_min_snr = 20.0         # peak / thermal noise of the check source's phase-referenced robust-0 image
 check_solint = "30min"       # solution interval of the check source's phase self-calibration
+check_max_separation = 1.0   # deg; a target takes its nearest check source only, and only one this close and
+                             # closer to it than its phase calibrator
+max_anchor_shift = 0.2       # held stations (e-MERLIN) moving the others' median amplitude by more than this
+                             # are not trusted: the calibrator is solved again with nothing held (0: off)
 time_amplitude_transfer = false   # also apply a phase calibrator's time curve to its targets/check sources (off:
                                   # solved against its own model it carries some of its structure; on EB104G it
                                   # made the check source worse)
