@@ -25,6 +25,7 @@ the rules of thumb, and how to tell good results from bad. It is software-agnost
 | `references/imaging-selfcal.md` | imaging parameters, model fitting, self-calibration strategy, amplitude corrections, imaging pitfalls |
 | `references/special-modes.md` | phase referencing and astrometry, spectral line, polarimetry, wide field, multi-epoch, frequency notes |
 | `references/arrays-and-stations.md` | SFXC vs DiFX, archives and file formats, station notes (dated field notes) |
+| `references/calibration-accuracy.md` | flux scale and phase transfer: which fields take which solutions, phase connection between scans, check sources, held stations, comparing two reductions |
 | `references/diagnostics.md` | symptom -> likely cause -> action |
 | `references/quick-numbers.md` | the numbers to carry around |
 
@@ -215,10 +216,11 @@ scan goes; `references/flagging-and-noise.md`). Redo S9-S11 on the cleaner data.
 amplitude per antenna and subband (zero phase) levelling the subbands, with **both hands levelled together** -
 station-based gains downstream (difmap) cannot correct an RCP/LCP offset.
 
-### S13 - Apply the calibration
-Bandpass and instrumental delays to everyone; calibrators take their own phase solutions; targets and check sources
-take their phase calibrator's solutions interpolated in time (rate-aware). Several calibrators around a target
-(MultiView) need interpolation in position too.
+### S13 - Apply the calibration -> `references/calibration-accuracy.md`
+Bandpass and instrumental delays to everyone; calibrators take their own phase solutions; **only** targets and check
+sources take their phase calibrator's solutions, interpolated in time with the phase connected on the turn the
+(median) rates predict. Any other source (fringe finders, a flux calibrator) takes none of them: wrong phases there,
+and their gaps flag its data. Several calibrators around a target (MultiView) need interpolation in position too.
 
 ### S14 - Re-weighting
 Weights should reflect each baseline's real noise. Recompute them from the scatter of the calibrated data along time
@@ -241,11 +243,12 @@ Fringe finders first (each on data carrying the earlier ones' amplitude correcti
 Start from a simple model (a circular Gaussian fitted to the visibilities is often best), compare model and data before
 solving, phase-only first with long intervals shortening as the model improves, amplitude only when the model follows
 the data, starting with one solution per antenna for the whole run (gscale) then per subband. Judge by image S/N =
-peak/rms, residuals and quieter solutions. Typical EVN amplitude factors 0.8-1.2; record them (JSON). The calibrator's
-amplitude table goes to every field; its phase and time-dependent amplitude curves stay with the source they were
-solved on unless the transfer is shown to help. **e-MERLIN outstations in EVN runs:** set their flux scale on 3C286 with
-the e-MERLIN model first (Jb solved with them), then hold their amplitudes while their phases self-calibrate
-(`references/amplitude-calibration.md`).
+peak/rms, residuals and quieter solutions. Typical EVN amplitude factors 0.8-1.2; record them (JSON). A fringe
+finder's amplitude table goes to every field, the phase calibrator's tables to itself, the targets and check sources
+only; time-dependent amplitude curves stay with the source they were solved on unless the transfer is shown to help. **e-MERLIN outstations in EVN runs:** set their flux scale on 3C286 with
+the e-MERLIN model first (Jb solved with them; only amplitudes leave 3C286), then hold the antennas it solved while
+their phases self-calibrate (`references/amplitude-calibration.md`). Never hold antennas the solve had no data for,
+and refuse a hold that moves the rest of the array by more than ~20% (`references/calibration-accuracy.md`).
 
 ### S18 - Image the target
 1. Flag deeply: calibrated target data should look like noise plus signal per baseline.

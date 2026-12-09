@@ -12,6 +12,8 @@
 - Correlated channels: variance of an n-channel average = sigma^2 (1 + 2 rho1) / n; SFXC rho1 ~ 0.5.
 - Position error (thermal): ~ theta_beam / (2 S/N).
 - Coherence time: ~4-6 min at 1.4-8 GHz, ~1-2 min at 22 GHz, <~30 s at 43 GHz.
+- Phase turned between two calibrator scans: rate x gap; 2 mHz x 360 s = 0.72 turn. Beyond 1/2 turn the shorter way
+  round connects it wrong: take the turns from the median rate.
 - Smearing: radial ~ (dnu/nu) r; tangential ~ 7.3e-5 rad/s x dt x r.
 - Fringe-fit S/N: >~10 for the instrumental delay; 5-7 (faint) to >=10 (bright) for the global fringe fit; false
   detections grow fast below ~5. Inverse phase referencing: target S/N > 7 (down to > 3 if it recovers more baselines).

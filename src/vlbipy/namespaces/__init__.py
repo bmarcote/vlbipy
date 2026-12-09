@@ -432,8 +432,8 @@ def emerlin_antennas(obs) -> list[str]:
         chosen += [n for n in names if n.lower().startswith(reference)][:1]
     # Only the antennas the table actually solved are set against the flux calibrator. The record next to the
     # table lists them (``factors``); the others it holds at unit gain (``filled``), at their a-priori amplitudes.
-    # Holding those would pin the whole array to one station's a-priori calibration: GG087A, where 3C286 left no
-    # e-MERLIN data to solve on, held Jb - its ANTAB 3x off - and every other station was scaled x0.57.
+    # Holding those would pin the whole array to one station's a-priori calibration: with no e-MERLIN data on 3C286
+    # to solve on, Jb was held - its ANTAB 3x off - and every other station was scaled x0.57.
     record = Path(f"{getattr(table, 'path', '') or ''}.json")
     if getattr(table, "path", "") and record.is_file():
         try:
@@ -3888,14 +3888,19 @@ class SelfcalNamespace(Namespace):
         return dict(self._obs.config.get("selfcal", {}))
 
     def _apply_to(self, source: str) -> str:
-        """Fields a calibrator's solutions are applied to (the phase-reference plan, or the FFs' every field)."""
+        """Fields a calibrator's solutions are applied to.
+
+        A fringe finder's: every field. A phase-reference source's: itself and the fields it serves, the targets
+        and check sources (:meth:`vlbipy.phaseref.PhaseRefPlan.apply_to`), never a fringe finder or another
+        calibrator. Any other source's: itself only.
+        """
         obs = self._obs
         finders = {s.name for s in obs.sources.fringe_finders}
         if source in finders:
             return ""
         names = obs.metadata.source_names if obs.metadata else list(obs.sources.names)
         planned = obs.phaseref_plan().apply_to(source, names)
-        return planned if planned is not None else ",".join(n for n in names if n not in finders)
+        return planned if planned is not None else source
 
     def calibrator(self, target: TargetLike = None, *, force: bool = False, transfer_phases: Optional[bool] = None,
                    **kwargs) -> SelfcalResult:
@@ -4267,8 +4272,8 @@ class SelfcalNamespace(Namespace):
 
         A target takes the check source nearest to it on the sky, and only one that is closer to it than its phase
         calibrator (the nearest phase-reference source) and within ``[selfcal].check_max_separation`` (1 deg):
-        further away, its corrections are not those of the target's direction (GG087A: J1925+2106, 3 deg off with
-        30 deg rms of phase corrections, cost the target 12% of its flux on top of the nearby check source's).
+        further away, its corrections are not those of the target's direction (a check source 3 deg off, with
+        30 deg rms of phase corrections, cost a target 12% of its flux on top of the nearby check source's).
         Without coordinates, the first check source refines every target, the others none.
         """
         from ..phaseref import separation_deg

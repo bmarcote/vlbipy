@@ -259,7 +259,7 @@ def test_the_amplitude_corrections_reach_every_field_and_the_band_part_the_recei
 
 
 def test_anchor_shift_measures_how_far_the_held_stations_move_the_others():
-    """GG087A: Jb held, every other station x0.57 in 14 subbands: a 43% move of the array's flux scale."""
+    """Jb held, every other station x0.57 in 14 subbands: a 43% move of the array's flux scale."""
     from vlbipy.backends.difmap import anchor_shift
     report = {"stations": [{"station": "JB", "has_data": True}, {"station": "EF", "has_data": True},
                            {"station": "MC", "has_data": True}, {"station": "MP", "has_data": False}],

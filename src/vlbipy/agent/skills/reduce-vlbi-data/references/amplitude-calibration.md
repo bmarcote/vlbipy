@@ -60,7 +60,9 @@ solves one gain per station (difmap) can correct an RCP/LCP offset.
 The outstations (Cm, Da, De, Kn, Pi) lack reliable a-priori Tsys and their subbands often differ by large factors.
 
 - **When:** only if e-MERLIN outstations are in the array and 3C286 was observed. Jb alone does **not** trigger it
-  (Jb observes in plain EVN runs); Jb is excluded only from that presence check.
+  (Jb observes in plain EVN runs); Jb is excluded only from that presence check. Then count the unflagged 3C286 data
+  on the e-MERLIN baselines per antenna and subband: with fewer than three antennas with data skip it (no closed
+  triangle), and never let a phase-calibrator table reach 3C286, whose gaps flag it (`calibration-accuracy.md`).
 - **Model:** 3C286 is slightly resolved on e-MERLIN baselines: use the e-MERLIN model image of the band (CASA
   `*.model.tt0` or AIPS `.ICL001` images; shipped with the eMCP pipeline and with vlbipy), scaled channel by channel to
   the Perley & Butler (2017) spectrum.
@@ -69,8 +71,11 @@ The outstations (Cm, Da, De, Kn, Pi) lack reliable a-priori Tsys and their subba
   antenna, subband and hand over all 3C286 scans**, on the baselines among the e-MERLIN antennas **including Jb**
   (Jb is solved with the outstations, not held at 1). Subbands where e-MERLIN did not observe take the nearest
   observed subband's gains (spwmap).
+- **Only amplitudes** go to the other sources (write the gains as their modulus): the phases solved on 3C286 only
+  average its own data coherently.
 - **Check:** after applying, the calibrated 3C286 amplitudes on those baselines should match the model in every
-  subband and hand within a few per cent. Transfer to the other calibrators and compare with their known fluxes.
+  subband and hand within a few per cent; plot amplitude and phase against time and frequency per e-MERLIN baseline,
+  data over model. Transfer to the other calibrators and compare with their known fluxes.
 - **Resolved-out flux of 3C286:** the model is scaled to the full Perley-Butler flux, but e-MERLIN resolves out part
   of it even on its shortest baseline. The e-MERLIN CASA pipeline (eMCP, current `casa6` branch, `calc_eMfactor`)
   multiplies the fluxes bootstrapped to the other calibrators by `eMfactor = 1 / (1 + rho)`, with
@@ -79,7 +84,9 @@ The outstations (Cm, Da, De, Kn, Pi) lack reliable a-priori Tsys and their subba
   applies depends on the procedure: it corrects a bootstrap through `fluxscale`; a solve made directly against the
   scaled model carries the same bias in its gains. vlbipy does not apply it (yet).
 - **Afterwards:** the e-MERLIN antennas **hold their amplitudes** during the full-array self-calibration (they carry
-  each subband's flux scale; the rest of the array is scaled to them) while **their phases are still solved**. A
+  each subband's flux scale; the rest of the array is scaled to them) while **their phases are still solved**. Hold
+  only the antennas the solve actually solved: unit gains from a solve without data would anchor the array to their
+  a-priori amplitudes. A
   self-cal "fix antenna" option that holds phases too (difmap's `selfant` fix) is not what you want.
 
 ## Amplitude corrections from self-calibration (S17)

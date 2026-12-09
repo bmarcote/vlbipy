@@ -48,7 +48,8 @@ in a later `vlbipy report` (the all-source survey is in memory).
 | What did the distribution flagging remove? | `ai/CODE.ai_flag_distribution.flags.txt` (+ report) |
 | Which scan and antennas solved the delays? | `.cal_selection.json` |
 | Self-cal corrections per antenna/subband | `selfcal/CODE.SOURCE.gains.json` |
-| e-MERLIN flux scale check | `emerlin_check_<stage>.json` |
+| e-MERLIN flux scale check | `emerlin_check_<stage>.json`; amplitude and phase vs time and frequency against the 3C286 model in `plots/emerlin/` |
+| Which tables each field received | the log lines `phaseref:` (derived tables per target and check source; fields that take nothing from the phase calibrator) |
 | Model pass before/after | `ai/CODE.model_pass.json` |
 | Step status and outputs | `.pipeline_state.json` (or `vlbipy pipeline --list-steps -p CODE`) |
 | Multi-epoch fluxes and image statistics | `combined/<name>.campaign.json` |

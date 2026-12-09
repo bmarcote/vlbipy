@@ -65,8 +65,14 @@ the long baselines limits what the target image can achieve on them.
 
 ## Transfer to the targets (S13)
 
-- Interpolate each calibrator's delay, rate and phase in time, rate-aware ("ambiguity-aware": the rate connects the
-  phases across the gap). Each target takes **its own** phase calibrator only.
+- Only the **targets and check sources** take the phase calibrator's solutions; every other source takes its own or
+  none (`calibration-accuracy.md`). Each target takes **its own** phase calibrator only.
+- Interpolate the phase between the calibrator scans along the connected phase: the number of turns between two
+  solutions from a robust median of the rates over ~1 h (clock rates of a few mHz turn the phase more than half a
+  turn per cycle), the phase itself linear in time, each scan's rate not extrapolated across the gap
+  (`calibration-accuracy.md`).
+- A check source refines the target only if it is closer to the target than the phase calibrator (within ~1 deg);
+  use the nearest one only.
 - **Several calibrators per target:**
   - one much brighter (but farther): solve on it, apply to the secondary calibrator and the target, then refine with a
     fringe fit on the secondary and transfer that to the target;

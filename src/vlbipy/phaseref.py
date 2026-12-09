@@ -11,11 +11,18 @@ The settings live in ``[phase_referencing]``, next to the optional target -> cal
     max_gap = 600.0          # "interpolate": furthest a reference is carried in time to meet the other one
     rates = "connect"        # "connect" | "extrapolate": how the fringe rates reach the receivers
     differential_window = 1200.0  # "interpolate" + "connect": smoothing of the phase difference of the references [s]
+    max_separation = 10.0    # targets and check sources further than this [deg] from every reference take nothing
 
 The *reference sources* are the ones the phases are solved on and transferred from: the phase calibrators,
 or, with ``inverse``, the targets (inverse phase referencing, for a target bright enough to self-calibrate).
 Only the calibration roles swap: "target" still names the source of interest in every product and report.
-The *receivers* are every other observed field except the fringe finders.
+The *receivers* are the sources the phase referencing serves, and only those: the targets and the check sources
+(with ``inverse``, the phase calibrators and the check sources) within ``max_separation`` of a reference
+(:func:`receivers_of`). No other field ever takes a reference's solutions, whatever the strategy or the rate mode:
+a fringe finder, a flux, bandpass or polarisation calibrator, or a source without a role takes its own fringe
+solutions if it has any, and nothing from the references otherwise (:func:`transfer_chain`,
+:meth:`PhaseRefPlan.apply_to`). Interpolated or connected phases are a model of the atmosphere between the
+references' scans in their direction: anywhere else they are wrong phases, and every gap in them flags data.
 
 With several reference sources:
 
@@ -55,10 +62,10 @@ so both backends and CASA's own applycal apply them like any other table.
     turns the phase makes between two solutions (AIPS CLCAL's ``AMBG``): the running median of the reference's
     rates over :data:`AMBIGUITY_WINDOW` predicts the phase change across the gap, and the measured change is
     put on the branch nearest that prediction. Without it the phase took the shorter way round, wrong whenever
-    the change exceeds half a turn: on GG087A (C band, 6-min cycle) the VLBA's clock rates of 1.2-2.6 mHz
-    turned 150-330 deg per cycle, 42-89% of the VLBA intervals were connected on the wrong turn, and the
-    target vanished from the VLBA baselines (10.6 uJy against 75.5 on the EVN ones; 79.6 once connected on
-    the rates' turn). The prediction is a median over an hour, so the atmospheric rate of one scan, which
+    the change exceeds half a turn: in a global experiment at C band with a 6-min cycle the VLBA's clock rates
+    of 1.2-2.6 mHz turned 150-330 deg per cycle, 42-89% of the VLBA intervals were connected on the wrong turn,
+    and a faint target all but vanished from the VLBA baselines (seven times fainter than on the EVN ones; as
+    bright once connected on the rates' turn). The prediction is a median over an hour, so the atmospheric rate of one scan, which
     predicts the next one worse than nothing at X band, does not decide it: at X band, an atmospheric rate
     measured over a 100-s scan predicts the phase 3 to 6 min later worse than no rate at all, even at a fringe
     SNR above 1000 (V589, 2026-12-02: 46-76 deg rms change between two scans of a calibrator without the
@@ -107,8 +114,8 @@ RATE_MODES = ("connect", "extrapolate")
 #: already decided keeps its strategy when only these change (:meth:`vlbipy.observation.Observation.phaseref_plan`).
 TRANSFER_KEYS = ("max_extrapolation", "max_gap", "rates", "differential_window", "max_separation")
 #: A source further than this [deg] from every reference is not phase-referenced (``max_separation``): its phases
-#: would be those of another part of the sky, and a gap in the references' solutions would flag its data. GG087A:
-#: the e-MERLIN flux calibrator 3C286, 76 deg from J191142+1952, lost every visibility to the transferred table.
+#: would be those of another part of the sky, and a gap in the references' solutions would flag its data (a flux
+#: calibrator 76 deg away lost every visibility to a transferred table).
 MAX_SEPARATION = 10.0
 #: Self-calibration tables registered once per reference source, as ``<kind>_<source>``.
 PER_SOURCE_KINDS = ("selfcal", "selfamp", "selfphase", "joint")
@@ -120,7 +127,7 @@ DERIVED_CADENCE = 30.0
 AMBIGUITY_WINDOW = 3600.0
 #: The turns between two solutions are taken from the rates only where the rates predict the phase change across
 #: the gap to better than this [rad] (the standard error of their median in :data:`AMBIGUITY_WINDOW`, times the
-#: gap): a clock rate is known well from a few scans (GG087A, Br: 2.17 +- 0.07 mHz), rates that are atmospheric
+#: gap): a clock rate is known well from a few scans (a VLBA station's: 2.17 +- 0.07 mHz), rates that are atmospheric
 #: noise around zero are not (V589, X band), and there the shorter way round stays.
 AMBIGUITY_TOLERANCE = np.pi / 2
 TWO_PI = 2.0 * np.pi
@@ -200,7 +207,7 @@ class PhaseRefPlan:
     references : list of str
         The sources the phases are solved on, in solve order (brightest first unless ``order`` says otherwise).
     receivers : list of str
-        The fields that only receive solutions (fringe finders excluded).
+        The fields that receive the references' solutions: targets and check sources (:func:`receivers_of`).
     inverse : bool
         Whether the references are the targets.
     brightness : dict
@@ -240,18 +247,18 @@ class PhaseRefPlan:
                    max_separation=float(data.get("max_separation", MAX_SEPARATION)))
 
     def apply_to(self, source: str, others: Iterable[str]) -> Optional[str]:
-        """The fields the self-calibration tables of reference ``source`` go to; None = the default ones.
+        """The fields the self-calibration tables of reference ``source`` go to; None when it is no reference.
 
-        ``sequential`` and ``time``: itself, the references after it and the receivers. ``interpolate``: itself and
-        the receivers (each reference is calibrated on its own; :func:`transfer_chain` replaces the receivers'
-        copies by the interpolated ones). Otherwise None: every field ``others`` lists.
+        Itself and the receivers, never another field (a fringe finder, a flux calibrator: see the module
+        docstring); with ``sequential`` and ``time`` also the references after it. ``interpolate``:
+        :func:`transfer_chain` replaces the receivers' copies by the interpolated ones.
 
         ``time`` self-calibrates its references in turn too, each on data already corrected by the ones before
         it, so a later reference's tables are a correction to the earlier ones' - interpolated from its own scans,
         they only add noise to an earlier reference, which its own self-calibration had already fit. V589A
         (2026-12-02): J1346-6024's tables, applied back to J1355-6326, raised its rms from 0.97 to 2.2 mJy/beam.
         """
-        if source not in self.references or self.strategy not in ("sequential", "interpolate", "time"):
+        if source not in self.references:
             return None
         later = self.references[self.references.index(source) + 1:] if self.strategy in ("sequential", "time") \
             else []
@@ -310,6 +317,29 @@ def _tangent(ra_deg, dec_deg, ra0_deg, dec0_deg) -> np.ndarray:
     x = np.cos(dec) * np.sin(ra - ra0) / cos_c
     y = (np.cos(dec0) * np.sin(dec) - np.sin(dec0) * np.cos(dec) * np.cos(ra - ra0)) / cos_c
     return np.array([x, y])
+
+
+def receivers_of(observed, roles: dict, references, *, inverse: bool = False, coords: Optional[dict] = None,
+                 limit: float = MAX_SEPARATION) -> tuple[list, list, list]:
+    """Which of ``observed`` take the references' solutions: ``(receivers, others, far)``.
+
+    The receivers are the sources the phase referencing serves - the targets and the check sources; with
+    ``inverse`` (the targets are the references) the phase calibrators and the check sources - that are not
+    references themselves and lie within ``limit`` [deg] of one (:func:`distant_sources`). ``roles`` maps a
+    source to its role (a :class:`~vlbipy.models.SourceType` or its value). ``others`` are the observed sources
+    with any other role, or none, that are not references: fringe finders, flux, bandpass and polarisation
+    calibrators, undeclared sources. ``far`` are the served ones further than ``limit``. Neither ever takes a
+    reference's solutions.
+    """
+    from .models import SourceType
+    served = {SourceType.PHASE_CALIBRATOR if inverse else SourceType.TARGET, SourceType.CHECK_SOURCE}
+    refs = set(references)
+    role = {name: SourceType(value) if not isinstance(value, SourceType) else value
+            for name, value in (roles or {}).items()}
+    wanted = [name for name in observed if name not in refs and role.get(name) in served]
+    others = [name for name in observed if name not in refs and name not in wanted]
+    far = distant_sources(wanted, references, dict(coords or {}), limit)
+    return [name for name in wanted if name not in far], others, far
 
 
 def distant_sources(names, references, coords: dict, limit: float = MAX_SEPARATION) -> list:
@@ -940,6 +970,20 @@ def _without(apply_to: str, every: list, dropped) -> str:
     return ",".join(name for name in names if name not in dropped)
 
 
+#: Per-reference tables registered as ``<kind>_<source>``, solved on that source alone: :data:`PER_SOURCE_KINDS` and
+#: the time-dependent amplitude curve.
+REFERENCE_TABLE_KINDS = PER_SOURCE_KINDS + ("selfampt",)
+
+
+def _reference_of(table: CalTable, refs: set) -> str:
+    """The reference ``table`` was self-calibrated on (``<kind>_<reference>``, solved on it alone), or ""."""
+    for kind in REFERENCE_TABLE_KINDS:
+        source = table.cal_type[len(kind) + 1:] if table.cal_type.startswith(f"{kind}_") else ""
+        if source in refs and table.gainfield == source:
+            return source
+    return ""
+
+
 def _applies_to(table: CalTable, name: str) -> bool:
     return not table.apply_to or name in table.apply_to.split(",")
 
@@ -973,36 +1017,51 @@ def _transfer_tables(chain: list, refs: set) -> list:
 def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
     """The apply chain with the phase-reference transfer resolved: what every field takes from the references.
 
-    ``rates = "connect"`` (default, see the module docstring):
+    Whatever the strategy and the rate mode, a table solved on the references (a fringe fit) reaches three kinds
+    of field, and no other:
 
-    * a field with fringe solutions of its own in a table that carries the phase reference (solved on the
-      references: a fringe fit) takes only those: an entry ``<cal_type>@<field>`` applied to it alone;
-    * every receiver without solutions of its own takes a derived table (:func:`interpolated_table`) with the
-      phases connected: ``interpolate`` between the two references nearest to it on the sky, any other
-      strategy from the references the table was solved on, pooled in time;
-    * a field further than ``max_separation`` from every reference, not a receiver, takes none of it (a flux
-      calibrator on the other side of the sky solves its own phases);
-    * the table as solved keeps the fields left (none: it leaves the chain).
+    * a field with fringe solutions of its own in it takes only those: an entry ``<cal_type>@<field>`` applied
+      to it alone;
+    * a reference without solutions of its own (a later one of ``sequential``) takes the table as solved;
+    * a receiver (:func:`receivers_of`: a target or check source within ``max_separation`` of a reference) takes
+      the references' solutions. With ``rates = "connect"`` (default, see the module docstring) a derived table
+      (:func:`interpolated_table`) with the phases connected: ``interpolate`` between the two references nearest
+      to it on the sky, any other strategy from the references the table was solved on, pooled in time. With
+      ``rates = "extrapolate"`` the table as solved (CASA's rate-aware interpolation), derived for
+      ``interpolate`` only. A receiver whose derived table could not be made takes the table as solved.
 
-    ``interpolate`` also pairs the per-reference self-calibration tables (``selfcal_<source>``,
-    ``selfamp_<source>``, ``selfphase_<source>``, ``joint_<source>``) by kind into a derived table per
-    receiver, whatever ``rates`` says. With ``rates = "extrapolate"`` only ``interpolate`` changes the chain
-    (its receivers' derived tables); any other strategy returns ``tables`` unchanged, as does a receiver whose
-    derived table could not be made.
+    Every other field takes nothing from it: a fringe finder or a calibrator without solutions of its own, a
+    flux or polarisation calibrator, a source without a role, a receiver too far from the references. The
+    references' phases are those of their part of the sky, and every gap in them flags the data they reach.
+
+    A reference's self-calibration tables (``selfcal_<source>``, ``selfamp_<source>``, ``selfphase_<source>``,
+    ``selfampt_<source>``, ``joint_<source>``) reach no field beyond :meth:`PhaseRefPlan.apply_to`'s (itself, the
+    later references, the receivers), whatever was registered. ``interpolate`` pairs them (but the time curves) by
+    kind into a derived table per receiver, whatever ``rates`` says.
     """
     connect = getattr(plan, "rates", "connect") == "connect"
     if metadata is None or not plan.references:
         return list(tables)
     interpolate = plan.strategy == "interpolate" and len(plan.references) >= 2
-    if not connect and not interpolate:
-        return list(tables)
     coords = dict(getattr(metadata, "source_coords", {}) or {})
     every = list(getattr(metadata, "source_names", []) or [])
     refs = set(plan.references)
     out_dir = Path(out_dir)
     window = float(getattr(plan, "differential_window", PhaseRefSettings.differential_window))
     rates = "connect" if connect else "extrapolate"
-    chain = [replace(table) for table in tables]
+    chain = []
+    for table in tables:
+        table = replace(table)
+        source = _reference_of(table, refs)
+        if source:
+            # A reference's self-calibration goes to itself and the fields it serves, whatever an older run
+            # registered (:meth:`PhaseRefPlan.apply_to`).
+            allowed = set((plan.apply_to(source, every) or source).split(","))
+            table.apply_to = ",".join(n for n in (table.apply_to.split(",") if table.apply_to else every)
+                                      if n in allowed)
+            if not table.apply_to:
+                continue                                            # an empty apply_to would mean every field
+        chain.append(table)
     added: list = []
     per_kind: dict = {}
     for table in chain:
@@ -1010,9 +1069,11 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
             source = table.cal_type[len(kind) + 1:] if table.cal_type.startswith(f"{kind}_") else ""
             if source in refs and table.gainfield == source:
                 per_kind.setdefault(kind, {})[source] = table
-    transfer = _transfer_tables(chain, refs) if connect else []
-    far = set(distant_sources([n for n in every if n not in plan.receivers], plan.references, coords,
-                              float(getattr(plan, "max_separation", MAX_SEPARATION))))
+    transfer = _transfer_tables(chain, refs)
+    limit = float(getattr(plan, "max_separation", MAX_SEPARATION))
+    far = set(distant_sources([n for n in plan.receivers if n not in refs], plan.references, coords, limit))
+    receivers = [name for name in plan.receivers if name not in refs and name not in far]
+    outsiders = {name for name in every if name not in refs and name not in receivers}
     own: dict = {}
     for table, _, fields in transfer:
         mine = [name for name in fields if name in every and _applies_to(table, name)]
@@ -1027,12 +1088,14 @@ def transfer_chain(tables: list, plan: PhaseRefPlan, metadata, out_dir) -> list:
                               if own.get(id(t))))
     replaced: dict = {id(table): set(names) for table, names in ((t, own.get(id(t), set())) for t, _, _ in transfer)}
     for table, _, _ in transfer:
-        left = {name for name in far if name not in replaced[id(table)] and _applies_to(table, name)}
+        left = {name for name in outsiders if name not in replaced[id(table)] and _applies_to(table, name)}
         if left:
-            logger.info("phaseref: {} take(s) no {} (further than {:.0f} deg from {})", ", ".join(sorted(left)),
-                        table.cal_type, plan.max_separation, ", ".join(plan.references))
+            logger.info("phaseref: {} take(s) nothing from {} (only the targets and check sources within {:.0f} "
+                        "deg of {} do)", ", ".join(sorted(left)), table.cal_type, limit, ", ".join(plan.references))
             replaced[id(table)] |= left
-    for receiver in plan.receivers:
+    if not connect and not interpolate:
+        receivers = []                                              # they take the tables as solved
+    for receiver in receivers:
         if receiver not in every:
             continue
         times = receiver_times(metadata.scans, receiver)

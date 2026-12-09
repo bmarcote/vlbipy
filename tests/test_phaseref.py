@@ -62,7 +62,8 @@ def test_where_the_tables_of_each_reference_go():
     time = PhaseRefPlan("time", references=["C1", "C2"], receivers=["T", "CHECK"])
     assert time.apply_to("C1", everyone) == "C1,T,C2,CHECK"
     assert time.apply_to("C2", everyone) == "T,C2,CHECK"
-    assert PhaseRefPlan("single", references=["C1"]).apply_to("C1", everyone) is None
+    # One reference: itself and the receivers, never the other fields (a fringe finder, a flux calibrator).
+    assert PhaseRefPlan("single", references=["C1"], receivers=["T"]).apply_to("C1", everyone + ["FF"]) == "C1,T"
     assert sequential.apply_to("T", everyone) is None
 
 
@@ -263,7 +264,8 @@ def test_transfer_chain_gives_the_receiver_interpolated_tables(three_field_ms, t
     plan = PhaseRefPlan("interpolate", references=["CAL_A", "CAL_B"], receivers=["TARGET"], rates="extrapolate")
     out = phaseref.transfer_chain(chain, plan, metadata, tmp_path / "phaseref")
     by_type = {t.cal_type: t for t in out}
-    assert by_type["mbd"].apply_to == "CAL_A,CAL_B"
+    assert "mbd" not in by_type                                     # each reference takes its own solutions
+    assert (by_type["mbd@CAL_A"].apply_to, by_type["mbd@CAL_B"].apply_to) == ("CAL_A", "CAL_B")
     assert by_type["selfphase_CAL_A"].apply_to == "CAL_A" and by_type["selfphase_CAL_B"].apply_to == "CAL_B"
     assert by_type["mbd>TARGET"].apply_to == "TARGET" and by_type["mbd>TARGET"].gainfield == "TARGET"
     assert by_type["selfphase>TARGET"].apply_to == "TARGET"
@@ -274,9 +276,14 @@ def test_transfer_chain_gives_the_receiver_interpolated_tables(three_field_ms, t
     stamp = Path(by_type["mbd>TARGET"].path + ".json").stat().st_mtime_ns
     phaseref.transfer_chain(chain, plan, metadata, tmp_path / "phaseref")
     assert Path(by_type["mbd>TARGET"].path + ".json").stat().st_mtime_ns == stamp
-    # Extrapolating the rates, any other strategy keeps the chain as solved.
-    assert phaseref.transfer_chain(chain, PhaseRefPlan("time", ["CAL_A", "CAL_B"], ["TARGET"], rates="extrapolate"),
-                                   metadata, tmp_path / "phaseref") == chain
+    # Extrapolating the rates, any other strategy gives the receivers the table as solved; each reference takes
+    # its own solutions, not the other one's.
+    out = phaseref.transfer_chain(chain, PhaseRefPlan("time", ["CAL_A", "CAL_B"], ["TARGET"], rates="extrapolate"),
+                                  metadata, tmp_path / "phaseref")
+    by_type = {t.cal_type: t for t in out}
+    assert (by_type["mbd"].apply_to, by_type["mbd"].path) == ("TARGET", mbd)
+    assert (by_type["mbd@CAL_A"].apply_to, by_type["mbd@CAL_B"].apply_to) == ("CAL_A", "CAL_B")
+    assert not any(">" in t.cal_type for t in out)
 
 
 def test_transfer_chain_interpolates_the_accumulated_selfcal_tables(three_field_ms, tmp_path):
@@ -562,7 +569,7 @@ def test_a_decided_strategy_survives_a_change_of_the_transfer_settings(tmp_path,
 
 
 def test_connect_puts_the_phase_on_the_turn_the_rates_predict():
-    """GG087A: a VLBA clock rate turned the phase ~300 deg between two phase-calibrator scans 6 min apart; the
+    """A VLBA clock rate turned the phase ~300 deg between two phase-calibrator scans 6 min apart; the
     shorter way round (-60 deg) put the target half a turn off at mid-gap and it vanished from the VLBA baselines."""
     omega = np.radians(300.0) / 360.0                                       # rad/s
     times, truth = np.array([0.0, 360.0, 720.0]), np.radians([10.0, 310.0, 610.0])
@@ -618,15 +625,72 @@ def test_a_steady_clock_rate_winds_the_connected_phase(three_field_ms, tmp_path)
 
 
 def test_a_source_far_from_every_reference_is_not_phase_referenced():
-    """GG087A: 3C286, 76 deg from J191142+1952, took its phase-referenced table, whose gaps flagged every e-MERLIN
-    visibility of the flux calibrator before the e-MERLIN amplitudes could be set on it."""
-    coords = {"J191142+1952": (287.93, 19.87), "GRB": (288.26, 19.77), "J1925+2106": (291.35, 21.10),
-              "3C286": (202.78, 30.51)}
-    assert phaseref.distant_sources(["GRB", "J1925+2106", "3C286"], ["J191142+1952"], coords) == ["3C286"]
-    assert phaseref.distant_sources(["GRB", "3C286"], ["J191142+1952"], coords, 80.0) == []
-    assert phaseref.distant_sources(["GRB", "X"], ["J191142+1952"], coords) == []          # X: no coordinates
+    """A flux calibrator 76 deg from the phase calibrator took its phase-referenced table, whose gaps flagged every
+    e-MERLIN visibility of it before the e-MERLIN amplitudes could be set on it."""
+    coords = {"PC": (287.93, 19.87), "T": (288.26, 19.77), "C": (291.35, 21.10), "3C286": (202.78, 30.51)}
+    assert phaseref.distant_sources(["T", "C", "3C286"], ["PC"], coords) == ["3C286"]
+    assert phaseref.distant_sources(["T", "3C286"], ["PC"], coords, 80.0) == []
+    assert phaseref.distant_sources(["T", "X"], ["PC"], coords) == []                     # X: no coordinates
     assert PhaseRefSettings.from_config({"max_separation": 5}).max_separation == 5.0
     with pytest.raises(ConfigError):
         PhaseRefSettings.from_config({"max_separation": 0})
     plan = resolve_plan(PhaseRefSettings(max_separation=7.0), ["A"], ["T"])
     assert PhaseRefPlan.from_dict(plan.to_dict()).max_separation == 7.0
+
+
+def test_only_the_targets_and_check_sources_take_the_references_solutions():
+    """The phase calibrator's phases are those of its direction, and every gap in them flags the data they reach:
+    a fringe finder, a flux or polarisation calibrator or a source without a role never takes them, whatever its
+    distance."""
+    from vlbipy.models import SourceType
+    roles = {"T": SourceType.TARGET, "C": "checksource", "PC": SourceType.PHASE_CALIBRATOR,
+             "FF": SourceType.FRINGE_FINDER, "FLUX": SourceType.OTHER, "POL": SourceType.POLARIZATION_CALIBRATOR}
+    observed = ["PC", "T", "C", "FF", "FLUX", "POL", "U"]
+    coords = {"PC": (288.0, 20.0), "T": (288.3, 19.8), "C": (291.4, 21.1), "FF": (288.5, 20.5),
+              "FLUX": (288.1, 20.1)}
+    others = ["FF", "FLUX", "POL", "U"]
+    assert phaseref.receivers_of(observed, roles, ["PC"], coords=coords) == (["T", "C"], others, [])
+    assert phaseref.receivers_of(observed, roles, ["PC"], coords=coords, limit=2.0) == (["T"], others, ["C"])
+    # Inverse phase referencing: the target is the reference; the phase calibrator and the check source receive.
+    assert phaseref.receivers_of(observed, roles, ["T"], inverse=True)[0] == ["PC", "C"]
+
+
+@pytest.mark.parametrize("rates", ["connect", "extrapolate"])
+@pytest.mark.parametrize("strategy", ["single", "time"])
+def test_transfer_chain_gives_no_other_field_the_references_solutions(three_field_ms, tmp_path, rates, strategy):
+    """CAL_B, a fringe finder, takes its own solutions; TARGET, here a field that is neither target nor check
+    source (a flux calibrator), takes nothing of the table - in any strategy and rate mode."""
+    mbd = _fringe_table(tmp_path / "mbd", three_field_ms, phase={0: 0.2, 1: 1.2}, delay={0: 1.0, 1: 3.0})
+    chain = [CalTable("mbd", path=mbd, field="CAL_A", gainfield="CAL_A", interp="linear"),
+             CalTable("bpass", path="unused.bpass", interp="nearest")]
+    metadata = SimpleNamespace(source_names=FIELDS,
+                               source_coords={"CAL_A": (10.0, 0.0), "CAL_B": (12.0, 0.0), "TARGET": (10.5, 0.2)},
+                               scans=[SimpleNamespace(source="TARGET", time_start=T0 + 100, time_end=T0 + 220)])
+    plan = PhaseRefPlan(strategy, references=["CAL_A"], receivers=[], rates=rates)
+    out = phaseref.transfer_chain(chain, plan, metadata, tmp_path / "phaseref")
+    reaching = {t.cal_type: t.apply_to for t in out if t.path == mbd or t.cal_type.startswith("mbd")}
+    assert reaching == {"mbd@CAL_A": "CAL_A", "mbd@CAL_B": "CAL_B"}
+    assert [t.apply_to for t in out if t.cal_type == "bpass"] == [""]   # instrumental tables still go everywhere
+    # A receiver further than max_separation is no receiver either.
+    far = PhaseRefPlan(strategy, references=["CAL_A"], receivers=["TARGET"], rates=rates, max_separation=0.1)
+    out = phaseref.transfer_chain(chain, far, metadata, tmp_path / "far")
+    assert not any(t.cal_type.startswith("mbd") and phaseref._applies_to(t, "TARGET") for t in out)
+
+
+def test_a_references_selfcal_tables_never_reach_another_field(three_field_ms, tmp_path):
+    """A chain registered by an older run sent the phase calibrator's self-calibration to every field but the fringe
+    finders (a flux calibrator included): the transfer keeps it on the reference and its receivers."""
+    mbd = _fringe_table(tmp_path / "mbd", three_field_ms, phase={0: 0.2, 1: 1.2}, delay={0: 1.0, 1: 3.0})
+    chain = [CalTable("mbd", path=mbd, field="CAL_A", gainfield="CAL_A", interp="linear"),
+             CalTable("selfcal_CAL_A", path="unused", field="CAL_A", gainfield="CAL_A", apply_to=""),
+             CalTable("selfampt_CAL_A", path="unused", field="CAL_A", gainfield="CAL_A", apply_to="CAL_A"),
+             CalTable("selfamp_CAL_B", path="unused", field="CAL_B", gainfield="CAL_B", apply_to="")]  # a finder's
+    metadata = SimpleNamespace(source_names=FIELDS,
+                               source_coords={"CAL_A": (10.0, 0.0), "CAL_B": (12.0, 0.0), "TARGET": (10.5, 0.2)},
+                               scans=[SimpleNamespace(source="TARGET", time_start=T0 + 100, time_end=T0 + 220)])
+    for receivers, expected in ((["TARGET"], "CAL_A,TARGET"), ([], "CAL_A")):
+        out = phaseref.transfer_chain(chain, PhaseRefPlan("single", ["CAL_A"], receivers), metadata,
+                                      tmp_path / f"p{len(receivers)}")
+        by_type = {t.cal_type: t.apply_to for t in out}
+        assert by_type["selfcal_CAL_A"] == expected and by_type["selfampt_CAL_A"] == "CAL_A"
+        assert by_type["selfamp_CAL_B"] == ""                          # not a reference's: untouched

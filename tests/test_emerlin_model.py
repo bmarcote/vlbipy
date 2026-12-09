@@ -114,6 +114,21 @@ def test_the_table_corrects_only_the_emerlin_antennas_and_keeps_one_level(tmp_pa
     assert summary["factors"]["DA"]["1"] == pytest.approx([0.8, None])
 
 
+def test_only_amplitudes_leave_the_flux_calibrator(tmp_path, monkeypatch):
+    """The table goes to every field: a phase solved on 3C286 (here from dividing by a held Jb's complex gain)
+    must never reach another source, so every gain is written as its modulus."""
+    path = tmp_path / "X.emgain"
+    gains = np.array([[[1.1 * np.exp(0.7j), 0.9 * np.exp(-2.0j), 1.0]],
+                      [[1.2 * np.exp(1.5j), 0.8 * np.exp(0.3j), 1.0]]])                  # (pol, chan, row)
+    _Table.stores = {str(path): {"ANTENNA1": np.array([0, 1, 2]), "SPECTRAL_WINDOW_ID": np.array([0, 0, 0]),
+                                 "CPARAM": gains, "FLAG": np.zeros(gains.shape, bool)}}
+    ops = _ops(monkeypatch, ["JB", "DA", "EF"])
+    ops._complete_emerlin_table(path, ["JB", "DA"])
+    written = _Table.stores[str(path)]["CPARAM"]
+    assert np.all(np.angle(written) == 0.0)
+    assert np.allclose(np.abs(written), np.abs(gains))
+
+
 def test_the_solve_is_phase_then_amplitude_on_the_emerlin_baselines(tmp_path, monkeypatch):
     """Model, phases, then one amplitude per subband over all scans, on the baselines among the outstations and
     Jb; a subband without e-MERLIN data maps to the nearest solved one, and the phase table is deleted."""
@@ -210,7 +225,7 @@ def test_a_resumed_run_takes_the_roles_an_earlier_run_inferred():
 @pytest.mark.parametrize("factors, expected", [({}, []), ({"DA": {"0": [1.1, 1.1]}}, ["DA"]),
                                                ({"DA": {}, "KN": {}, "JB": {}}, ["DA", "KN", "JB"])])
 def test_only_the_antennas_the_table_solved_are_held(tmp_path, factors, expected):
-    """GG087A: no 3C286 data to solve on, the table held every e-MERLIN antenna and Jb at unit gain, and
+    """No 3C286 data to solve on: the table held every e-MERLIN antenna and Jb at unit gain, and
     self-calibration then scaled the whole array to Jb's a-priori amplitudes (its ANTAB 3x off)."""
     import json
     from vlbipy.namespaces import emerlin_antennas

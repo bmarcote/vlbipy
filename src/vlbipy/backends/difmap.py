@@ -245,8 +245,8 @@ def amplitude_calibration(obs, prefix: str, parent_ms: str, *, models=("current"
 
 #: The furthest [fraction] holding the ``fixed`` stations may move the flux scale of the rest of the array in a
 #: subband (the median correction of the stations not held) before the hold is refused and the scale left to the
-#: median station: a held station whose own a-priori calibration is off drags every other station with it (GG087A:
-#: Jb alone held 14 of the 16 subbands, its ANTAB 3x off in power, and every other station was scaled x0.57).
+#: median station: a held station whose own a-priori calibration is off drags every other station with it (Jb
+#: alone held 14 of the 16 subbands, its ANTAB 3x off in power, and every other station was scaled x0.57).
 MAX_ANCHOR_SHIFT = 0.2
 
 

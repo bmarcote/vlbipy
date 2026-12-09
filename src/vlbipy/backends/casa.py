@@ -2548,7 +2548,8 @@ class CasaCalibrationOps(CalibrationOps):
     def _complete_emerlin_table(self, table_path: Path, solved: list[str]) -> dict:
         """Make the e-MERLIN amplitude table safe to apply to every field, and summarise it.
 
-        Antennas outside ``solved`` get unit gain, unflagged. A cell of a solved antenna without a solution
+        Every gain is made real (its modulus): the table carries amplitudes only, never a phase of the flux
+        calibrator's. Antennas outside ``solved`` get unit gain, unflagged. A cell of a solved antenna without a solution
         (flagged, or zero) gets the antenna's median gain over its solved subbands and hands, unflagged: the
         antenna keeps one level rather than having those data flagged at apply time. Returns ``spws`` (the subbands
         the table has rows for), ``factors`` (antenna -> subband -> the correction per hand, 1/|gain|, before
@@ -2591,11 +2592,18 @@ class CasaCalibrationOps(CalibrationOps):
                     filled[name] = int((~good).sum())
                 gparam[:, :, rows] = np.where(good, cells, level + 0.0j)
                 flags[:, :, rows] = False
+            # Only amplitudes leave the flux calibrator: the table goes to every field, and a phase solved on 3C286
+            # is no correction for any other direction. calmode='a' solves none, and none may come through any
+            # later step either (the normalisation to the held reference divides complex gains).
+            stripped = float(np.degrees(np.abs(np.angle(gparam))).max()) if gparam.size else 0.0
+            gparam = np.abs(gparam).astype(gparam.dtype)
             handle.putcol("CPARAM", gparam)
             handle.putcol("FLAG", flags)
             handle.flush()
         finally:
             handle.close()
+        if stripped > 0.01:
+            logger.info("emgain: phases up to {:.2f} deg removed: the table carries amplitudes only", stripped)
         if filled:
             logger.info("emgain: cells without a solution set to the antenna's median gain: {}",
                         ", ".join(f"{name} {count}" for name, count in filled.items()))

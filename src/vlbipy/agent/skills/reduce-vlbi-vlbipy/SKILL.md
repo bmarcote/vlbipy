@@ -78,8 +78,10 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | `[calibration.mbd] minsnr`, `subarray_km` | fringe-fit threshold; sub-array re-solve for antennas a resolved calibrator leaves unsolved |
 | `[calibration.mbd_smooth] window` | delay/rate smoothing window per field (0 = apply unsmoothed) |
 | `[calibration.scalar_bandpass] level_hands` | level both hands together (corrects RCP/LCP ratios) |
-| `[calibration.emerlin] enabled`, `hold_reference` | e-MERLIN flux scale on 3C286; Jb is solved with the outstations unless `hold_reference` |
+| `[calibration.emerlin] enabled`, `hold_reference` | e-MERLIN flux scale on 3C286 (amplitudes only; skipped with fewer than 3 e-MERLIN antennas with data on it); Jb is solved with the outstations unless `hold_reference` |
 | `[phase_referencing] strategy`, `inverse` | how calibrator phases reach targets; inverse phase referencing (`--inverse-phaseref`) |
+| `[phase_referencing] rates`, `max_separation` | `connect`: phases connected between calibrator scans on the turn the median rates predict; targets and check sources further than `max_separation` (10 deg) are not phase-referenced. Only targets and check sources ever take the phase calibrator's solutions |
+| `[selfcal] check_max_separation`, `max_anchor_shift` | check-source refinement from the nearest check source within 1 deg only; a hold of the e-MERLIN amplitudes refused when it moves the rest of the array by more than 20% |
 | `[selfcal] bayes_per_if`, `bayes_if_sigma` | per-station Bayesian gscale with per-subband shrinkage |
 | `[selfcal] time_amplitude`, `time_amplitude_transfer` | per-scan amplitude self-cal; transfer of the calibrator's curve to targets (off by default) |
 | `[imaging] method`, `max_components` | `modelfit` with one Gaussian by default; CLEAN only on explicit request |

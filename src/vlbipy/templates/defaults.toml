@@ -37,7 +37,9 @@ max_gap = 600.0             # seconds; furthest a reference is carried in time t
 rates = "connect"           # connect: rates correct their own scan, phases connected between scans (receivers);
                             # extrapolate: CASA's rate-aware interpolation everywhere
 differential_window = 1200.0  # interpolate + connect: smoothing of the references' phase difference (s)
-max_separation = 10.0       # deg; a source further from every reference is not phase-referenced (e.g. 3C286)
+max_separation = 10.0       # deg; a target or check source further from every reference is not phase-referenced.
+                            # Only targets and check sources ever take the references' solutions: fringe finders,
+                            # flux calibrators (3C286) and sources without a role take their own or none
 
 [import]
 scan_gap = 15                # seconds; gap defining a new scan boundary

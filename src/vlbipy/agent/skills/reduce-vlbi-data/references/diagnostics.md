@@ -1,9 +1,9 @@
 # Diagnostics: symptom -> likely cause -> action
 
 Comparing epochs: calibrators, fringe finders and targets can change a lot between epochs, in flux density and in
-structure (new components, moving or fading ones; one campaign's fringe finder went 0.8 -> 1.6 -> 3.5 -> 6 Jy in two
-years). A change of one source is not by itself a calibration problem; a change that every source of an epoch shares,
-by the same factor, is. Compare structure with the epoch's own model, not with another epoch's.
+structure (new, moving or fading components; a fringe finder went 0.8 -> 6 Jy in two years). A change of one source
+is not by itself a calibration problem; a change every source of an epoch shares, by one factor, is. Compare structure
+with the epoch's own model. Flux-scale and phase-transfer symptoms: `calibration-accuracy.md`.
 
 | Symptom | Likely cause | Action |
 |---|---|---|

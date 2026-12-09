@@ -170,7 +170,7 @@ def coverage(ms, field: str, antennas: list[str], *, engine: Optional[str] = Non
              max_rows: int = CHECK_ROWS) -> dict:
     """Unflagged cells (row x channel x correlation) of ``field`` on the baselines among ``antennas``, as the
     flags stand: ``{"antennas": {name: cells}, "spws": {spw: cells}, "total": cells}``. Whether the flux scale of
-    those antennas can be solved on ``field`` at all, asked before solving it (GG087A: every visibility of 3C286
+    those antennas can be solved on ``field`` at all, asked before solving it (once every visibility of 3C286
     had been flagged, and the solve left a table of unit gains that self-calibration then held)."""
     ms = str(ms)
     engine = engine or table_engine()

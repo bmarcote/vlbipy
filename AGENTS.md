@@ -292,6 +292,28 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - Read Stokes I from the parallel hands only when measuring amplitudes yourself: averaging all four correlations
   halves them except where a hand is flagged.
 
+## Flux scale and phase transfer: where each rule lives (2026-12-09)
+
+The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is where the code enforces it.
+
+- **Only targets and check sources take a reference's solutions** (inverse phase referencing: the phase calibrators
+  and check sources). `phaseref.receivers_of` picks `PhaseRefPlan.receivers` by role (never a fringe finder, a
+  source of role `other`, a polarisation calibrator or an undeclared source; nothing beyond `max_separation`).
+  `phaseref.transfer_chain` gives every other field its own fringe solutions (`<table>@<field>`) or nothing, in both
+  rate modes; `PhaseRefPlan.apply_to` restricts a reference's self-cal tables for every strategy, `single` included;
+  `SelfcalNamespace._apply_to` keeps any other non-finder source's tables on itself. Instrumental tables (sbd,
+  bandpass, `ampcal_subband`) and `emgain` still go everywhere. Tests: `test_transfer_chain_gives_no_other_field_*`,
+  `test_only_the_targets_and_check_sources_*`.
+- **Phase connection**: `connect_phases` takes the turns between two solutions from `ambiguity_rates` (median over
+  `AMBIGUITY_WINDOW`, trusted below `AMBIGUITY_TOLERANCE` = standard error x gap); the rates are not extrapolated.
+- **e-MERLIN**: `CalibrateNamespace._emerlin_coverage` counts the data before the solve (`fluxcheck.coverage`; < 3
+  antennas -> skipped); `_complete_emerlin_table` writes moduli only (amplitudes, never 3C286's phases);
+  `emerlin_antennas` holds only the antennas in the table's `factors`; `difmap.anchor_shift` / `MAX_ANCHOR_SHIFT`
+  refuses a hold that moves the free stations; `fluxcheck.model_plot` draws `plots/emerlin/`.
+- **Check sources**: `SelfcalNamespace._check_assignment` (nearest, closer than the phase calibrator,
+  `check_max_separation`).
+- Data flagged by an earlier wrong apply come back only with `--from-step apply --restore-flags`.
+
 ## Smart outlier flagging (2026-11-11) (solvers/smart_outliers.py, difmapy.outliers)
 
 - `vlbipy flag smart-outliers [--field F --column data|corrected --sigma --antenna-sigma --no-phases --dry-run]`,

@@ -22,7 +22,7 @@ from .models import CalTable, ObsMetadata
 from .namespaces import (CalibrateNamespace, CleanNamespace, ExportNamespace, FlagNamespace,
                          ImportDataNamespace, PlotNamespace, SelfcalNamespace)
 from .observatories import get_observatory_handler
-from .phaseref import TRANSFER_KEYS, PhaseRefPlan, PhaseRefSettings, distant_sources, median_sampling, resolve_plan
+from .phaseref import TRANSFER_KEYS, PhaseRefPlan, PhaseRefSettings, median_sampling, receivers_of, resolve_plan
 from .sources import SourceSet
 from .state import StepState
 
@@ -348,11 +348,12 @@ class Observation:
         finders = {s.name for s in self.sources.fringe_finders}
         role = self.sources.targets if settings.inverse else self.sources.phase_calibrators
         references = [s.name for s in role if s.name in observed and s.name not in finders]
-        receivers = [name for name in observed if name not in finders and name not in references]
-        far = distant_sources(receivers, references, dict(meta.source_coords or {}) if meta is not None else {},
-                              settings.max_separation)
-        if far:
-            receivers = [name for name in receivers if name not in far]
+        # Only the targets and the check sources (with inverse phase referencing, the phase calibrators and the
+        # check sources) take the references' solutions: never a fringe finder, a flux calibrator or a source
+        # without a role (a flux calibrator 76 deg away lost all its data to the phase calibrator's table).
+        receivers, others, far = receivers_of(
+            observed, {s.name: s.source_type for s in self.sources}, references, inverse=settings.inverse,
+            coords=dict(meta.source_coords or {}) if meta is not None else {}, limit=settings.max_separation)
         key = {"settings": settings.to_dict(), "references": sorted(references), "receivers": receivers}
         path = Path(self.work_dir) / PHASEREF_FILENAME if self._backend.requires_data_files else None
         cached = getattr(self, "_phaseref", None)
@@ -391,6 +392,10 @@ class Observation:
             logger.info("phase referencing: {} not phase-referenced (further than {:.0f} deg from {}; "
                         "[phase_referencing].max_separation)", ", ".join(far), settings.max_separation,
                         ", ".join(references))
+        others = [name for name in others if name not in finders]
+        if others:
+            logger.info("phase referencing: {} take(s) none of the references' solutions (neither {} nor check "
+                        "source)", ", ".join(others), "phase calibrator" if settings.inverse else "target")
         logger.info("phase referencing: {}{} -> {} ({}){}", "inverse; " if plan.inverse else "",
                     ", ".join(plan.references) or "no reference source", plan.strategy, plan.reason,
                     f"; transferred to {', '.join(plan.receivers)}" if plan.receivers else "")
