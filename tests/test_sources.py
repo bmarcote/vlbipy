@@ -397,6 +397,12 @@ def test_3c286_without_emerlin_outstations_keeps_its_role(tmp_path):
     assert observation.sources["3C286"].source_type is SourceType.FRINGE_FINDER
 
 
+def test_the_raw_data_outlier_pass_cleans_every_calibrator_the_fringe_fit_solves_on(tmp_path):
+    observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA"], fringe_finder="J1905")
+    assert observation.flag._smart_fields("precal") == ["J1905", "3C286"]
+    assert observation.flag._smart_fields("target") == []
+
+
 def test_every_calibrator_is_fringe_fitted_the_amplitude_calibrator_included(tmp_path, monkeypatch):
     observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA"], fringe_finder="J1905")
     asked = {}

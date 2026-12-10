@@ -2528,12 +2528,14 @@ class FlagNamespace(Namespace):
         return True
 
     def _smart_fields(self, stage: str) -> list[str]:
-        """The fields a pass reads: calibrators (precal), phase-reference sources (phasecal; the targets
+        """The fields a pass reads: every calibrator the fringe fit solves on (precal: fringe finders, phase
+        calibrators, amplitude and polarization calibrators), phase-reference sources (phasecal; the targets
         without phase referencing), targets and check sources (target), every source (manual)."""
         obs = self._obs
         with_data = list(obs.metadata.source_names) if obs.metadata else list(obs.sources.names)
         finders = [s.name for s in obs.sources.fringe_finders]
-        calibrators = [s.name for s in obs.sources.phase_calibrators]
+        calibrators = [s.name for s in obs.sources.phase_calibrators + obs.sources.amplitude_calibrators
+                       + obs.sources.polarization_calibrators]
         targets = [s.name for s in obs.sources.targets] + [s.name for s in getattr(obs.sources, "check_sources", [])]
         if stage == "precal":
             names = finders + calibrators
