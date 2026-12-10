@@ -57,9 +57,10 @@ PANEL_MARGIN_BEAMS = 4.0
 #: with a high ``savefig.dpi`` made every panel a megabyte).
 PANEL_DPI, FIGURE_DPI = 130, 150
 #: Order of the roles on the pages.
-ROLE_ORDER = ("target", "checksource", "phasecal", "fringefinder", "polcal", "other")
+ROLE_ORDER = ("target", "checksource", "phasecal", "fringefinder", "ampcal", "polcal", "other")
 ROLE_TITLES = {"target": "Target", "checksource": "Check source", "phasecal": "Phase calibrator",
-               "fringefinder": "Fringe finder", "polcal": "Polarization calibrator", "other": "Other"}
+               "fringefinder": "Fringe finder", "ampcal": "Amplitude calibrator",
+               "polcal": "Polarization calibrator", "other": "Other"}
 #: Final calibrated-data plots of an epoch, per source (first match wins): (column title, patterns).
 CALIBRATION_PLOTS: list[tuple[str, list[str]]] = [
     ("Amplitude vs uv distance", ["{code}.final.radplot.{src}.png", "{code}.calibrated.radplot.{src}.png"]),

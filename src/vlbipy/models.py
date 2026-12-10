@@ -88,6 +88,7 @@ class SourceType(Enum):
     FRINGE_FINDER = "fringefinder"
     CHECK_SOURCE = "checksource"
     POLARIZATION_CALIBRATOR = "polcal"
+    AMPLITUDE_CALIBRATOR = "ampcal"     # flux-density scale (3C286 for e-MERLIN): its own fringe solutions only
     OTHER = "other"
 
 

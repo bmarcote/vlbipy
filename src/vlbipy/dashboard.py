@@ -67,7 +67,8 @@ SOURCE_DETECTION_SIGMA = 8.0
 
 #: Display names of the source roles (``SourceType`` values), used as card titles.
 ROLE_TITLES: dict[str, str] = {"target": "Target", "phasecal": "Phase calibrator", "fringefinder": "Fringe finder",
-                               "checksource": "Check source", "polcal": "Polarization calibrator", "other": "Source"}
+                               "checksource": "Check source", "polcal": "Polarization calibrator",
+                               "ampcal": "Amplitude calibrator", "other": "Source"}
 
 #: Amplitude-correction cells: (largest ``|gain - 1|`` of the class, css class). ``gain-none`` (no
 #: solution) is assigned by :func:`gain_class` and is deliberately absent from this list. The bounds
@@ -1253,7 +1254,7 @@ section:first-of-type{border-top:0;padding-top:8px}
 .skymap .srcmark.hl circle{stroke:var(--ink);stroke-width:2.5}
 .skymap .srcmark.hl text{fill:var(--accent-ink)}
 .skymap .src.fringefinder{fill:var(--role-ff)} .skymap .src.phasecal{fill:var(--role-pc)} .skymap .src.target{fill:var(--role-tg)}
-.skymap .src.checksource{fill:var(--role-cs)} .skymap .src.polcal{fill:var(--role-pl)}
+.skymap .src.checksource{fill:var(--role-cs)} .skymap .src.polcal,.skymap .src.ampcal{fill:var(--role-pl)}
 .facts{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0 8px}
 .fact{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 14px;min-width:120px;
   box-shadow:var(--shadow)}
@@ -1370,7 +1371,7 @@ td.num{font-variant-numeric:tabular-nums;text-align:right}
 .sg-empty>i{background:transparent}
 .sgkey{display:inline-block;width:12px;height:12px;border-radius:2px;margin:0 3px 0 8px;vertical-align:-2px}
 .role-fringefinder{color:var(--role-ff)} .role-phasecal{color:var(--role-pc)} .role-target{color:var(--role-tg)}
-.role-checksource{color:var(--role-cs)} .role-polcal{color:var(--role-pl)} .role-other{color:var(--muted)}
+.role-checksource{color:var(--role-cs)} .role-polcal,.role-ampcal{color:var(--role-pl)} .role-other{color:var(--muted)}
 .downloads{list-style:none;margin:8px 0 4px;padding:0;display:flex;flex-direction:column;gap:6px}
 .downloads li{display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:var(--panel);
   border:1px solid var(--border);border-radius:10px;padding:8px 12px;box-shadow:var(--shadow)}
@@ -1383,7 +1384,7 @@ td.num{font-variant-numeric:tabular-nums;text-align:right}
 .badge.phasecal{background:var(--panel2);background:color-mix(in srgb,var(--role-pc) 20%,transparent);color:var(--role-pc)}
 .badge.target{background:var(--panel2);background:color-mix(in srgb,var(--role-tg) 22%,transparent);color:var(--role-tg)}
 .badge.checksource{background:var(--panel2);background:color-mix(in srgb,var(--role-cs) 20%,transparent);color:var(--role-cs)}
-.badge.polcal{background:var(--panel2);background:color-mix(in srgb,var(--role-pl) 20%,transparent);color:var(--role-pl)}
+.badge.polcal,.badge.ampcal{background:var(--panel2);background:color-mix(in srgb,var(--role-pl) 20%,transparent);color:var(--role-pl)}
 .badge.other{background:var(--panel2);color:var(--muted)}
 .sbbar{display:inline-flex;gap:2px;height:10px;width:120px;vertical-align:middle}
 .sbbar i{flex:1;border-radius:2px;background:var(--panel2);border:1px solid var(--border)}
@@ -1668,7 +1669,7 @@ def _comments_section(ctx: dict) -> str:
 
 SKY_MAP_MAX_RINGS = 4
 SKY_MAP_RING_STEPS_DEG = (1 / 60, 2 / 60, 5 / 60, 10 / 60, 20 / 60, 30 / 60, 1, 2, 5, 10, 20, 45)
-SKY_MAP_ROLE_ORDER = ("target", "phasecal", "fringefinder", "checksource", "polcal", "other")
+SKY_MAP_ROLE_ORDER = ("target", "phasecal", "fringefinder", "checksource", "ampcal", "polcal", "other")
 #: Font size (SVG units of the opening view) of the source labels of the sky map.
 SKY_MAP_FONT_PX = 11.5
 

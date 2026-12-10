@@ -60,7 +60,7 @@ def _interval_keys(block: dict, solint_sec: float, combine_scan: bool, origin: f
 def accumulate_job(*, specs: list[dict], setup: dict, engine: str, columns: list[str], data_column: str,
                    chans: dict, per_channel: bool, antennas: Optional[set], among: bool,
                    timerange: Optional[tuple], parang: bool, priors: list, solint_sec: float, combine_scan: bool,
-                   origin: float, noise_weights: bool = False) -> list[dict]:
+                   origin: float) -> list[dict]:
     """Worker job: read some runs of one field, calibrate them and return the baseline sums per solution interval.
 
     Returns
@@ -73,7 +73,7 @@ def accumulate_job(*, specs: list[dict], setup: dict, engine: str, columns: list
     from .calblock import load_block
     block = load_block(specs, setup=setup, engine=engine, columns=columns, data_column=data_column, chans=chans,
                        parallel_hands=True, timerange=timerange, antennas=antennas, among=among, parang=parang,
-                       priors=priors, model=True, sigma_weights=True, noise_weights=noise_weights)
+                       priors=priors, model=True, sigma_weights=True)
     if block is None:
         return []
     nant = len(setup["antenna_names"])
@@ -382,7 +382,7 @@ def normalise_bandpass(gains: np.ndarray, flags: np.ndarray) -> None:
 def _solve(vis, caltable, *, bandpass: bool, field="", spw="", scan="", timerange="", antenna="", solint="inf",
            combine="", refant="", minsnr=3.0, minblperant=4, solnorm=False, fillgaps=0, calmode="ap", parang=False,
            gaintable=None, gainfield=None, interp=None, spwmap=None, docallib=False, workers: Optional[int] = None,
-           data_column: str = "DATA", divide_continuum: bool = False, noise_weights: bool = False, **ignored) -> Path:
+           data_column: str = "DATA", divide_continuum: bool = False, **ignored) -> Path:
     """Shared driver of :func:`bandpass` and :func:`gaincal` (see those for the parameters)."""
     if docallib:
         raise NotImplementedError("cal-library files are not supported by the dask-ms solvers; pass gaintable lists")
@@ -417,8 +417,7 @@ def _solve(vis, caltable, *, bandpass: bool, field="", spw="", scan="", timerang
     common = {"setup": setup, "engine": engine, "columns": layout["columns"], "data_column": data_column,
               "per_channel": bandpass, "antennas": antenna_sel, "among": among, "timerange": trange,
               "parang": bool(parang), "solint_sec": solint_sec,
-              "combine_scan": "scan" in combine_parts, "origin": float(layout["t_min"].min()) if layout["nrows"] else 0.0,
-              "noise_weights": bool(noise_weights)}
+              "combine_scan": "scan" in combine_parts, "origin": float(layout["t_min"].min()) if layout["nrows"] else 0.0}
     jobs = []
     for field_id in sorted(field_ids):
         for spw_id, channels in sorted(spw_sel.items()):
@@ -540,9 +539,7 @@ def gaincal(vis: str, caltable: str, *, gaintype="G", calmode="ap", **params) ->
 
     Honoured: the selections, ``solint`` (``'inf'``, ``'int'``, seconds), ``combine`` (``scan``/``field``),
     ``refant``, ``minsnr``, ``minblperant``, ``calmode`` (``'a'``, ``'p'``, ``'ap'``), ``parang`` and the prior
-    lists. ``gaintype`` other than ``'G'`` raises :class:`NotImplementedError`. ``noise_weights`` (vlbipy only)
-    weights the data by the noise measured in them (:func:`vlbipy.solvers.calblock.channel_noise_sigma`) instead of
-    SIGMA: for a field statwt has misjudged, a bright one whose phases no table has flattened.
+    lists. ``gaintype`` other than ``'G'`` raises :class:`NotImplementedError`.
     """
     if str(gaintype).upper() != "G":
         raise NotImplementedError("the dask-ms gain solver supports only gaintype='G'")

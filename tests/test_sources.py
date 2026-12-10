@@ -341,3 +341,74 @@ def test_a_resumed_run_infers_again_roles_stored_by_an_earlier_inference(tmp_pat
     assert [s.name for s in observation.sources.check_sources] == ["CHK"]
     stored = json.loads((work / SOURCE_ROLES_FILENAME).read_text())
     assert stored["version"] == SOURCE_ROLES_VERSION and stored["roles"] == {"CHK": "checksource"}
+
+
+# -- the e-MERLIN amplitude calibrator and sources seen by part of the array ----------------------------------------
+
+def test_a_source_only_part_of_the_array_observed_is_judged_on_the_antennas_that_did():
+    """One scan by two of six antennas, both detecting it: the array median (zero for the four that never pointed
+    at it) said nobody did, and the source lost its fringe-finder role."""
+    from vlbipy.models import ScanSNRSurvey
+    from vlbipy.sources import infer_source_roles
+
+    metadata = _phaseref_metadata()
+    metadata.scans.append(type(metadata.scans[0])(scan_number=999, source="SUB", time_start=9e5, time_end=9e5 + 300,
+                                                  antennas=["CM", "DA"]))
+    metadata.source_names.append("SUB")
+    antennas = ["EF", "WB", "JB", "MC", "CM", "DA"]
+    rows = [[float("nan"), 50.0, 50.0, 50.0, 0.0, 0.0] if s.source != "SUB" else
+            [float("nan"), 0.0, 0.0, 0.0, 40.0, 40.0] for s in metadata.scans]
+    survey = ScanSNRSurvey(project_code="p", scan_numbers=[s.scan_number for s in metadata.scans],
+                           scan_sources=[s.source for s in metadata.scans], antennas=antennas, snr={"RR": rows},
+                           refant="EF")
+    roles, _ = infer_source_roles(metadata, survey)
+    assert roles["SUB"] is SourceType.FRINGE_FINDER
+    rows = [row if s.source != "SUB" else [float("nan")] + [0.0] * 5 for row, s in zip(rows, metadata.scans)]
+    survey.snr = {"RR": rows}
+    assert infer_source_roles(metadata, survey)[0]["SUB"] is SourceType.OTHER
+
+
+def _emerlin_observation(tmp_path, antennas, **roles):
+    from vlbipy import VLBIObs
+    from vlbipy.models import ObsMetadata, Scan
+
+    observation = VLBIObs(project="P1", network="EVN", backend="casa", work_dir=str(tmp_path), **roles)["P1"]
+    scans = [Scan(scan_number=1, source="3C286", time_start=0.0, time_end=480.0, antennas=list(antennas)),
+             Scan(scan_number=2, source="J1905", time_start=600.0, time_end=900.0, antennas=["EF", "JB", "CM"])]
+    observation._metadata = ObsMetadata(project_code="P1", scans=scans, source_names=["3C286", "J1905"],
+                                        source_coords={"3C286": (202.8, 30.5), "J1905": (286.3, 19.7)})
+    observation.restrict_sources_to_data()
+    return observation
+
+
+@pytest.mark.parametrize("roles", [{}, {"fringe_finder": "3C286"}, {"phasecal": ["3C286"], "target": "J1905"}])
+def test_3c286_observed_by_emerlin_outstations_is_always_the_amplitude_calibrator(tmp_path, roles):
+    observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA", "KN", "PI"], **roles)
+    assert [s.name for s in observation.sources.amplitude_calibrators] == ["3C286"]
+    assert all("3C286" not in calibrators for calibrators in observation.sources.phase_referencing.values())
+    # Adopted inferred roles never replace it.
+    observation.adopt_source_roles({"3C286": SourceType.OTHER}, persist=False)
+    assert observation.sources["3C286"].source_type is SourceType.AMPLITUDE_CALIBRATOR
+
+
+def test_3c286_without_emerlin_outstations_keeps_its_role(tmp_path):
+    observation = _emerlin_observation(tmp_path, ["EF", "JB", "WB"], fringe_finder="3C286")
+    assert observation.sources.amplitude_calibrators == []
+    assert observation.sources["3C286"].source_type is SourceType.FRINGE_FINDER
+
+
+def test_every_calibrator_is_fringe_fitted_the_amplitude_calibrator_included(tmp_path, monkeypatch):
+    observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA"], fringe_finder="J1905")
+    asked = {}
+
+    class Stop(Exception):
+        pass
+
+    def record(code, field, refant, **kwargs):
+        asked["field"] = field
+        raise Stop
+
+    monkeypatch.setattr(observation._backend.calibrate, "fringefit", record)
+    with pytest.raises(Stop):
+        observation.calibrate.fringefit(plot=False)
+    assert asked["field"].split(",") == ["J1905", "3C286"]

@@ -38,8 +38,10 @@ CAL_SELECTION_FILENAME = ".cal_selection.json"
 SOURCE_ROLES_FILENAME = ".source_roles.json"
 #: Revision of the role inference (:func:`vlbipy.sources.infer_source_roles`); roles stored by another one are
 #: inferred again. 2: a revisited source the configuration does not declare is a check source when it names the
-#: targets (it used to become a second target).
-SOURCE_ROLES_VERSION = 2
+#: targets (it used to become a second target). 3: a snapshot source is undetected only when none of the antennas
+#: that observed it detects it (the whole array's median SNR made every source of a subarray "other", never
+#: fringe-fitted).
+SOURCE_ROLES_VERSION = 3
 #: Cached observation metadata, so reporting works without reopening the data.
 METADATA_FILENAME = ".metadata.json"
 #: File listing the project codes of a run (written by ``VLBIObs``, which owns the name as ``PROJECT_FILENAME``).
@@ -569,6 +571,7 @@ class Observation:
         elif dropped:
             logger.info("[{}] declared but not observed in this epoch (ignored here): {}",
                         self.project_code, ", ".join(dropped))
+        self._assign_amplitude_calibrators()
         # A declared name that is one or two characters off an observed source without a role is a typo, not a
         # source this epoch skipped: the run would go on with that source's role inferred from the data, or none.
         undeclared = [name for name in metadata.source_names if name not in self.sources.names]
@@ -579,6 +582,35 @@ class Observation:
                               f"and has no declared role; a typo in the [sources] configuration (or the command "
                               f"line)?", key=("source_typo", self.project_code, name))
         return dropped
+
+    def _assign_amplitude_calibrators(self) -> list[str]:
+        """Make the e-MERLIN flux-density calibrator (3C286) the amplitude calibrator whenever e-MERLIN outstations
+        observed it (:func:`vlbipy.sources.emerlin_amplitude_calibrators`), over a declared or inferred role; return
+        the names. The role keeps it out of the instrumental calibration and of every other source's solutions, and
+        gives it delays and rates of its own in the fringe fit before the e-MERLIN flux scale is solved on it."""
+        from astropy import coordinates as coord
+        from astropy import units as u
+
+        from .models import SourceType
+        from .sources import Source, emerlin_amplitude_calibrators
+
+        metadata = self._metadata
+        names = emerlin_amplitude_calibrators(metadata, CalibrateNamespace.EMERLIN_OUTSTATIONS)
+        coords = (metadata.source_coords if metadata else {}) or {}
+        for name in names:
+            position = (coord.SkyCoord(coords[name][0] * u.deg, coords[name][1] * u.deg) if name in coords else None)
+            replaced = self.sources.set_role(Source(name=name, coordinates=position,
+                                                    source_type=SourceType.AMPLITUDE_CALIBRATOR))
+            if replaced is not None:
+                logger.info("[{}] {} is the e-MERLIN amplitude calibrator (observed by e-MERLIN outstations), not a "
+                            "{}", self.project_code, name, replaced.value)
+            for target in list(self.sources.phase_referencing):
+                if target == name:
+                    del self.sources.phase_referencing[target]
+                else:
+                    self.sources.phase_referencing[target] = [c for c in self.sources.phase_referencing[target]
+                                                              if c != name]
+        return names
 
     def _load_metadata_cache(self) -> Optional[ObsMetadata]:
         """Read ``.metadata.json``; ``None`` for in-memory backends or a missing/corrupt file."""

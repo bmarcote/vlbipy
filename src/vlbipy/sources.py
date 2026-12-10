@@ -26,7 +26,12 @@ _ROLE_KEYS = {
     "fringe_finders": SourceType.FRINGE_FINDER,
     "check_sources": SourceType.CHECK_SOURCE,
     "polarization_calibrators": SourceType.POLARIZATION_CALIBRATOR,
+    "amplitude_calibrators": SourceType.AMPLITUDE_CALIBRATOR,
 }
+
+#: The flux-density calibrator of e-MERLIN, under every name schedules give it. Observed by e-MERLIN outstations it
+#: is always the amplitude calibrator (:func:`emerlin_amplitude_calibrators`).
+EMERLIN_FLUX_CALIBRATORS = ("3C286", "1331+305", "J1331+3030", "J1331+305", "B1328+307", "1328+307")
 
 
 def _as_list(value) -> list[str]:
@@ -164,6 +169,24 @@ class SourceSet:
     def polarization_calibrators(self) -> list[Source]:
         """All polarization calibrators."""
         return self._by_type(SourceType.POLARIZATION_CALIBRATOR)
+
+    @property
+    def amplitude_calibrators(self) -> list[Source]:
+        """All amplitude (flux-density) calibrators."""
+        return self._by_type(SourceType.AMPLITUDE_CALIBRATOR)
+
+    def set_role(self, source: Source) -> Optional[SourceType]:
+        """Give ``source.name`` the role of ``source``, replacing the one it had; returns the role replaced (None
+        when the name was new or already had that role)."""
+        for index, current in enumerate(self._sources):
+            if current.name == source.name:
+                if current.source_type is source.source_type:
+                    return None
+                self._sources[index] = Source(name=source.name, coordinates=current.coordinates or source.coordinates,
+                                              source_type=source.source_type)
+                return current.source_type
+        self._sources.append(source)
+        return None
 
     @property
     def calibrators(self) -> list[Source]:
@@ -377,6 +400,28 @@ def _median_duration(scans: list) -> float:
     return durations[mid] if len(durations) % 2 else (durations[mid - 1] + durations[mid]) / 2.0
 
 
+def emerlin_amplitude_calibrators(metadata, outstations: Iterable[str]) -> list[str]:
+    """The sources of ``metadata`` that are the e-MERLIN flux-density calibrator (any name of
+    :data:`EMERLIN_FLUX_CALIBRATORS`) and that an e-MERLIN outstation (``outstations``) observed in at least one scan.
+
+    Such a source sets the amplitude scale of the e-MERLIN baselines and nothing else: it is always the amplitude
+    calibrator, whatever the configuration or the role inference would make it. It gets fringe solutions of its own
+    (delays and rates), never another source's, and gives the other sources its amplitudes only.
+    """
+    if metadata is None:
+        return []
+    wanted = {name.upper() for name in EMERLIN_FLUX_CALIBRATORS}
+    stations = {name.lower() for name in outstations}
+    found = []
+    for name in metadata.source_names or []:
+        if not name or name.strip().upper() not in wanted:
+            continue
+        if any(scan.source == name and any(str(a).lower() in stations for a in (scan.antennas or []))
+               for scan in metadata.scans or []):
+            found.append(name)
+    return found
+
+
 def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType] | None = None
                        ) -> tuple[dict[str, SourceType], dict[str, list[str]]]:
     """Infer the role of every source in the data that the configuration did not declare.
@@ -438,7 +483,9 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
         return {}, {}
     per_source = _scans_per_source(metadata)
     limit = max(FINDER_MAX_SCANS, int(FINDER_MAX_FRACTION * len(metadata.scans)))
-    array_snr = {name: value for name, value, _ in (survey.rank_sources() if survey is not None else [])}
+    ranked = survey.rank_sources() if survey is not None else []
+    array_snr = {name: value for name, value, _ in ranked}
+    antennas_detected = {name: count for name, _, count in ranked}
     # Best-detected first, so the brightest snapshot leads the fringe-finder group and the
     # calibration tries it before anything else.
     ordered = sorted(names, key=lambda n: (array_snr.get(n, 0.0), len(per_source.get(n, []))), reverse=True)
@@ -451,8 +498,10 @@ def infer_source_roles(metadata, survey=None, *, declared: dict[str, SourceType]
     calibrators_named = any(role is SourceType.PHASE_CALIBRATOR for role in fixed.values())
     if many:
         for name in few:
-            detected = array_snr.get(name, None)
-            roles[name] = SourceType.OTHER if detected == 0.0 else SourceType.FRINGE_FINDER
+            # Judged on the antennas that observed it: the array SNR counts every antenna that never pointed at it
+            # as zero, so a source only part of the array observed (one scan of e-MERLIN and Jb) had a median of 0.
+            detected = antennas_detected.get(name, None)
+            roles[name] = SourceType.OTHER if detected == 0 else SourceType.FRINGE_FINDER
             if roles[name] is SourceType.OTHER:
                 logger.info("source roles: {} was observed {} time(s) but no antenna detects it; "
                             "not used as a fringe finder", name, len(per_source.get(name, [])))

@@ -89,16 +89,17 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
   flagged over the same stretch); a solve over the scan averages it into the gains. The step flags such stretches
   per baseline from the raw amplitude's mean over its scatter in each channel (about 1.9 for noise, the SNR for a
   source), which a residual delay cannot hide. Check the log line, and plot amplitude against time if in doubt.
-- 3C286 is not fringe-fitted in a phase-referencing chain, so residual delays and rates remain (seen: 15-40 ns,
-  and 3-5 deg/s on the longest baselines). A delay of 30 ns is a turn of phase across a 32 MHz subband, and such
-  a rate turns the phase by ~100 deg within a 30-s phase solution: either decorrelates the average the
-  amplitudes are solved from, by an amount that depends on where the intervals fall. The step fringe-fits delays
-  and rates on 3C286 first and uses them only for the gain solves, like the phases. An antenna whose factor
-  differs between subbands or hands by more than ~5% suggests such decorrelation.
-- statwt measures the noise as the scatter across channels, so on a bright field that no fringe solution of its
-  own has flattened it counts the phase slope as noise: SIGMA 15-20x too high and weights 100-400x too low on the
-  baselines with the largest delays. Second differences across the channels cancel the slope and give the real
-  noise; the e-MERLIN gain solves weight by them. Distrust weights on any such field.
+- 3C286 observed by e-MERLIN outstations is the amplitude calibrator, whatever role a schedule or an inference gives
+  it: the fringe fit solves its own delays and rates (applied to it alone, as for every calibrator), and it stays
+  out of the instrumental delay, the bandpass and every other source's solutions. Left without fringe solutions it
+  keeps residual delays and rates (seen: 15-40 ns, 3-5 deg/s on the longest baselines): a turn of phase across a
+  32 MHz subband, ~100 deg within a 30-s phase solution; the amplitudes are then solved from a decorrelated average.
+  A role inference that judges detection by the whole array's median SNR calls a source seen by a subarray
+  undetected: judge it on the antennas that observed it.
+- A delay and rate per scan do not end the decorrelation: the phase on ~200 km baselines at C band wanders within
+  seconds, and 30-s phases still lowered one antenna's factor by 20-25%. Solve the phases on every integration
+  before the amplitudes (bright calibrator: SNR to spare); a factor that moves with the phase interval, or differs
+  between subbands or hands by more than ~5%, is decorrelation.
 - Expect some antennas or hands without a solution, and report them as such: one hand solved and the other not
   is common when the data are weak.
 - After the step, plot amplitude and phase against time and frequency on every e-MERLIN baseline, data and model
@@ -118,3 +119,16 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
 | A flux-scale table with unit gains for every antenna | no unflagged data on those antennas' baselines (flagged earlier, or only a few subbands recorded) | count the data before solving; do not hold those antennas |
 | Target flux drops after the check-source refinement | a distant check source (another direction) applied, perhaps on top of a near one | the nearest check source only, closer to the target than the phase calibrator |
 | A fringe survey finds nothing on a scan only a sub-array observed | the reference antenna is absent from that scan | pick the reference among the antennas present |
+
+## Visibility weights
+
+- The a-priori weights already follow the radiometer equation (correlator weight x integration x 2 x channel width,
+  scaled by Tsys and gain tables). Measured weights add what no a-priori weight knows: an antenna noisier than its
+  Tsys says, and correlated channels.
+- Correlator channels are not independent: a window couples neighbours (seen: rho1 = +0.5, ~0 beyond). Any weight
+  that treats them as independent overstates the weight of a channel average by 1 + 2 sum rho_k (~2): measure the
+  correlation on noise (consecutive-integration differences cancel a steady source) and take it out.
+- CASA statwt's scatter about the mean counts as noise everything not constant across the band: a residual delay
+  on a bright field (weights 15-400x too low), bandpass ripple, structure. Second differences across the channels
+  cancel all that (their variance is 6 - 8 rho1 + 2 rho2 times a channel's). Check weights against the noise of
+  the channel average, measured independently, on a noise-only stretch and on a bright one: both should give 1.

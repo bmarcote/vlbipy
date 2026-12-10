@@ -93,23 +93,23 @@ def native_engine(monkeypatch):
     monkeypatch.setenv("VLBIPY_TABLE_ENGINE", "native")
 
 
-def test_the_noise_is_measured_through_a_delay_that_turns_the_phase_across_the_band():
-    """Second differences across the channels cancel the source and its delay slope: the noise comes out at
-    SIGMA, where the scatter of the values themselves (statwt) counts the source as noise."""
-    _, ant1, ant2, data = visibilities(np.random.default_rng(1))
-    from vlbipy.solvers.calblock import channel_noise_sigma
-    flag = np.zeros(data.shape, bool)
-    flag[:, 5:9, :] = True                                       # a flagged stretch is stepped over, not differenced
-    sigma = channel_noise_sigma(data, flag)
-    assert sigma.shape == (data.shape[0], NCORR)
-    assert np.median(sigma) == pytest.approx(SIGMA, rel=0.05)
-    bright = (ant1 == 0) & (ant2 == 2)                           # 12 ns: a third of a turn, signal 10x the noise
-    scatter = np.sqrt(0.5 * (np.var(data.real, axis=1) + np.var(data.imag, axis=1)))[bright, 0]
-    assert np.median(scatter) > 4 * SIGMA
-    assert np.median(sigma[bright, 0]) == pytest.approx(SIGMA, rel=0.1)
-    too_few = np.ones(data.shape, bool)
-    too_few[:, :6, :] = False                                    # four second differences: not enough
-    assert np.isnan(channel_noise_sigma(data, too_few)).all()
+def test_statwt_weights_a_bright_source_with_an_uncorrected_delay_by_its_noise(tmp_path):
+    """statwt over the synthetic scan: every row of a baseline with the source - a turn of phase across the band
+    or not - gets the weight of the noise in it (1/0.1**2); the classic scatter gives those rows a fraction."""
+    from vlbipy.solvers.statwt import statwt
+    from vlbipy.casacore_format.table import Table
+    ms = make_ms(tmp_path / "noise.ms")
+    report = statwt(ms, column="DATA", workers=1)
+    assert report["estimator"] == "differences"
+    with Table(ms) as table:
+        weight = np.asarray(table.getcol("WEIGHT"))
+        a1, a2 = np.asarray(table.getcol("ANTENNA1")), np.asarray(table.getcol("ANTENNA2"))
+    bright = (a1 == 0) & (a2 == 2)                          # 12 ns apart: a third of a turn across the band
+    assert np.median(weight[bright][:, [0, 3]]) == pytest.approx(1 / SIGMA ** 2, rel=0.1)
+    classic = make_ms(tmp_path / "classic.ms")
+    statwt(classic, column="DATA", workers=1, estimator="classic")
+    with Table(classic) as table:
+        assert np.median(np.asarray(table.getcol("WEIGHT"))[bright][:, [0, 3]]) < 0.2 / SIGMA ** 2
 
 
 def test_the_stretches_an_antenna_spent_off_source_are_found_and_flagged(tmp_path, native_engine):
@@ -137,22 +137,7 @@ def test_the_stretches_an_antenna_spent_off_source_are_found_and_flagged(tmp_pat
     assert no_signal_stretches(ms, "ELSEWHERE", ["A0", "A1"])["judged"] == 0
 
 
-def test_noise_weights_replace_a_sigma_that_does_not_describe_the_data(tmp_path, native_engine):
-    """SIGMA says 1, the data scatter by 0.1 per part: with ``noise_weights`` the block's weights are 1/0.1**2."""
-    from vlbipy.solvers.calblock import load_block
-    from vlbipy.solvers.msio import read_layout, read_setup, run_specs, select_runs
-    ms = make_ms(tmp_path / "sim.ms")
-    setup, layout = read_setup(str(ms), engine="native"), read_layout(str(ms), engine="native")
-    specs = run_specs(layout, select_runs(layout, fields={0}))
-    common = {"setup": setup, "engine": "native", "columns": ["DATA", "FLAG", "SIGMA", "WEIGHT"],
-              "parallel_hands": True}
-    plain = load_block(specs, **common)
-    measured = load_block(specs, **common, noise_weights=True)
-    assert np.allclose(plain["weight"], 1.0)
-    assert np.median(measured["weight"]) == pytest.approx(1.0 / SIGMA ** 2, rel=0.1)
-
-
-def _ops(monkeypatch, tmp_path, *, delay_fails: bool = False):
+def _ops(monkeypatch, tmp_path):
     """CasaCalibrationOps with its tasks recorded; each creates the table it was asked for."""
     from vlbipy.backends.casa import CasaCalibrationOps
     ops = CasaCalibrationOps.__new__(CasaCalibrationOps)
@@ -165,8 +150,6 @@ def _ops(monkeypatch, tmp_path, *, delay_fails: bool = False):
     def task(kind):
         def run(params):
             calls.append((kind, dict(params)))
-            if kind == "fringefit" and delay_fails:
-                raise RuntimeError("no fringes")
             Path(params["caltable"]).mkdir()
         return run
 
@@ -177,42 +160,20 @@ def _ops(monkeypatch, tmp_path, *, delay_fails: bool = False):
     return ops, calls
 
 
-def test_delays_and_rates_are_solved_first_and_only_for_the_gain_solves(tmp_path, monkeypatch):
-    """Delays and rates (one per scan) on the calibrator, then phases, then amplitudes, each on top of the one
-    before and of the priors; both gain solves weight the data by their own noise, and the delay and phase
-    tables are deleted: only the amplitudes reach other sources. The rates matter as much as the delays: an
-    unsolved rate of a few degrees per second decorrelates a 30-s phase solution."""
+def test_the_gains_are_solved_on_the_fringe_solutions_of_the_chain(tmp_path, monkeypatch):
+    """No fringe fit of its own: the calibrator's delays and rates come with the chain (the fringe fit solves every
+    calibrator); phases on every integration, then amplitudes on top of them. The phase table is deleted: only the
+    amplitudes reach other sources."""
     ops, calls = _ops(monkeypatch, tmp_path)
-    table = ops.emerlin_scale("X", "3C286", ["DA", "KN"], "JB", model="m.tt0", gaintable=["a.tsys"], nspw=1)
-    assert [kind for kind, _ in calls] == ["model", "fringefit", "gaincal", "gaincal"]
-    delay, phase, amplitude = (params for _, params in calls[1:])
-    assert delay["paramactive"] == [True, True, False] and not delay["zerorates"] and delay["solint"] == "inf"
-    assert delay["field"] == "3C286" and delay["antenna"] == "DA,KN,JB&" and delay["gaintable"] == ["a.tsys"]
-    assert phase["calmode"] == "p" and phase["gaintable"] == ["a.tsys", delay["caltable"]]
-    assert amplitude["calmode"] == "a" and amplitude["gaintable"] == ["a.tsys", delay["caltable"], phase["caltable"]]
-    assert phase["noise_weights"] and amplitude["noise_weights"] and "noise_weights" not in delay
-    assert not Path(delay["caltable"]).exists() and not Path(phase["caltable"]).exists()
+    table = ops.emerlin_scale("X", "3C286", ["DA", "KN"], "JB", model="m.tt0", gaintable=["a.tsys", "mbd@3C286"],
+                              nspw=1)
+    assert [kind for kind, _ in calls] == ["model", "gaincal", "gaincal"]
+    phase, amplitude = (params for _, params in calls[1:])
+    assert phase["calmode"] == "p" and phase["solint"] == "int" and phase["gaintable"] == ["a.tsys", "mbd@3C286"]
+    assert phase["field"] == "3C286" and phase["antenna"] == "DA,KN,JB&"
+    assert amplitude["calmode"] == "a" and amplitude["gaintable"] == ["a.tsys", "mbd@3C286", phase["caltable"]]
+    assert not Path(phase["caltable"]).exists()
     assert table.cal_type == "emgain" and Path(table.path).exists()
-
-
-def test_a_delay_that_cannot_be_solved_leaves_the_gain_solves_without_it(tmp_path, monkeypatch):
-    ops, calls = _ops(monkeypatch, tmp_path, delay_fails=True)
-    warned = []
-    monkeypatch.setattr("vlbipy.backends.casa.warnings.warn", lambda message, **kwargs: warned.append(message))
-    table = ops.emerlin_scale("X", "3C286", ["DA"], "JB", model="m.tt0", gaintable=["a.tsys"], nspw=1)
-    assert any("delays and rates on 3C286 could not be solved" in message for message in warned)
-    phase, amplitude = (params for kind, params in calls if kind == "gaincal")
-    assert phase["gaintable"] == ["a.tsys"] and amplitude["gaintable"] == ["a.tsys", phase["caltable"]]
-    assert table is not None
-
-
-def test_casa_gaincal_is_not_given_the_native_solver_options():
-    from vlbipy.backends.casa import CasaCalibrationOps
-    seen = {}
-    ops = CasaCalibrationOps.__new__(CasaCalibrationOps)
-    ops._backend = SimpleNamespace(tasks=SimpleNamespace(gaincal=lambda **params: seen.update(params)))
-    ops._run_gaincal_task({"vis": "X.ms", "calmode": "a", "noise_weights": True})
-    assert seen == {"vis": "X.ms", "calmode": "a"}
 
 
 def _namespace(calls, *, files: bool = True):

@@ -487,7 +487,7 @@ def test_workers_receive_each_shared_table_once(sim, tmp_path):
     workers.close_pool()
 
 
-def test_statwt_weights_rows_like_casa(sim):
+def test_statwt_classic_weights_rows_like_casa(sim):
     from vlbipy.solvers.statwt import row_weights, statwt
     tb = casatools.table()
     tb.open(str(sim["ms"]), nomodify=False)
@@ -499,17 +499,17 @@ def test_statwt_weights_rows_like_casa(sim):
     tb.putcol("FLAG", np.asfortranarray(flag.T))
     tb.close()
     old_weight, = _columns(sim["ms"], "WEIGHT")
-    report = statwt(sim["ms"], column="CORRECTED_DATA", minsamp=2, workers=2)
+    report = statwt(sim["ms"], column="CORRECTED_DATA", minsamp=2, workers=2, estimator="classic")
     weight, new_flag, flag_row = _columns(sim["ms"], "WEIGHT", "FLAG", "FLAG_ROW")
     values = sim["data"][1, 5:, 0]
     expected = 2.0 / (np.var(values.real) + np.var(values.imag))
     np.testing.assert_allclose(weight[1, 0], expected, rtol=1e-5)
     assert (weight[0] == 0).all() and new_flag[0].all() and flag_row[0] and not flag_row[1:].any()
     assert report["flagged_after"] > report["flagged_before"]
-    w, starved = row_weights(sim["data"][:3], flag[:3], 2)
+    w, starved = row_weights(sim["data"][:3], flag[:3], 2, estimator="classic")
     assert starved[0].all() and not starved[1:].any()
     np.testing.assert_allclose(w[1, 0], expected, rtol=1e-5)
-    np.testing.assert_allclose(weight, row_weights(sim["data"], new_flag, 2)[0], rtol=1e-6)
+    np.testing.assert_allclose(weight, row_weights(sim["data"], new_flag, 2, estimator="classic")[0], rtol=1e-6)
     # SIGMA follows the new weights, so an applycal that rebuilds them from SIGMA keeps them.
     sigma, = _columns(sim["ms"], "SIGMA")
     usable = weight > 0

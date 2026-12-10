@@ -1091,11 +1091,13 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
     reweight_writes_corrected = True
 
     def reweight(self, project_code: str, *, column: str = "corrected", timebin: str = "",
-                 minsamp: int = 2, flagbackup: bool = True, **kwargs) -> dict:
-        """statwt with its default binning (one integration, a whole spw), computed natively in parallel.
+                 minsamp: int = 2, flagbackup: bool = True, estimator: str = "differences", **kwargs) -> dict:
+        """Weights of one integration over a whole spw, computed natively in parallel (:mod:`vlbipy.solvers.statwt`).
 
-        Same weights, flags and report as :meth:`CasaCalibrationOps.reweight` (see
-        :mod:`vlbipy.solvers.statwt`); a coarser time binning or any other statwt option goes to CASA.
+        ``estimator="differences"`` (default) measures the noise from second differences across the channels,
+        corrected for the correlation of neighbouring channels; ``"classic"`` gives the same weights, flags and
+        report as CASA's statwt (:meth:`CasaCalibrationOps.reweight`). A coarser time binning or any other statwt
+        option goes to CASA (classic).
         """
         from ..solvers.statwt import statwt
         options = {k: v for k, v in kwargs.items() if v not in (None, "")}
@@ -1103,9 +1105,10 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
         if options or not single_integration or column not in ("corrected", "data"):
             # CASA's statwt reads the column itself (backend.tasks writes a deferred calibration first).
             return super().reweight(project_code, column=column, timebin=timebin, minsamp=minsamp,
-                                    flagbackup=flagbackup, **kwargs)
+                                    flagbackup=flagbackup, estimator=estimator, **kwargs)
         ms = self.backend.ms_path(project_code)
-        logger.info("statwt[dask-ms]: datacolumn={!r} minsamp={} flagbackup={}", column, minsamp, flagbackup)
+        logger.info("statwt[dask-ms]: datacolumn={!r} minsamp={} flagbackup={} estimator={}", column, minsamp,
+                    flagbackup, estimator)
         backup = None
         if flagbackup:
             # CASA's statwt names its backups statwt_1, statwt_2, ...; written only if statwt changes a flag.
@@ -1116,7 +1119,8 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
             backup = f"statwt_{number}"
         try:
             report = statwt(ms, column={"corrected": "CORRECTED_DATA", "data": "DATA"}[column],
-                               minsamp=int(minsamp), write_corrected=False, flagbackup=backup)
+                               minsamp=int(minsamp), write_corrected=False, flagbackup=backup,
+                               estimator=str(estimator))
         except RuntimeError as exc:
             raise BackendError(f"{project_code}: statwt failed: {exc}") from exc
         logger.info("statwt: new weights mean={} variance={}", report.get("mean"), report.get("variance"))

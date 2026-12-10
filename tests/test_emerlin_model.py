@@ -129,10 +129,11 @@ def test_only_amplitudes_leave_the_flux_calibrator(tmp_path, monkeypatch):
     assert np.allclose(np.abs(written), np.abs(gains))
 
 
-def test_the_solve_is_delay_phase_then_amplitude_on_the_emerlin_baselines(tmp_path, monkeypatch):
-    """Model, delays, phases, then one amplitude per subband over all scans, on the baselines among the
-    outstations and Jb; a subband without e-MERLIN data maps to the nearest solved one, and the delay and phase
-    tables are deleted. A hand without a solution is reported, not fatal."""
+def test_the_solve_is_phase_then_amplitude_on_the_emerlin_baselines(tmp_path, monkeypatch):
+    """Model, phases, then one amplitude per subband over all scans, on the baselines among the outstations and Jb,
+    on top of the chain (which carries the calibrator's own delays and rates: no fringe fit here); a subband without
+    e-MERLIN data maps to the nearest solved one, and the phase table is deleted. A hand without a solution is
+    reported, not fatal."""
     import json
     ops = _ops(monkeypatch, [])
     caldir = tmp_path
@@ -147,20 +148,21 @@ def test_the_solve_is_delay_phase_then_amplitude_on_the_emerlin_baselines(tmp_pa
         Path(params["caltable"]).mkdir()
 
     monkeypatch.setattr(ops, "_run_gaincal_task", gaincal)
-    monkeypatch.setattr(ops, "_run_fringefit_task", gaincal)
+    monkeypatch.setattr(ops, "_run_fringefit_task", lambda params: calls.append(("fringefit", params)))
     monkeypatch.setattr(ops, "_complete_emerlin_table",
                         lambda path, solved: calls.append(("complete", solved)) or
                         {"spws": {1, 2}, "factors": {"DA": {"1": [1.1, None]}}, "filled": {}})   # one hand unsolved
-    table = ops.emerlin_scale("X", "3C286", ["DA", "KN"], "JB", model="m.tt0", gaintable=["a.tsys"], nspw=4)
-    model, delay, phase, amplitude, complete = calls
+    table = ops.emerlin_scale("X", "3C286", ["DA", "KN"], "JB", model="m.tt0", gaintable=["a.tsys", "mbd@3C286"],
+                              nspw=4)
+    model, phase, amplitude, complete = calls
     assert model == ("model", "3C286", "m.tt0")
     assert phase["calmode"] == "p" and phase["antenna"] == "DA,KN,JB&" and phase["refant"] == "JB"
+    assert phase["gaintable"] == ["a.tsys", "mbd@3C286"]
     assert amplitude["calmode"] == "a" and amplitude["solint"] == "inf" and amplitude["combine"] == "scan"
-    assert delay["paramactive"] == [True, True, False] and delay["antenna"] == "DA,KN,JB&"
-    assert amplitude["gaintable"] == ["a.tsys", delay["caltable"], phase["caltable"]]
+    assert amplitude["gaintable"] == ["a.tsys", "mbd@3C286", phase["caltable"]]
     assert complete == ("complete", ["DA", "KN", "JB"])                    # Jb solved too
     assert table.cal_type == "emgain" and table.spwmap == [1, 1, 2, 2]
-    assert not Path(phase["caltable"]).exists() and not Path(delay["caltable"]).exists()
+    assert not Path(phase["caltable"]).exists()
     assert json.loads(Path(f"{table.path}.json").read_text())["spwmap"] == [1, 1, 2, 2]
 
 

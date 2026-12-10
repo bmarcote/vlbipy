@@ -1,32 +1,45 @@
-"""Visibility weights from the scatter of the data (the dask-ms backend's ``statwt``).
+"""Visibility weights from the noise measured in the data (the dask-ms backend's ``statwt``).
 
-:func:`statwt` writes what ``casatasks.statwt`` writes with its default
-binning (one integration per bin, ``chanbin='spw'``, correlations separately,
-``statalg='classic'``): for every row and correlation, the unflagged channels of
-the data column give the population variances of the real and imaginary parts,
-and the weight is ``2 / (var_re + var_im)``. A row/correlation with fewer than
-``minsamp`` unflagged channels gets weight 0 and is flagged. WEIGHT_SPECTRUM
-(when present) holds the weight on every channel, WEIGHT the same value per
-correlation, FLAG_ROW whether a row is now entirely flagged. Checked against
-CASA on GL048 (relative difference 6e-8).
+:func:`statwt` writes, for every row and correlation, the weight of one integration over one subband
+(``chanbin='spw'``). With ``estimator="classic"`` that is exactly what ``casatasks.statwt`` writes with its default
+binning (one integration per bin, correlations separately, ``statalg='classic'``): the population variances of the
+real and imaginary parts over the unflagged channels, and the weight ``2 / (var_re + var_im)`` (checked against
+CASA on GL048, relative difference 6e-8).
 
-Unlike CASA, SIGMA (and SIGMA_SPECTRUM) is updated too, by the ratio of the old
-to the new weight: ``sigma * sqrt(w_old / w_new)``. Every later applycal
-rebuilds the weights from SIGMA, so CASA's statwt on the corrected column only
-lasts until the chain is applied again — and the pipeline re-solves and applies
-after reweighting (third pass, self-calibration). Carrying the measured excess
-noise in SIGMA instead keeps it through any later chain: an antenna noisier than
-its Tsys says (V589A KE, x6 off) otherwise returns to its nominal weight and
-dominates the faint-target image with its noise.
+That scatter counts everything that is not constant across the subband as noise: on a bright source, a residual
+delay (a calibrator without fringe solutions of its own: a phase slope of a turn across the band), the bandpass
+ripple or the source's structure. Weights hundreds of times too low followed on such a field. The default estimator
+(``"differences"``) measures the noise from the second differences across the channels instead,
+``V[c+1] - 2 V[c] + V[c-1]``, which cancel anything smooth in frequency (a phase slope of a turn per subband leaves a
+fraction of a percent), with a mean that ignores RFI spikes (values beyond ten times the median).
 
-Every row is independent, so the parts of a Multi-MS are processed by parallel
-worker processes, each reading and writing its own table. When the calibration
-of a field was deferred (:mod:`vlbipy.solvers.corrected`), its corrected data
-are computed from DATA as they are read.
+Correlator channels are not independent: a window function makes the noise of neighbouring channels correlated (an
+EVN correlator gives rho1 ~ +0.5 next door, ~0 beyond). Both estimators then go wrong in absolute terms: the second
+differences cancel part of the noise (their variance is ``6 - 8 rho1 + 2 rho2`` times the channel's, not 6), and the
+sum of the channel weights - what averaging the channels (split, the gain solves) relies on - overstates the weight
+of the average by ``1 + 2 sum (1 - k/N) rho_k`` (about 1.9). The correlation is therefore measured on noise-like rows
+of every subband (:func:`channel_correlation`) and both factors are taken out: the weight of every channel is the one
+whose sum over the subband gives the measured noise of the subband average.
+
+A row/correlation with fewer than ``minsamp`` unflagged channels gets weight 0 and is flagged. WEIGHT_SPECTRUM (when
+present) holds the weight on every channel, WEIGHT the same value per correlation, FLAG_ROW whether a row is now
+entirely flagged.
+
+Unlike CASA, SIGMA (and SIGMA_SPECTRUM) is updated too, by the ratio of the old to the new weight: ``sigma *
+sqrt(w_old / w_new)``. Every later applycal rebuilds the weights from SIGMA, so CASA's statwt on the corrected column
+only lasts until the chain is applied again - and the pipeline re-solves and applies after reweighting (third pass,
+self-calibration). Carrying the measured excess noise in SIGMA instead keeps it through any later chain: an antenna
+noisier than its Tsys says (x6 off) otherwise returns to its nominal weight and dominates the faint-target image with
+its noise.
+
+Every row is independent, so the parts of a Multi-MS are processed by parallel worker processes, each reading and
+writing its own table. When the calibration of a field was deferred (:mod:`vlbipy.solvers.corrected`), its corrected
+data are computed from DATA as they are read.
 """
 from __future__ import annotations
 
 import time as _time
+import warnings as pywarnings
 from pathlib import Path
 from typing import Optional
 
@@ -44,8 +57,46 @@ logger = get_logger()
 STATWT_ROWS = 50_000
 
 
-def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2) -> tuple[np.ndarray, np.ndarray]:
-    """statwt's weight per row and correlation from ``(nrow, nchan, ncorr)`` values and flags.
+#: Estimators of :func:`row_weights`.
+ESTIMATORS = ("differences", "classic")
+#: Unflagged second differences a row and correlation needs for the ``differences`` estimator; with fewer it
+#: falls back to the classic scatter (corrected for the channel correlation).
+MIN_SECOND_DIFFERENCES = 4
+#: Second differences beyond this many times the row's median are left out of its mean (RFI spikes).
+CLIP_MEDIANS = 10.0
+#: Mean of an exponential variable kept below ``CLIP_MEDIANS`` medians, over its full mean: divides the clipped mean.
+_CLIPPED_MEAN = (1.0 - np.exp(-CLIP_MEDIANS * np.log(2.0)) * (1.0 + CLIP_MEDIANS * np.log(2.0))) \
+    / (1.0 - np.exp(-CLIP_MEDIANS * np.log(2.0)))
+#: Lags of the channel-noise correlation measured and used.
+CORRELATION_LAGS = 3
+
+
+def noise_factors(rho, nchan: int) -> tuple[float, float]:
+    """``(kappa, inflation)`` of channel noise with lag correlations ``rho`` (lags 1, 2, ...) over ``nchan`` channels.
+
+    ``kappa``: the variance of a second difference across channels over the variance of one channel
+    (``6 - 8 rho1 + 2 rho2``; 6 for independent channels). ``inflation``: the variance of the mean of ``nchan``
+    channels over that of as many independent ones (``1 + 2 sum (1 - k/N) rho_k``). Both are kept away from zero.
+    """
+    rho = [float(r) for r in (list(rho) + [0.0] * 3)[:max(3, len(list(rho)))]]
+    kappa = 6.0 - 8.0 * rho[0] + 2.0 * rho[1]
+    n = max(int(nchan), 1)
+    inflation = 1.0 + 2.0 * sum((1.0 - k / n) * r for k, r in enumerate(rho, start=1) if k < n)
+    return max(kappa, 0.5), max(inflation, 0.2)
+
+
+def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2, *, estimator: str = "differences",
+                rho=None, inflation=1.0) -> tuple[np.ndarray, np.ndarray]:
+    """The weight of every row and correlation from ``(nrow, nchan, ncorr)`` values and flags.
+
+    ``estimator="classic"``: casatasks.statwt's, ``2 / (var_re + var_im)`` from the scatter across the channels.
+    ``"differences"``: ``1 / (sigma^2 inflation)``, with ``sigma^2`` (per real/imaginary part) from the second
+    differences across the channels (``E|d2|^2 = 2 kappa sigma^2``; a mean without the spikes beyond
+    :data:`CLIP_MEDIANS` medians); a row with fewer than :data:`MIN_SECOND_DIFFERENCES` of them uses the classic
+    scatter. ``rho`` (lag correlations of the channel noise, ``(lags,)`` or ``(nrow, lags)``; independent channels
+    without it) and ``inflation`` (:func:`noise_factors`; a number or an ``(nrow, 1)`` array) describe the
+    correlation of neighbouring channels: the variance of a second difference is ``6 - 8 rho1 + 2 rho2`` times
+    a channel's.
 
     Returns
     -------
@@ -53,6 +104,8 @@ def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2) -> tupl
         ``weight`` float32 (nrow, ncorr), 0 where there are fewer than ``minsamp`` unflagged channels or no
         scatter; ``starved`` bool (nrow, ncorr), those same cells (to be flagged).
     """
+    if estimator not in ESTIMATORS:
+        raise ValueError(f"statwt estimator must be one of {', '.join(ESTIMATORS)}, not {estimator!r}")
     good = ~flags
     count = good.sum(axis=1)
     safe = np.maximum(count, 1)
@@ -65,9 +118,154 @@ def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2) -> tupl
     # No scatter (e.g. constant or zero-filled channels) cannot be weighted either: flagged like too few samples,
     # since a weight of 0 alone is undone by a later step that rebuilds the weight from SIGMA.
     starved = (count < int(minsamp)) | (variance <= 0)
-    with np.errstate(divide="ignore"):
-        weight = np.where(starved | (variance <= 0), 0.0, 2.0 / np.where(variance > 0, variance, 1.0))
+    if estimator == "classic":
+        with np.errstate(divide="ignore"):
+            weight = np.where(starved, 0.0, 2.0 / np.where(variance > 0, variance, 1.0))
+        return weight.astype(np.float32), starved
+    sigma2 = variance / 2.0
+    if values.shape[1] >= 3:
+        # A phase slope of phi per channel (a residual delay) leaves A phi^2 in every second difference: under 5% on
+        # the weight up to 1.5 turns per subband at an SNR of 20 per channel, beyond any field the chain calibrates.
+        # (Derotating each spectrum by its own phase step would fit part of the noise: 15% low on pure noise.)
+        lags = np.zeros((values.shape[0], 2)) if rho is None else np.asarray(rho, dtype=np.float64)
+        lags = np.broadcast_to(lags if lags.ndim == 2 else lags[None, :], (values.shape[0], lags.shape[-1]))
+        lags = np.pad(lags, ((0, 0), (0, max(0, 2 - lags.shape[1]))))
+        kappa = np.maximum(6.0 - 8.0 * lags[:, :1] + 2.0 * lags[:, 1:2], 0.5)
+        second = values[:, 2:] - 2.0 * values[:, 1:-1] + values[:, :-2]
+        usable = good[:, 2:] & good[:, 1:-1] & good[:, :-2]
+        power = np.where(usable, np.abs(second.astype(np.complex128)) ** 2, np.nan)
+        enough = usable.sum(axis=1) >= MIN_SECOND_DIFFERENCES
+        if enough.any():
+            with np.errstate(invalid="ignore"), pywarnings.catch_warnings():
+                pywarnings.simplefilter("ignore", RuntimeWarning)
+                median = np.nanmedian(np.where(enough[:, None, :], power, 0.0), axis=1)
+                kept = np.where(power <= CLIP_MEDIANS * median[:, None, :], power, np.nan)
+                mean_power = np.nanmean(np.where(enough[:, None, :], kept, 0.0), axis=1) / _CLIPPED_MEAN
+            sigma2 = np.where(enough, mean_power / (2.0 * kappa), sigma2)
+            starved |= enough & ~(sigma2 > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        weight = np.where(starved, 0.0,
+                          1.0 / (np.where(sigma2 > 0, sigma2, 1.0) * np.asarray(inflation, dtype=np.float64)))
     return weight.astype(np.float32), starved
+
+
+#: Rows per subband read to measure the channel correlation, and the most row ranges they are taken from.
+CORRELATION_ROWS = 60_000
+CORRELATION_RUNS = 64
+#: A row/correlation is noise-like when the mean of its amplitudes over their scatter is below this: Rayleigh noise
+#: gives sqrt(pi / (4 - pi)) = 1.91 (scatter ~0.1 over 50 channels), a signal of SNR 0.7 per channel 2.3.
+NOISE_LIKE_RATIO = 2.15
+
+
+def lag_correlation(values: np.ndarray, flags: np.ndarray, lags: int = CORRELATION_LAGS) -> np.ndarray:
+    """``(nrow, ncorr, lags)`` correlation of the mean-subtracted values with themselves ``k`` channels away, for
+    the rows/correlations whose channels are all unflagged and noise-like (:data:`NOISE_LIKE_RATIO`); NaN elsewhere.
+    The ``-F/N`` bias the subtracted mean leaves is taken out."""
+    nrow, nchan, ncorr = values.shape
+    out = np.full((nrow, ncorr, lags), np.nan)
+    if nchan < lags + 4:
+        return out
+    complete = ~flags.any(axis=1)
+    amplitude = np.abs(values)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = amplitude.mean(axis=1) / amplitude.std(axis=1)
+    use = complete & (ratio < NOISE_LIKE_RATIO) & np.isfinite(ratio)
+    if not use.any():
+        return out
+    centred = values - values.mean(axis=1, keepdims=True)
+    power = (np.abs(centred) ** 2).mean(axis=1)
+    raw = np.stack([np.real((centred[:, k:] * np.conj(centred[:, :nchan - k])).mean(axis=1))
+                    for k in range(1, lags + 1)], axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho = raw / power[..., None]
+    bias = (1.0 + 2.0 * np.nansum(rho, axis=-1, keepdims=True)) / nchan
+    out[use] = (rho + bias)[use]
+    return out
+
+
+def _consecutive_differences(ant1, ant2, time, interval, values, flags) -> tuple[np.ndarray, np.ndarray]:
+    """The differences of every baseline's consecutive integrations (``(npair, nchan, ncorr)``) and their flags: a
+    source steady over an integration cancels, the noise keeps its channel correlation (twice its variance).
+    ``interval`` (INTERVAL per row) may be None: the median time step between a baseline's rows stands for it."""
+    key = np.asarray(ant1, dtype=np.int64) * 100_000 + np.asarray(ant2, dtype=np.int64)
+    order = np.lexsort((time, key))
+    k, t = key[order], np.asarray(time)[order]
+    gap = np.diff(t)
+    same = (k[1:] == k[:-1]) & (gap > 0)
+    if interval is None:
+        step = np.full(gap.shape, np.median(gap[same]) if same.any() else 0.0)
+    else:
+        step = np.asarray(interval)[order][1:]
+    pair = same & (gap < 1.5 * np.maximum(step, 1e-3))
+    later, earlier = order[1:][pair], order[:-1][pair]
+    return values[later] - values[earlier], flags[later] | flags[earlier]
+
+
+def channel_correlation(ms, layout: dict, *, engine: str, rows: int = CORRELATION_ROWS,
+                        runs: int = CORRELATION_RUNS) -> dict:
+    """The correlation of the noise of neighbouring channels in every subband of ``ms``, from DATA.
+
+    Up to ``rows`` cross-correlation rows of every subband, from up to ``runs`` row ranges spread over the data set,
+    differenced between consecutive integrations of each baseline (a source that is steady over one cancels, weak
+    ones with a phase slope across the band included: those look like noise and would correlate the channels); the
+    median over the noise-like differences of each (:func:`lag_correlation`; the band edges, the first and last
+    sixteenth of the channels, left out). A subband without any falls back to the median of the others, and to
+    independent channels without any at all.
+
+    Returns
+    -------
+    dict
+        ``{ddid: {"rho": [rho1, rho2, ...], "rows": rows used, "nchan": channels}}`` and ``"all"`` (the median
+        of every subband's).
+    """
+    found: dict = {}
+    by_ddid: dict = {}
+    for index in range(len(layout["start"])):
+        by_ddid.setdefault(int(layout["ddid"][index]), []).append(index)
+    for ddid, indices in sorted(by_ddid.items()):
+        spread = np.unique(np.linspace(0, len(indices) - 1, min(runs, len(indices))).round())
+        picks = [indices[int(i)] for i in spread]
+        per_run = max(rows // max(len(picks), 1), 200)
+        samples, nchan = [], 0
+        for index in picks:
+            path = layout["parts"][int(layout["part"][index])]
+            start, nrow = int(layout["start"][index]), min(int(layout["nrow"][index]), per_run)
+            handle = open_table(path, readonly=True, engine=engine)
+            try:
+                a1 = np.asarray(handle.getcol("ANTENNA1", start, nrow))
+                a2 = np.asarray(handle.getcol("ANTENNA2", start, nrow))
+                cross = np.flatnonzero(a1 != a2)
+                if cross.size < 2:
+                    continue
+                time = np.asarray(handle.getcol("TIME", start, nrow))[cross]
+                try:
+                    interval = np.asarray(handle.getcol("INTERVAL", start, nrow))[cross]
+                except Exception:  # noqa: BLE001 - a table without it: the data's own time step decides
+                    interval = None
+                values = np.asarray(handle.getcol("DATA", start, nrow))[cross]
+                flags = np.asarray(handle.getcol("FLAG", start, nrow), dtype=bool)[cross]
+            finally:
+                handle.close()
+            values, flags = _consecutive_differences(a1[cross], a2[cross], time, interval, values, flags)
+            if not values.shape[0]:
+                continue
+            nchan = max(nchan, int(values.shape[1]))
+            edge = max(values.shape[1] // 16, 1)
+            inner = slice(edge, values.shape[1] - edge)
+            rho = lag_correlation(values[:, inner], flags[:, inner])
+            samples.append(rho.reshape(-1, rho.shape[-1]))
+        stacked = np.concatenate(samples) if samples else np.empty((0, CORRELATION_LAGS))
+        usable = stacked[np.isfinite(stacked).all(axis=1)]
+        if usable.shape[0] >= 50:
+            found[ddid] = {"rho": [float(v) for v in np.median(usable, axis=0)], "rows": int(usable.shape[0]),
+                           "nchan": nchan}
+    measured = [entry["rho"] for entry in found.values()]
+    overall = [float(v) for v in np.median(measured, axis=0)] if measured else [0.0] * CORRELATION_LAGS
+    for ddid in by_ddid:
+        found.setdefault(ddid, {"rho": overall, "rows": 0})
+    found["all"] = {"rho": overall, "rows": int(sum(entry["rows"] for key, entry in found.items() if key != "all")),
+                    "nchan": max([entry.get("nchan", 0) for entry in found.values()] or [0])}
+    return found
 
 
 def rescaled_sigma(sigma: np.ndarray, old: np.ndarray, new: np.ndarray) -> np.ndarray:
@@ -87,13 +285,16 @@ def rescaled_sigma(sigma: np.ndarray, old: np.ndarray, new: np.ndarray) -> np.nd
 def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str, minsamp: int,
                     has_weight_spectrum: bool, chunk_rows: int, view: Optional[dict] = None,
                     has_sigma_spectrum: bool = False, write_corrected: bool = False,
-                    keep_flags: bool = False) -> dict:
+                    keep_flags: bool = False, estimator: str = "classic",
+                    correlation: Optional[dict] = None) -> dict:
     """Worker job: reweight the row ranges ``segments`` of one table part in place.
 
     With ``view`` (:func:`vlbipy.solvers.corrected.view`), the segments of its fields are read from DATA and
     corrected as applycal would have written CORRECTED_DATA; with ``write_corrected`` they are also written
     there (and their calibration flags to FLAG), so the column holds the chain afterwards. SIGMA (and
     SIGMA_SPECTRUM) is rescaled by the ratio of the weights before and after (:func:`rescaled_sigma`).
+    ``estimator`` and ``correlation`` (``{ddid: [rho1, rho2, ...]}``, :func:`channel_correlation`) go to
+    :func:`row_weights`.
     With ``keep_flags``, the stored FLAG and FLAG_ROW of every chunk whose flags change are returned under
     ``originals`` (``[(start, flag, flag_row)]``), for the flag version (see :func:`statwt`).
     """
@@ -108,7 +309,14 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
         ``sigma_spectrum``: SIGMA_SPECTRUM of the chunk when the caller has already read it (the column is as
         large as half of DATA: reading it again cost an EVN experiment 12 GB per reweighting)."""
         before = int(np.count_nonzero(flags)) if on_disk is None else int(on_disk)
-        weight, starved = row_weights(values, flags, minsamp)
+        rho, inflation = None, 1.0
+        if estimator != "classic":
+            ddids = np.asarray(handle.getcol("DATA_DESC_ID", start, nrow), dtype=np.int64)
+            lags = {int(d): list((correlation or {}).get(int(d), [0.0, 0.0])) for d in np.unique(ddids)}
+            width = max(len(v) for v in lags.values())
+            rho = np.array([lags[int(d)] + [0.0] * (width - len(lags[int(d)])) for d in ddids])
+            inflation = np.array([noise_factors(lags[int(d)], values.shape[1])[1] for d in ddids])[:, None]
+        weight, starved = row_weights(values, flags, minsamp, estimator=estimator, rho=rho, inflation=inflation)
         handle.putcol("SIGMA", rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight), start)
         if has_sigma_spectrum:
             if sigma_spectrum is None:
@@ -207,8 +415,12 @@ def _save_flags_before(ms, versionname: str, originals_by_part: list) -> None:
 
 def statwt(ms, *, column: str = "CORRECTED_DATA", minsamp: int = 2, workers: Optional[int] = None,
               chunk_rows: int = STATWT_ROWS, write_corrected: bool = False,
-              flagbackup: Optional[str] = None) -> dict:
-    """Recompute WEIGHT (and WEIGHT_SPECTRUM) of every row of ``ms`` from the scatter of ``column``.
+              flagbackup: Optional[str] = None, estimator: str = "differences") -> dict:
+    """Recompute WEIGHT (and WEIGHT_SPECTRUM) of every row of ``ms`` from the noise of ``column``.
+
+    ``estimator``: ``"differences"`` (default) measures the noise from second differences across the channels and
+    corrects it for the correlation of neighbouring channels, measured first (:func:`channel_correlation`);
+    ``"classic"`` is casatasks.statwt's scatter about the mean (see the module docstring).
 
     SIGMA (and SIGMA_SPECTRUM) is rescaled to match, so that the weights a later applycal rebuilds from it
     keep the measured noise (see the module docstring).
@@ -226,14 +438,35 @@ def statwt(ms, *, column: str = "CORRECTED_DATA", minsamp: int = 2, workers: Opt
     -------
     dict
         ``mean`` and ``variance`` of the new non-zero weights over the unflagged samples (as CASA reports them),
-        ``rows``,
+        ``estimator``, ``correlation`` (per subband, for ``"differences"``), ``rows``,
         ``flagged_before``/``flagged_after`` sample counts and ``seconds``.
     """
     if int(minsamp) < 2:
         raise ValueError("minsamp must be >= 2")
+    if estimator not in ESTIMATORS:
+        raise ValueError(f"statwt estimator must be one of {', '.join(ESTIMATORS)}, not {estimator!r}")
     started = _time.perf_counter()
     engine = table_engine()
     layout = read_layout(ms, engine=engine)
+    correlation = {}
+    measured = None
+    if estimator == "differences" and len(layout["start"]):
+        try:
+            measured = channel_correlation(ms, layout, engine=engine)
+        except Exception as exc:  # noqa: BLE001 - the weights can still be measured, only less accurately
+            logger.warning("statwt[dask-ms]: could not measure the channel-noise correlation ({}); the channels are "
+                           "taken as independent, so the weights of channel averages may be up to ~2x too high", exc)
+    if measured is not None:
+        correlation = {ddid: entry["rho"] for ddid, entry in measured.items() if ddid != "all"}
+        overall = measured["all"]
+        logger.info("statwt[dask-ms]: channel-noise correlation {} (median of {} subband(s), {} noise-like "
+                    "spectra); per channel kappa {:.2f}, inflation of the subband average {:.2f}",
+                    " ".join(f"rho{k}={v:+.3f}" for k, v in enumerate(overall["rho"], start=1)),
+                    sum(1 for key, entry in measured.items() if key != "all" and entry["rows"]), overall["rows"],
+                    *noise_factors(overall["rho"], overall.get("nchan", 0) or 64))
+        if not overall["rows"]:
+            logger.warning("statwt[dask-ms]: no noise-like spectrum to measure the channel correlation on; the "
+                           "channels are taken as independent")
     view = corrected_view(ms, column, columns=layout["columns"])
     if column not in layout["columns"] and (view is None or set(np.unique(layout["field"]).tolist())
                                             - set(view["entries_by_field"])):
@@ -251,7 +484,7 @@ def statwt(ms, *, column: str = "CORRECTED_DATA", minsamp: int = 2, workers: Opt
         jobs.append({"path": path, "engine": engine, "column": column, "minsamp": int(minsamp),
                      "has_weight_spectrum": "WEIGHT_SPECTRUM" in layout["columns"], "chunk_rows": int(chunk_rows),
                      "has_sigma_spectrum": "SIGMA_SPECTRUM" in layout["columns"], "write_corrected": write_through,
-                     "keep_flags": bool(flagbackup),
+                     "keep_flags": bool(flagbackup), "estimator": estimator, "correlation": correlation,
                      "segments": [{"start": int(layout["start"][i]), "nrow": int(layout["nrow"][i]),
                                    "field": int(layout["field"][i]), "ddid": int(layout["ddid"][i])} for i in runs],
                      "view": view})
@@ -269,7 +502,8 @@ def statwt(ms, *, column: str = "CORRECTED_DATA", minsamp: int = 2, workers: Opt
     count = max(total.get("wcount", 0), 1)
     mean = total.get("wsum", 0.0) / count
     variance = (total.get("wsum2", 0.0) - count * mean * mean) / max(count - 1, 1)
-    report = {"mean": mean, "variance": variance,
+    report = {"mean": mean, "variance": variance, "estimator": estimator,
+              "correlation": {str(k): v for k, v in correlation.items()},
               "rows": total.get("rows", 0), "flagged_before": total.get("flagged_before", 0),
               "flagged_after": total.get("flagged_after", 0), "seconds": _time.perf_counter() - started}
     logger.info("statwt[dask-ms]: {} — {} row(s) in {} part(s), flagged {:.1%} -> {:.1%}, {:.1f}s",

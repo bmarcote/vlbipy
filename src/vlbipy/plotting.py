@@ -482,7 +482,8 @@ def plot_baseline_timeseries(series: dict, plot_dir: Union[str, Path], project_c
 SOURCE_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#56B4E9", "#E69F00", "#000000", "#999999")
 #: Legend wording of the source roles (``SourceType`` values).
 SOURCE_ROLE_NAMES = {"fringefinder": "fringe finder", "phasecal": "phase calibrator", "target": "target",
-                     "checksource": "check source", "polcal": "polarization calibrator"}
+                     "checksource": "check source", "polcal": "polarization calibrator",
+                     "ampcal": "amplitude calibrator"}
 #: Width (inches) of one polarization column and height of one baseline row of a time-evolution figure.
 #: The time axis spans the whole observation, so the panels are wide rather than many to a row.
 TIME_EVOLUTION_PANEL_WIDTH = 7.5

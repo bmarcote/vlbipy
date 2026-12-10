@@ -1272,12 +1272,15 @@ class CalibrateNamespace(Namespace):
         return obs.gaintables
 
     def reweight(self, *, force: bool = False, **kwargs) -> dict:
-        """Recompute the visibility weights from the calibrated data (``statwt``).
+        """Recompute the visibility weights from the noise of the calibrated data (``statwt``).
 
-        Run after the full chain has been applied. The new weights expose bad
-        data that hid until now (anomalously high or low weights), so the
-        pipeline follows this with another outlier flag and a full re-solve of
-        the calibration (``second_pass(step="third_pass")``).
+        Run after the full chain has been applied. The a-priori weights follow the radiometer equation (correlator
+        weight x integration x channel width, scaled by the Tsys and gain tables); the measured ones also catch an
+        antenna noisier than its Tsys says, and correlated channels (a correlator window), which no a-priori weight
+        knows about. ``[calibration.reweight].estimator`` (``"differences"`` by default) says how the noise is
+        measured (:mod:`vlbipy.solvers.statwt`). The new weights expose bad data that hid until now (anomalously
+        high or low weights), so the pipeline follows this with another outlier flag and a full re-solve of the
+        calibration (``second_pass(step="third_pass")``).
         """
         obs = self._obs
         if not obs._state.should_run("reweight", force=force):
@@ -1459,11 +1462,13 @@ class CalibrateNamespace(Namespace):
         """The e-MERLIN antennas whose amplitudes the ``emgain`` table set (see :func:`emerlin_antennas`)."""
         return emerlin_antennas(self._obs)
 
-    def emerlin_scale(self, *, force: bool = False, field: str = "3C286") -> Optional[CalTable]:
+    def emerlin_scale(self, *, force: bool = False, field: Optional[str] = None) -> Optional[CalTable]:
         """Set the e-MERLIN amplitudes against a modelled flux calibrator, then check them against the model.
 
         When the array contains e-MERLIN outstations (any of ``EMERLIN_OUTSTATIONS``) and Jb, and the flux
-        calibrator ``field`` was observed, the e-MERLIN pipeline's ``setjy`` + ``gaincal`` is run on the baselines
+        calibrator ``field`` was observed (by default the amplitude calibrator: 3C286 whenever the outstations
+        observed it, :meth:`vlbipy.observation.Observation._assign_amplitude_calibrators`), the e-MERLIN
+        pipeline's ``setjy`` + ``gaincal`` is run on the baselines
         among them (Jb included): the model image of the band (``[calibration.emerlin]``; the CASA images in
         ``vlbipy/data/emerlin_calibrator_models`` cover L and C band) is scaled to the Perley-Butler 2017 spectrum
         in MODEL_DATA, and one amplitude gain per antenna, subband and hand is solved over all its scans (see the
@@ -1476,7 +1481,9 @@ class CalibrateNamespace(Namespace):
         nothing to solve, and the e-MERLIN antennas stay with the rest of the array (a-priori amplitudes, then
         self-calibration with nothing held) instead of being held at a table of unit gains. Antennas without
         data are left out of the solve. ``field`` is solved with the chain as it applies to it
-        (:meth:`transfer_chain`): no phase-referenced table, as it is far from every reference source.
+        (:meth:`transfer_chain`): the instrumental calibration and the bandpass, and the delays and rates the
+        fringe fit solved on ``field`` itself (as on every calibrator, :meth:`fringefit`) - never another
+        source's solutions.
 
         Once applied, the calibrated amplitudes of ``field`` on those baselines are compared with the model in
         every subband and hand and plotted against it (:meth:`emerlin_check`); the self-calibration repeats the
@@ -1502,6 +1509,10 @@ class CalibrateNamespace(Namespace):
         if not jb:
             obs._state.mark_complete("emerlin_scale", outputs=["no e-MERLIN array"])
             return None
+        field = field or next((s.name for s in obs.sources.amplitude_calibrators), "")
+        if not field:
+            obs._state.mark_complete("emerlin_scale", outputs=["no amplitude calibrator observed by e-MERLIN"])
+            return None
         observed = set(obs.metadata.source_names or []) if obs.metadata else set()
         if field not in observed:
             obs._state.mark_complete("emerlin_scale", outputs=[f"{field} not observed"])
@@ -1521,11 +1532,22 @@ class CalibrateNamespace(Namespace):
             obs._state.mark_complete("emerlin_scale", outputs=[f"no {field} data on the e-MERLIN baselines"])
             return None
         antennas, jb = selected
+        chain = self.transfer_chain()
+        fringe = [t for t in chain if t.cal_type.split("@")[0].startswith("mbd")
+                  and field in str(t.gainfield or "").split(",")]
+        if self._backend.requires_data_files and not fringe:
+            # Without its own delays and rates the phases turn across every subband and within every solution
+            # interval: the amplitudes would be solved from a decorrelated average, low by tens of percent.
+            warnings.warn(f"{self._code}: the fringe fit has no solutions on {field}, so its delays and rates are "
+                          f"not calibrated; the e-MERLIN flux scale is not solved and the e-MERLIN antennas keep "
+                          f"their a-priori amplitudes")
+            obs._state.mark_complete("emerlin_scale", outputs=[f"no fringe solutions on {field}"])
+            return None
         nspw = int(obs.metadata.freq_setup.n_subbands) if obs.metadata.freq_setup else 0
-        logger.info("emerlin_scale: {} on the baselines among {} and {} (model {})", field, ", ".join(antennas), jb,
-                    Path(model).name)
+        logger.info("emerlin_scale: {} on the baselines among {} and {} (model {}; delays and rates from {})", field,
+                    ", ".join(antennas), jb, Path(model).name, ", ".join(t.cal_type for t in fringe) or "none")
         table = self._backend.calibrate.emerlin_scale(
-            self._code, field, antennas, jb, model=model, gaintable=self.transfer_chain(),
+            self._code, field, antennas, jb, model=model, gaintable=chain,
             callib=obs.config.get("calibration", {}).get("callib", False),
             hold_reference=bool(cfg.get("hold_reference", False)), phase_solint=str(cfg.get("phase_solint", "int")),
             minsnr=float(cfg.get("minsnr", 3.0)), nspw=nspw)
@@ -1619,7 +1641,8 @@ class CalibrateNamespace(Namespace):
             return {}
         cfg = obs.config.get("calibration", {}).get("emerlin", {})
         field = getattr(self, "_emerlin_field", "") or next(
-            (t.field for t in obs.gaintables if t.cal_type == "emgain"), "3C286")
+            (t.field for t in obs.gaintables if t.cal_type == "emgain"),
+            next((s.name for s in obs.sources.amplitude_calibrators), "3C286"))
         model = getattr(self, "_emerlin_model_path", "") or self._emerlin_model(
             obs.metadata.freq_setup.freq_ghz if obs.metadata and obs.metadata.freq_setup else 0.0, cfg)
         if not model:
@@ -1740,7 +1763,12 @@ class CalibrateNamespace(Namespace):
 
     def fringefit(self, *, force: bool = False, plot: bool = True,
                   suffix: str = "mbd") -> CalTable:
-        """Global (multi-band delay) fringe fit on all calibrators."""
+        """Global (multi-band delay) fringe fit on all calibrators.
+
+        Every calibrator gets delays and rates of its own, solved on its own scans: the fringe finders, the
+        phase-reference sources, and the amplitude and polarization calibrators. The phase-reference solutions also
+        go to the targets and check sources (:mod:`vlbipy.phaseref`); every other calibrator takes only its own.
+        """
         obs = self._obs
         step = "fringefit" if suffix == "mbd" else f"fringefit_{suffix}"
         if not obs._state.should_run(step, force=force):
@@ -1748,7 +1776,8 @@ class CalibrateNamespace(Namespace):
         plan = obs.phaseref_plan()
         finders = [s.name for s in obs.sources.fringe_finders]
         first = plan.references[:1] if plan.strategy == "sequential" else plan.references
-        field = ",".join(dict.fromkeys(finders + first)) or \
+        own = [s.name for s in obs.sources.amplitude_calibrators + obs.sources.polarization_calibrators]
+        field = ",".join(dict.fromkeys(finders + first + own)) or \
             ",".join(s.name for s in obs.sources.calibrators or obs.sources.targets)
         obs.drop_gaintables({step})
         cal_cfg = obs.config.get("calibration", {})

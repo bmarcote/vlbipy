@@ -32,44 +32,10 @@ def sigma_to_weight(sigma: np.ndarray) -> np.ndarray:
     return np.divide(1.0, sigma * sigma, out=np.zeros_like(sigma), where=sigma > 0)
 
 
-#: Unflagged second differences a row and correlation needs before its noise is measured from them.
-MIN_NOISE_SAMPLES = 8
-
-
-def channel_noise_sigma(vis: np.ndarray, flag: np.ndarray, *, min_samples: int = MIN_NOISE_SAMPLES) -> np.ndarray:
-    """The noise of every row and correlation, measured from the data's second differences across channels.
-
-    ``V[c+1] - 2 V[c] + V[c-1]`` cancels anything smooth across the band - the source, the bandpass, and the phase
-    slope of an uncorrected delay (a turn of phase over a subband leaves a few percent) - so what is left is noise:
-    its squared modulus is exponentially distributed with mean ``12 sigma^2`` (``sigma`` per real/imaginary part,
-    the SIGMA convention), and the median over the channels gives sigma robustly against RFI spikes. The scatter of
-    the values themselves (statwt) counts a strong source's phase slope as noise.
-
-    Returns
-    -------
-    numpy.ndarray
-        ``(nrow, ncorr)`` sigma, NaN where fewer than ``min_samples`` second differences are unflagged.
-    """
-    vis = np.asarray(vis)
-    flag = np.asarray(flag, dtype=bool)
-    out = np.full((vis.shape[0], vis.shape[2]), np.nan, dtype=np.float64)
-    if vis.shape[1] < 3:
-        return out
-    second = vis[:, 2:] - 2.0 * vis[:, 1:-1] + vis[:, :-2]
-    usable = ~(flag[:, 2:] | flag[:, 1:-1] | flag[:, :-2]) & np.isfinite(second)
-    power = np.where(usable, np.abs(second) ** 2, np.nan)
-    enough = usable.sum(axis=1) >= int(min_samples)
-    if enough.any():
-        with np.errstate(invalid="ignore"):
-            median = np.nanmedian(np.where(enough[:, None, :], power, 0.0), axis=1)
-        out = np.where(enough, np.sqrt(median / (12.0 * np.log(2.0))), np.nan)
-    return out
-
-
 def load_block(specs: list[dict], *, setup: dict, engine: str, columns: list[str], data_column: str = "DATA",
                chans: Optional[dict] = None, parallel_hands: bool = False, timerange: Optional[tuple] = None,
                antennas: Optional[set] = None, among: bool = False, parang: bool = False, priors: tuple = (),
-               model: bool = False, sigma_weights: bool = True, noise_weights: bool = False) -> Optional[dict]:
+               model: bool = False, sigma_weights: bool = True) -> Optional[dict]:
     """Read the runs ``specs`` (one field) and return the selected, calibrated block; None when nothing is left.
 
     Parameters
@@ -98,11 +64,6 @@ def load_block(specs: list[dict], *, setup: dict, engine: str, columns: list[str
         Start the weights from ``1 / SIGMA^2`` (SIGMA_SPECTRUM when present) instead of the WEIGHT columns.
         This is what CASA does when it calibrates on the fly: WEIGHT holds whatever the last applycal or
         statwt left there, so starting from it would apply the weight calibration of the priors twice.
-    noise_weights : bool
-        Start the weights from the noise measured in the data themselves (:func:`channel_noise_sigma`, per row and
-        correlation, before any table is applied) instead; a row without enough unflagged channels keeps its
-        SIGMA. For a bright field no fringe solution of its own has flattened: statwt, which reads the scatter
-        across the channels as noise, turns its phase slope into a noise many times the real one.
 
     Returns
     -------
@@ -139,13 +100,6 @@ def load_block(specs: list[dict], *, setup: dict, engine: str, columns: list[str
     pick = (lambda values: values) if everything else (lambda values: values[keep])
     vis, flag = pick(raw[data_column]), pick(np.asarray(raw["FLAG"], dtype=bool))
     weight = pick(sigma_to_weight(raw[wcol]) if sigma_weights else raw[wcol])
-    if noise_weights:
-        sigma = channel_noise_sigma(vis, flag)
-        measured = np.where(np.isfinite(sigma), sigma_to_weight(np.nan_to_num(sigma)), np.nan)
-        if weight.ndim == 2:
-            weight = np.where(np.isfinite(measured), measured, weight).astype(np.float32)
-        else:
-            weight = np.where(np.isfinite(measured)[:, None, :], measured[:, None, :], weight).astype(np.float32)
     if "FLAG_ROW" in raw:
         row_flag = pick(np.asarray(raw["FLAG_ROW"], dtype=bool))
         if row_flag.any():
