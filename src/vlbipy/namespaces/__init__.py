@@ -1515,6 +1515,7 @@ class CalibrateNamespace(Namespace):
             obs._state.mark_complete("emerlin_scale", outputs=["no model"])
             return None
         obs.drop_gaintables({"emerlin_scale"})
+        self._flag_without_signal(field, [*antennas, jb])
         selected = self._emerlin_coverage(field, antennas, jb)
         if selected is None:
             obs._state.mark_complete("emerlin_scale", outputs=[f"no {field} data on the e-MERLIN baselines"])
@@ -1526,7 +1527,7 @@ class CalibrateNamespace(Namespace):
         table = self._backend.calibrate.emerlin_scale(
             self._code, field, antennas, jb, model=model, gaintable=self.transfer_chain(),
             callib=obs.config.get("calibration", {}).get("callib", False),
-            hold_reference=bool(cfg.get("hold_reference", False)), phase_solint=str(cfg.get("phase_solint", "30s")),
+            hold_reference=bool(cfg.get("hold_reference", False)), phase_solint=str(cfg.get("phase_solint", "int")),
             minsnr=float(cfg.get("minsnr", 3.0)), nspw=nspw)
         if table is None:
             obs._state.mark_complete("emerlin_scale", outputs=["failed"])
@@ -1537,6 +1538,39 @@ class CalibrateNamespace(Namespace):
         self.emerlin_check(stage="emerlin_scale")
         obs._state.mark_complete("emerlin_scale", outputs=["emgain"])
         return table
+
+    def _flag_without_signal(self, field: str, members: list) -> dict:
+        """Flag the stretches of ``field`` on the baselines among ``members`` that carry only noise.
+
+        The e-MERLIN outstations have no slew log, and the off-source flagging transfers only their typical
+        arrival time to a calibrator it cannot measure: a scan they reached minutes late (seen: 5.5 of 7.5 min)
+        keeps its noise unflagged. A solve over the scan averages that noise into the gains and a fringe fit
+        finds its delays in it. Measured on the raw amplitudes per channel
+        (:func:`vlbipy.solvers.fluxcheck.no_signal_stretches`), blind to the phase this field has not had
+        calibrated. Returns the detection report ({} when it cannot run)."""
+        from ..solvers.fluxcheck import coverage, no_signal_stretches
+        if not self._backend.requires_data_files:
+            return {}
+        ms = self._backend.ms_path(self._code)
+        try:
+            spws = sorted(spw for spw, count in coverage(ms, field, members)["spws"].items() if count > 0)
+            if not spws:
+                return {}
+            found = no_signal_stretches(ms, field, members, spws=spws)
+        except Exception as exc:  # noqa: BLE001 - the solve can go on with the data as they are
+            logger.warning("emerlin_scale: could not look for {} stretches without signal ({})", field, exc)
+            return {}
+        if not found["commands"]:
+            logger.info("emerlin_scale: {} has signal wherever it is unflagged on the e-MERLIN baselines ({} "
+                        "baseline-subbands judged)", field, found["judged"])
+            return found
+        self._backend.tasks.flagdata(vis=str(ms), mode="list", inpfile=found["commands"], flagbackup=False,
+                                     action="apply")
+        logger.info("emerlin_scale: {} carried only noise on some e-MERLIN baselines (off source, unflagged); "
+                    "flagged, longest stretch per antenna: {}", field,
+                    ", ".join(f"{name} {seconds:.0f} s" for name, seconds in
+                              sorted(found["antennas"].items(), key=lambda item: -item[1])))
+        return found
 
     def _emerlin_coverage(self, field: str, antennas: list, reference: str) -> Optional[tuple]:
         """``(outstations, reference)`` with unflagged data of ``field`` on the baselines among them, or None

@@ -63,6 +63,10 @@ FRINGE_SMOOTH_PARAMETERS = ("delay", "rate")
 #: Fringe-fit keywords of the native solver only (:func:`vlbipy.solvers.fringefit.fringefit`), not of CASA's task.
 NATIVE_FRINGEFIT_KEYS = ("prior_scans", "prior_delay_window_ns", "prior_rate_window")
 
+#: gaincal keywords only the native solver knows (:func:`vlbipy.solvers.gain.gaincal`); CASA's task is called without
+#: them.
+NATIVE_GAINCAL_KEYS = ("noise_weights",)
+
 #: Fringe SNR at or above which a solution is a detection even when the antenna's other solutions are noise: the
 #: highest noise peak of a delay-rate search over a scan stays around SNR 5-6. An antenna judged "not detected" keeps
 #: these (RSM06A: HH, IR, O8, TR, WB were noise on the phase calibrator but at SNR > 1000 on the fringe finders, and
@@ -2474,29 +2478,38 @@ class CasaCalibrationOps(CalibrationOps):
                                  scalebychan=True, usescratch=True)
 
     def emerlin_scale(self, project_code: str, field: str, antennas: list[str], reference: str, *,
-                      model: str, hold_reference: bool = False, phase_solint: str = "30s", minsnr: float = 3.0,
+                      model: str, hold_reference: bool = False, phase_solint: str = "int", minsnr: float = 3.0,
                       gaintable: Optional[list] = None, callib: bool = False, **kwargs) -> Optional[CalTable]:
         """Amplitude gains of the e-MERLIN antennas from a modelled flux calibrator (3C286).
 
-        The e-MERLIN outstations lack reliable Tsys, so their subband amplitudes are set against the known
-        source, the way the e-MERLIN pipeline does it (``setjy`` with the model, ``gaincal``): the model goes
-        into MODEL_DATA (scaled to the catalogue flux in every channel), the phases are solved on
-        ``phase_solint`` so that the amplitudes average coherently, and one amplitude gain per antenna, subband and
-        hand is solved over every scan of the calibrator (``calmode='a'``, ``solint='inf'``,
-        ``combine='scan'``). Only the baselines among the e-MERLIN antennas take part: ``antennas`` (the
+        The e-MERLIN outstations lack reliable Tsys, so their subband amplitudes are set against the known source, the
+        way the e-MERLIN pipeline does it (``setjy`` with the model, ``gaincal``): the model goes into MODEL_DATA
+        (scaled to the catalogue flux in every channel), a delay and a rate per antenna, subband and hand are
+        fringe-fitted over each scan, the phases are solved on ``phase_solint`` (every integration by default: a
+        bright calibrator gives each one SNR to spare) so that the amplitudes average coherently, and one amplitude
+        gain per antenna, subband and hand is solved over every scan of the calibrator (``calmode='a'``,
+        ``solint='inf'``, ``combine='scan'``). The calibrator has no fringe solutions of its own in a
+        phase-referencing chain: a residual delay of tens of ns turns the phase by a turn across a subband, and a
+        residual rate of a few degrees per second turns it by a hundred degrees within a 30-s phase solution; either
+        decorrelates the average the amplitudes are solved from. What the rate leaves (the atmosphere on the longest
+        baselines) still decorrelates 30-s phases by 20-25% at C band. Both gain solves weight the data by the noise
+        measured in them (``noise_weights``, native solver only): statwt, run before on the corrected data, reads such
+        a calibrator's phase slope across the band as noise and leaves weights hundreds of times too low on the
+        baselines with the largest delays. Only the baselines among the e-MERLIN antennas take part: ``antennas`` (the
         outstations) and ``reference`` (Jb). Jb is solved like the others, so every e-MERLIN antenna ends on the
-        model's absolute scale; ``hold_reference`` keeps Jb at its a-priori amplitude instead (its gain set to
-        1, the outstations divided by it). Every other antenna gets unit gain, so the table can sit in the apply
-        chain and correct only the e-MERLIN data.
+        model's absolute scale; ``hold_reference`` keeps Jb at its a-priori amplitude instead (its gain set to 1, the
+        outstations divided by it). Every other antenna gets unit gain, so the table can sit in the apply chain and
+        correct only the e-MERLIN data.
 
-        The phase solutions are only an intermediate and are deleted. Returns the CalTable (cal_type
+        The fringe and phase solutions are only intermediates and are deleted. Returns the CalTable (cal_type
         ``emgain``, its ``spwmap`` sending a subband without e-MERLIN baselines to the nearest one that has
         them; see :meth:`_complete_emerlin_table`), or None when the solve produced nothing.
         """
         ms = self.backend.ms_path(project_code)
         table_path = self.backend.caldir() / f"{project_code}.emgain"
         phase_path = self.backend.caldir() / f"{project_code}.emgain_phase"
-        for path in (table_path, phase_path):
+        fringe_path = self.backend.caldir() / f"{project_code}.emgain_fringe"
+        for path in (table_path, phase_path, fringe_path):
             if path.exists():
                 shutil.rmtree(path)
         self._set_model_column(ms, field, model)
@@ -2504,14 +2517,26 @@ class CasaCalibrationOps(CalibrationOps):
         base = {"vis": str(ms), "field": field, "antenna": ",".join(members) + "&", "refant": reference,
                 "minsnr": float(minsnr), "parang": True}
         try:
-            phase = dict(base, caltable=str(phase_path), calmode="p", solint=str(phase_solint))
-            phase.update(self._prior_callib(project_code, gaintable, phase_path, field=field, callib=callib))
-            self._run_gaincal_task(phase)
             priors = list(gaintable or [])
+            fringe = dict(base, caltable=str(fringe_path), solint="inf", zerorates=False,
+                          paramactive=[True, True, False])
+            fringe.update(self._prior_callib(project_code, priors, fringe_path, field=field, callib=callib))
+            try:
+                self._run_fringefit_task(fringe)
+            except (RuntimeError, BackendError, ValueError) as exc:
+                warnings.warn(f"{project_code}: e-MERLIN delays and rates on {field} could not be solved ({exc}); "
+                              "the gains are solved without them")
+            if fringe_path.is_dir():
+                priors.append(CalTable(cal_type="emgain_fringe", path=str(fringe_path), field=field, gainfield=field,
+                                       interp="nearest"))
+            phase = dict(base, caltable=str(phase_path), calmode="p", solint=str(phase_solint), noise_weights=True)
+            phase.update(self._prior_callib(project_code, priors, phase_path, field=field, callib=callib))
+            self._run_gaincal_task(phase)
             if phase_path.is_dir():
                 priors.append(CalTable(cal_type="emgain_phase", path=str(phase_path), field=field, gainfield=field,
                                        interp="linear"))
-            amplitude = dict(base, caltable=str(table_path), calmode="a", solint="inf", combine="scan")
+            amplitude = dict(base, caltable=str(table_path), calmode="a", solint="inf", combine="scan",
+                             noise_weights=True)
             amplitude.update(self._prior_callib(project_code, priors, table_path, field=field, callib=callib))
             self._run_gaincal_task(amplitude)
         except (RuntimeError, BackendError, ValueError) as exc:
@@ -2519,8 +2544,9 @@ class CasaCalibrationOps(CalibrationOps):
                           "the e-MERLIN antennas keep their a-priori amplitudes")
             return None
         finally:
-            if phase_path.exists():
-                shutil.rmtree(phase_path)
+            for path in (phase_path, fringe_path):
+                if path.exists():
+                    shutil.rmtree(path)
         if not table_path.is_dir():
             warnings.warn(f"{project_code}: e-MERLIN flux-scale produced no table")
             return None
@@ -4559,7 +4585,7 @@ class CasaCalibrationOps(CalibrationOps):
 
     def _run_gaincal_task(self, params: dict) -> None:
         """Run gaincal (the override point for alternate engines)."""
-        self.backend.tasks.gaincal(**params)
+        self.backend.tasks.gaincal(**{k: v for k, v in params.items() if k not in NATIVE_GAINCAL_KEYS})
 
     def _median_table_snr(self, table_path: Path) -> float:
         """Return the median SNR of the unflagged solutions in a calibration table."""

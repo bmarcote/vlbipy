@@ -115,8 +115,18 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   the per-source splits. A uv taper cannot help there: the long baselines have no phase solutions at all.
 - e-MERLIN flux scale (`emerlin_scale`, EM178 2026-11-09): the 3C286 models are in
   `data/emerlin_calibrator_models` - CASA images (`*.clean.model.tt0`, used by CASA and dask-ms) and AIPS ones
-  (`*.ICL001`). The step solves the phases, then one amplitude gain per antenna, subband and hand over all 3C286
-  scans, on the baselines among the outstations and Jb (Jb solved too; `hold_reference` keeps it at 1), against
+  (`*.ICL001`). The step flags the stretches of 3C286 that carry only noise on the e-MERLIN baselines (outstations
+  off source without a slew log; `fluxcheck.no_signal_stretches`, GG087A 2026-12-10: 350 s of a 478-s scan),
+  fringe-fits delays and rates (3C286 has no fringe solutions of its own: residual delays of 15-40 ns
+  decorrelate a channel average, and CM's residual rate of 3-5 deg/s a 30-s phase solution - with rates fixed at
+  zero CM came out 10-15% off, moving with where the solution intervals fell), then the phases per integration
+  (`phase_solint = "int"`: CM's factor went x0.75 -> 0.62 -> 0.59 -> 0.58 at 30 s, 10 s, 4 s and int, KN 4%,
+  JB 1%, DA/PI unmoved - phase wander within 30 s on ~200 km at C band), then one amplitude gain per antenna,
+  subband and hand over all 3C286 scans; the fringe and phase tables are intermediates. Both gain solves pass
+  `noise_weights` (native gaincal only, `NATIVE_GAINCAL_KEYS` strips it for CASA): weights from
+  `calblock.channel_noise_sigma` (second differences across channels), because statwt read the same phase slopes
+  as noise (SIGMA 14-20x too high, CM and KN weights 100-400x too low, their SNR failed). All on the baselines
+  among the outstations and Jb (Jb solved too; `hold_reference` keeps it at 1), against
   the model scaled to Perley-Butler 2017 per channel; subbands without e-MERLIN data take the nearest one's
   (`spwmap`). Self-calibration then holds the amplitudes of those antennas (`gscale(bayes=True, fixed=)`: no correction,
   and they hold each IF's flux scale) while their phases solve - difmap's `selfant` fix would hold the phases too.
@@ -306,10 +316,11 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   `test_only_the_targets_and_check_sources_*`.
 - **Phase connection**: `connect_phases` takes the turns between two solutions from `ambiguity_rates` (median over
   `AMBIGUITY_WINDOW`, trusted below `AMBIGUITY_TOLERANCE` = standard error x gap); the rates are not extrapolated.
-- **e-MERLIN**: `CalibrateNamespace._emerlin_coverage` counts the data before the solve (`fluxcheck.coverage`; < 3
-  antennas -> skipped); `_complete_emerlin_table` writes moduli only (amplitudes, never 3C286's phases);
-  `emerlin_antennas` holds only the antennas in the table's `factors`; `difmap.anchor_shift` / `MAX_ANCHOR_SHIFT`
-  refuses a hold that moves the free stations; `fluxcheck.model_plot` draws `plots/emerlin/`.
+- **e-MERLIN**: `CalibrateNamespace._flag_without_signal` flags noise-only 3C286 stretches, then `_emerlin_coverage`
+  counts the data before the solve (`fluxcheck.coverage`; < 3 antennas -> skipped); `_complete_emerlin_table` writes
+  moduli only (amplitudes, never 3C286's phases); `emerlin_antennas` holds only the antennas in the table's `factors`;
+  `difmap.anchor_shift` / `MAX_ANCHOR_SHIFT` refuses a hold that moves the free stations; `fluxcheck.model_plot` draws
+  `plots/emerlin/`.
 - **Check sources**: `SelfcalNamespace._check_assignment` (nearest, closer than the phase calibrator,
   `check_max_separation`).
 - Data flagged by an earlier wrong apply come back only with `--from-step apply --restore-flags`.

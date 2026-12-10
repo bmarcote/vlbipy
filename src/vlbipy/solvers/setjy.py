@@ -190,7 +190,7 @@ def _corr_parallel(corr_types, ncorr: int) -> np.ndarray:
         out = np.zeros(ncorr, dtype=bool)
         out[[0, ncorr - 1]] = True
         return out
-    parallel = {_CIRC["RR"], _CIRC["LL"], 1, 4}     # XX=1, YY=4 in the Stokes code list
+    parallel = {_CIRC["RR"], _CIRC["LL"], 9, 12, 1}   # casacore Stokes codes: XX=9, YY=12; I=1 (single-hand data)
     return np.asarray([t in parallel for t in types])
 
 

@@ -11,6 +11,7 @@ error - and the antenna ratios follow from ``log r_ij = x_i + x_j`` by least squ
 from __future__ import annotations
 
 import time as _time
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -202,6 +203,124 @@ def coverage(ms, field: str, antennas: list[str], *, engine: Optional[str] = Non
             out["spws"][int(spw)] = out["spws"].get(int(spw), 0) + int(good[spws == spw].sum())
         out["total"] += int(good.sum())
     out["antennas"] = {names[k]: int(per_antenna[k]) for k in ids}
+    return out
+
+
+#: Mean over standard deviation of the amplitude of complex Gaussian noise (Rayleigh): sqrt(pi / (4 - pi)).
+RAYLEIGH_RATIO = float(np.sqrt(np.pi / (4.0 - np.pi)))
+
+
+def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[list[int]] = None,
+                        bin_seconds: float = 10.0, noise_level: float = 2.5, signal_level: float = 5.0,
+                        engine: Optional[str] = None, max_rows: int = CHECK_ROWS) -> dict:
+    """The stretches of ``field`` on the baselines among ``antennas`` that carry nothing but noise.
+
+    Stations without a slew log (the e-MERLIN outstations) leave their off-source time unflagged, and on a flux
+    calibrator that no fringe solution of its own has flattened a channel-averaged amplitude cannot tell that
+    from a residual delay. Per baseline, subband, hand and channel, over the integrations of ``bin_seconds``, the
+    raw amplitude's mean over its standard deviation is blind to phase and to the correlator's channel
+    response: ``sqrt(pi / (4 - pi)) = 1.91`` for noise (Rayleigh), the SNR of one sample for a source. Its
+    median over the channels and hands judges the bin: noise below ``noise_level`` on a baseline that elsewhere
+    reaches ``signal_level`` (90th percentile), so a baseline weak throughout is never judged. ``spws`` limits the
+    read to the subbands that have data on those baselines.
+
+    Returns
+    -------
+    dict
+        ``commands`` (flagdata list lines), ``baselines`` ({"A-B": seconds flagged}), ``antennas`` ({name: the
+        longest stretch on any of its baselines, seconds}), ``judged`` (baseline-subbands measured), ``seconds``.
+    """
+    from ..tools import mjdsec2datetime
+    started = _time.perf_counter()
+    ms = str(ms)
+    engine = engine or table_engine()
+    setup = read_setup(ms, engine=engine)
+    layout = read_layout(ms, engine=engine)
+    out: dict = {"commands": [], "baselines": {}, "antennas": {}, "judged": 0, "seconds": 0.0}
+    if field not in setup["field_names"]:
+        return out
+    field_id = setup["field_names"].index(field)
+    names = list(setup["antenna_names"])
+    wanted = {name.lower() for name in antennas}
+    ids = np.array([k for k, name in enumerate(names) if name.lower() in wanted], dtype=np.int64)
+    ncorr = int(setup["ncorr"])
+    corr_types = setup.get("corr_types") or _corr_types(ms, engine)
+    hands = np.flatnonzero(_corr_parallel(corr_types, ncorr))
+    ddids = None if spws is None else {d for d, s in enumerate(setup["ddid_to_spw"]) if int(s) in set(spws)}
+    parts: dict[str, list] = {"key": [], "time": [], "interval": [], "amp": []}
+    for chunk in split_rows(run_specs(layout, select_runs(layout, fields={field_id}, ddids=ddids)), max_rows):
+        block = read_view_runs(chunk, ["DATA", "FLAG", "TIME", "INTERVAL", "ANTENNA1", "ANTENNA2"], engine=engine)
+        if not block:
+            continue
+        a1 = np.asarray(block["ANTENNA1"], dtype=np.int64)
+        a2 = np.asarray(block["ANTENNA2"], dtype=np.int64)
+        keep = np.isin(a1, ids) & np.isin(a2, ids) & (a1 != a2)
+        if not keep.any():
+            continue
+        data = np.asarray(block["DATA"])[keep][:, :, hands]
+        flags = np.asarray(block["FLAG"], dtype=bool)[keep][:, :, hands]
+        spw = np.asarray(setup["ddid_to_spw"])[np.asarray(block["DATA_DESC_ID"], dtype=np.int64)[keep]]
+        parts["key"].append(np.column_stack([a1[keep], a2[keep], spw]))
+        parts["time"].append(np.asarray(block["TIME"], dtype=np.float64)[keep])
+        parts["interval"].append(np.asarray(block["INTERVAL"], dtype=np.float64)[keep])
+        parts["amp"].append(np.where(flags | ~np.isfinite(data), np.nan, np.abs(data)).astype(np.float32))
+    if not parts["key"]:
+        out["seconds"] = _time.perf_counter() - started
+        return out
+    keys, time, interval = (np.concatenate(parts[k]) for k in ("key", "time", "interval"))
+    amp = np.concatenate(parts["amp"])
+    origin = float(time.min())
+    step = float(np.median(interval)) if interval.size else 1.0
+    width = max(float(bin_seconds), 5.0 * step)
+
+    def when(seconds: float) -> str:
+        return mjdsec2datetime(float(seconds)).strftime("%Y/%m/%d/%H:%M:%S.%f")[:-4]
+
+    longest: dict[str, float] = {}
+    for key in np.unique(keys, axis=0):
+        i, j, s = (int(v) for v in key)
+        sel = np.flatnonzero((keys == key).all(axis=1))
+        bins = np.floor((time[sel] - origin) / width).astype(np.int64)
+        unique, inverse = np.unique(bins, return_inverse=True)
+        ratio = np.full(unique.size, np.nan)
+        for k in range(unique.size):
+            values = amp[sel[inverse == k]]                         # (n_time, nchan, nhand)
+            if values.shape[0] < 3:
+                continue
+            with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                count = np.isfinite(values).sum(axis=0)
+                mean = np.nanmean(values, axis=0)
+                spread = np.nanstd(values, axis=0, ddof=1)
+                cell = np.where((count >= 3) & (spread > 0), mean / spread, np.nan)
+                ratio[k] = np.nanmedian(cell) if np.isfinite(cell).any() else np.nan
+        judged = np.isfinite(ratio)
+        if judged.sum() < 2:
+            continue
+        out["judged"] += 1
+        if np.percentile(ratio[judged], 90) < signal_level:
+            continue
+        quiet = judged & (ratio < noise_level)
+        label = f"{names[i]}-{names[j]}"
+        k = 0
+        while k < unique.size:
+            if not quiet[k]:
+                k += 1
+                continue
+            end = k
+            while end + 1 < unique.size and quiet[end + 1] and unique[end + 1] == unique[end] + 1:
+                end += 1
+            members = sel[(inverse >= k) & (inverse <= end)]
+            half = 0.5 * float(np.median(interval[members]))
+            first, last = float(time[members].min()) - half, float(time[members].max()) + half
+            out["commands"].append(f"field='{field}' antenna='{names[i]}&{names[j]}' spw='{s}' "
+                                   f"timerange='{when(first)}~{when(last)}'")
+            out["baselines"][label] = out["baselines"].get(label, 0.0) + (last - first)
+            for name in (names[i], names[j]):
+                longest[name] = max(longest.get(name, 0.0), last - first)
+            k = end + 1
+    out["antennas"] = longest
+    out["seconds"] = _time.perf_counter() - started
     return out
 
 

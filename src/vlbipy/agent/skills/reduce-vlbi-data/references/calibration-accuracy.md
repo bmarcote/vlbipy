@@ -85,13 +85,20 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
   self-calibrate with the rest of the array. If Jb has no data, use the outstation with the most as the reference.
 - A scan observed only by e-MERLIN and Jb needs a reference antenna among them: a survey or fringe fit referenced to
   a station absent from that scan finds nothing.
-- Plot 3C286's amplitude against time on every e-MERLIN baseline before solving. Outstations can carry unflagged
-  noise while off source (seen: the first 5 of 7.5 min of the scan, with Jb flagged over the same stretch); flag
-  it, or a solve over the scan averages noise into the gains.
-- 3C286 is not fringe-fitted in a phase-referencing chain, so residual delays remain (seen: 15-40 ns on some
-  outstations). Across a 32 MHz subband that is up to a turn of phase: averaging the channels decorrelates the
-  antenna, its SNR collapses and the amplitude solve flags it. Solve a delay on 3C286 first, on the stretch where
-  every antenna has signal, and use it only for that solve, like the phases.
+- Outstations can carry unflagged noise while off source (seen: the first 5 of 7.5 min of the scan, with Jb
+  flagged over the same stretch); a solve over the scan averages it into the gains. The step flags such stretches
+  per baseline from the raw amplitude's mean over its scatter in each channel (about 1.9 for noise, the SNR for a
+  source), which a residual delay cannot hide. Check the log line, and plot amplitude against time if in doubt.
+- 3C286 is not fringe-fitted in a phase-referencing chain, so residual delays and rates remain (seen: 15-40 ns,
+  and 3-5 deg/s on the longest baselines). A delay of 30 ns is a turn of phase across a 32 MHz subband, and such
+  a rate turns the phase by ~100 deg within a 30-s phase solution: either decorrelates the average the
+  amplitudes are solved from, by an amount that depends on where the intervals fall. The step fringe-fits delays
+  and rates on 3C286 first and uses them only for the gain solves, like the phases. An antenna whose factor
+  differs between subbands or hands by more than ~5% suggests such decorrelation.
+- statwt measures the noise as the scatter across channels, so on a bright field that no fringe solution of its
+  own has flattened it counts the phase slope as noise: SIGMA 15-20x too high and weights 100-400x too low on the
+  baselines with the largest delays. Second differences across the channels cancel the slope and give the real
+  noise; the e-MERLIN gain solves weight by them. Distrust weights on any such field.
 - Expect some antennas or hands without a solution, and report them as such: one hand solved and the other not
   is common when the data are weak.
 - After the step, plot amplitude and phase against time and frequency on every e-MERLIN baseline, data and model

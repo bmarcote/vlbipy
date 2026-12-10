@@ -250,7 +250,9 @@ minsamp = 2
 
 # e-MERLIN flux scale from a modelled calibrator (3C286), as the e-MERLIN pipeline sets it (setjy + gaincal).
 # Runs when e-MERLIN outstations and Jb are in the array and the calibrator was observed: the model image is
-# scaled to the Perley-Butler 2017 spectrum in MODEL_DATA, the phases are solved (phase_solint), then one amplitude
+# scaled to the Perley-Butler 2017 spectrum in MODEL_DATA, the stretches with only noise on the e-MERLIN baselines
+# are flagged (outstations off source, no slew log), delays and rates are fringe-fitted (the calibrator has no
+# fringe solutions of its own), the phases are solved (phase_solint), then one amplitude
 # gain per antenna, subband and hand over all the calibrator's scans, on the baselines among the e-MERLIN antennas
 # only (Jb included, and solved). The table corrects only those antennas; self-calibration then holds their
 # amplitudes (phases solve) and scales the rest of the array to them. The calibrated amplitudes on those baselines
@@ -262,7 +264,9 @@ model_l = ""                  # L band (<3 GHz); empty = data/emerlin_calibrator
 model_c = ""                  # C band (3-8.5 GHz); empty = data/emerlin_calibrator_models/3C286_C.clean.model.tt0
                               # (the AIPS backend takes the 3C286_<band>.ICL001 images next to them)
 hold_reference = false        # true: keep Jb at its a-priori amplitude and scale the outstations to it
-phase_solint = "30s"          # phase solution interval before the amplitude solve
+phase_solint = "int"          # phase solution interval before the amplitude solve. Per integration: at C band the
+                              # phase of the longest baselines (~200 km) wanders within 10 s even after the rate
+                              # fit, and 30 s decorrelated them by 20-25%
 minsnr = 3.0
 check_tolerance = 0.05        # calibrated/model amplitude of an antenna, subband and hand beyond this is warned about
 
