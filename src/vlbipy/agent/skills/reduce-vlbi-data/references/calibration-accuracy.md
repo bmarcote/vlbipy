@@ -72,6 +72,8 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
 
 ## e-MERLIN flux scale on 3C286: data first
 
+- Decide whether e-MERLIN took part from the data, not the antenna table: the table lists every scheduled
+  station, and the outstations can appear there without a single visibility.
 - Before solving, count the unflagged 3C286 data on the e-MERLIN baselines, per antenna and subband, as the flags
   stand after the main calibration. Outstations in global and EVN runs may record only a few subbands (seen: 2 of
   16), and a phase-calibrator table applied to 3C286 can flag the rest.

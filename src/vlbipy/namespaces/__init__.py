@@ -417,6 +417,16 @@ def _fmt(value) -> str:
         return "-"
 
 
+def _antennas_with_data(metadata) -> list[str]:
+    """The names of the antennas that recorded data. An antenna table lists every station of the schedule: some
+    recorded nothing (a sub-array that did not join, a station that failed). When the import could not tell
+    (no antenna marked as observed), every listed antenna counts."""
+    if metadata is None:
+        return []
+    observed = [a.name for a in (getattr(metadata, "observed_antennas", None) or [])]
+    return observed or list(metadata.antennas or [])
+
+
 def emerlin_antennas(obs) -> list[str]:
     """The e-MERLIN antennas of the array whose amplitudes the ``emgain`` table set, as named in the data: the
     outstations and Jb, or only the outstations with ``[calibration.emerlin].hold_reference``. Empty without an
@@ -1473,7 +1483,7 @@ class CalibrateNamespace(Namespace):
         check at its end. Re-running the step replaces the previous table.
         """
         obs = self._obs
-        present = {n.lower(): n for n in (obs.metadata.antennas if obs.metadata else {})}
+        present = {n.lower(): n for n in _antennas_with_data(obs.metadata)}
         antennas = [present[n] for n in present if n in {s.lower() for s in self.EMERLIN_OUTSTATIONS}]
         if not antennas:
             return None
@@ -1485,7 +1495,10 @@ class CalibrateNamespace(Namespace):
         if not self._backend.supports("calibrate", "emerlin_scale"):
             obs._state.mark_complete("emerlin_scale", outputs=[])
             return None
-        jb = next((present[n] for n in present if n.startswith(self.EMERLIN_REFERENCE.lower())), "")
+        # Jb is looked up in the whole antenna table: without data of its own, the coverage count below hands the
+        # reference role to the outstation with the most data.
+        listed = {n.lower(): n for n in (obs.metadata.antennas if obs.metadata else {})}
+        jb = next((listed[n] for n in listed if n.startswith(self.EMERLIN_REFERENCE.lower())), "")
         if not jb:
             obs._state.mark_complete("emerlin_scale", outputs=["no e-MERLIN array"])
             return None

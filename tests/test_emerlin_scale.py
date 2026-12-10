@@ -26,3 +26,18 @@ def test_jb_is_solved_with_the_outstations_by_default(config, expected):
     obs = SimpleNamespace(gaintables=[SimpleNamespace(cal_type="emgain")], config=config,
                           metadata=SimpleNamespace(antennas=["EF", "Cm", "Kn", "Jb1"]))
     assert emerlin_antennas(obs) == expected
+
+
+def test_outstations_listed_without_data_do_not_trigger_the_flux_scale():
+    """An antenna table lists every scheduled station: e-MERLIN outstations that recorded nothing are no e-MERLIN
+    array, so the step does not even start (no flag snapshot, no coverage count)."""
+    antenna = lambda name, observed: SimpleNamespace(name=name, observed=observed)  # noqa: E731
+    listed = {"EF": antenna("EF", True), "JB": antenna("JB", True), "CM": antenna("CM", False),
+              "KN": antenna("KN", False), "PI": antenna("PI", False)}
+    metadata = SimpleNamespace(antennas=listed, observed_antennas=[a for a in listed.values() if a.observed])
+    obs = SimpleNamespace(metadata=metadata, _state=MagicMock())
+    namespace = object.__new__(CalibrateNamespace)
+    namespace._obs = obs
+
+    assert namespace.emerlin_scale() is None
+    obs._state.should_run.assert_not_called()
