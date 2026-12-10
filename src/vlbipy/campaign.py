@@ -15,8 +15,9 @@ that day. :func:`combine_epochs` uses all of them together:
    phase ladder first, then the station amplitudes with ``gscale(bayes=True)``
    against the same fixed model: a calibrator that one track models poorly
    gives amplitude corrections that absorb its structure, and the joint model
-   puts every epoch on the same one. Only stations clearly off are corrected
-   (``[selfcal].prior_sigma``), and how much each station depends on the model
+   puts every epoch on the same one. An offset within the a-priori accuracy
+   (``[selfcal].prior_sigma``) is corrected only as far as it is measured better
+   than that, and how much each station depends on the model
    is the uncertainty the epoch's own amplitude step measured (the joint model
    is not rebuilt without each station); ``[selfcal].joint_amplitude = false``
    keeps the epochs' own amplitudes;

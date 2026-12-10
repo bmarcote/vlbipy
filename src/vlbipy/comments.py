@@ -572,8 +572,8 @@ def _entry_gains(entry: dict) -> dict:
     model every *other* antenna comes out off by a common factor, which says nothing about them (EB104D:
     T6 ~20x low, every other antenna "x0.4-0.7"). An antenna is misscaled when, relative to the array, it
     is beyond :data:`GAIN_BAD_DEVIATION` and the correction applied recovered less than half of it (in
-    log): the Bayesian self-calibration shrinks every correction to its ~10% prior, so a station-scale
-    error is never fixed there. Such an antenna is left out of ``off``.
+    log): the Bayesian self-calibration shrinks a correction it cannot measure well towards its ~10% prior,
+    so such a station-scale error is not fixed there. Such an antenna is left out of ``off``.
     """
     reading = {"solved": [], "medians": {}, "outliers": {}, "off": {}, "trusted": set(), "misscaled": {}}
     labels = entry.get("subband_labels") or []

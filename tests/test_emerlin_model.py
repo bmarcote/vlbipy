@@ -131,7 +131,8 @@ def test_only_amplitudes_leave_the_flux_calibrator(tmp_path, monkeypatch):
 
 def test_the_solve_is_phase_then_amplitude_on_the_emerlin_baselines(tmp_path, monkeypatch):
     """Model, phases, then one amplitude per subband over all scans, on the baselines among the outstations and
-    Jb; a subband without e-MERLIN data maps to the nearest solved one, and the phase table is deleted."""
+    Jb; a subband without e-MERLIN data maps to the nearest solved one, and the phase table is deleted. A hand
+    without a solution is reported, not fatal."""
     import json
     ops = _ops(monkeypatch, [])
     caldir = tmp_path
@@ -148,7 +149,7 @@ def test_the_solve_is_phase_then_amplitude_on_the_emerlin_baselines(tmp_path, mo
     monkeypatch.setattr(ops, "_run_gaincal_task", gaincal)
     monkeypatch.setattr(ops, "_complete_emerlin_table",
                         lambda path, solved: calls.append(("complete", solved)) or
-                        {"spws": {1, 2}, "factors": {"DA": {"1": [1.1, 1.1]}}, "filled": {}})
+                        {"spws": {1, 2}, "factors": {"DA": {"1": [1.1, None]}}, "filled": {}})   # one hand unsolved
     table = ops.emerlin_scale("X", "3C286", ["DA", "KN"], "JB", model="m.tt0", gaintable=["a.tsys"], nspw=4)
     model, phase, amplitude, complete = calls
     assert model == ("model", "3C286", "m.tt0")

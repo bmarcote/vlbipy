@@ -69,6 +69,10 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
   compensate in the DPFU) against its nominal value and against the other epochs of a campaign. One held station,
   whose ANTAB had a DPFU tenfold off the other epochs' and a scale ~3x off in power, moved every other station by
   x0.57: every flux density of the epoch came out 2.2x low.
+- With nothing held, the array finds such a station itself: a gain scale solved on a bright, compact calibrator
+  with each station left out of the source model in turn recovered offsets of x1.8 and x3 to ~5%, and the
+  median station kept the flux scale. A well-measured offset of 15-25% is a real error too: correct it, and
+  leave alone only what is no better measured than the a-priori accuracy (~10%).
 
 ## e-MERLIN flux scale on 3C286: data first
 
@@ -81,6 +85,15 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
   self-calibrate with the rest of the array. If Jb has no data, use the outstation with the most as the reference.
 - A scan observed only by e-MERLIN and Jb needs a reference antenna among them: a survey or fringe fit referenced to
   a station absent from that scan finds nothing.
+- Plot 3C286's amplitude against time on every e-MERLIN baseline before solving. Outstations can carry unflagged
+  noise while off source (seen: the first 5 of 7.5 min of the scan, with Jb flagged over the same stretch); flag
+  it, or a solve over the scan averages noise into the gains.
+- 3C286 is not fringe-fitted in a phase-referencing chain, so residual delays remain (seen: 15-40 ns on some
+  outstations). Across a 32 MHz subband that is up to a turn of phase: averaging the channels decorrelates the
+  antenna, its SNR collapses and the amplitude solve flags it. Solve a delay on 3C286 first, on the stretch where
+  every antenna has signal, and use it only for that solve, like the phases.
+- Expect some antennas or hands without a solution, and report them as such: one hand solved and the other not
+  is common when the data are weak.
 - After the step, plot amplitude and phase against time and frequency on every e-MERLIN baseline, data and model
   together. The data/model ratio per antenna, subband and hand should be 1 within ~5%. Check again after
   self-calibration.

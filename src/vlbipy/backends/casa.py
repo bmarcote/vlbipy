@@ -2538,7 +2538,7 @@ class CasaCalibrationOps(CalibrationOps):
                                                           indent=2), encoding="utf-8")
         logger.info("emgain: amplitude corrections (factors multiply the data) per antenna and subband, both hands: "
                     "{}{}", "; ".join(f"{name} " + " ".join(
-                        f"spw{spw} " + "/".join(f"{v:.3f}" for v in values)
+                        f"spw{spw} " + "/".join("-" if v is None else f"{v:.3f}" for v in values)
                         for spw, values in sorted(per_spw.items(), key=lambda kv: int(kv[0])))
                         for name, per_spw in summary["factors"].items()),
                     f"; subbands without e-MERLIN baselines take the nearest one's (spwmap {spwmap})" if spwmap else "")
