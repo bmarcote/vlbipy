@@ -403,6 +403,24 @@ def test_the_raw_data_outlier_pass_cleans_every_calibrator_the_fringe_fit_solves
     assert observation.flag._smart_fields("target") == []
 
 
+def test_the_amplitude_calibrator_noise_is_flagged_before_any_fringe_fit(tmp_path, monkeypatch):
+    """The pre-calibration flagging flags the amplitude calibrator's noise stretches on the baselines among the
+    outstations and Jb before its outlier pass, and only when its step runs."""
+    observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA", "KN", "PI"], fringe_finder="J1905")
+    observation._metadata.antennas = ["EF", "JB", "CM", "DA", "KN", "PI"]
+    calls = []
+    monkeypatch.setattr(type(observation.calibrate), "_flag_without_signal",
+                        lambda self, field, members, label="": calls.append((field, members)) or {})
+    monkeypatch.setattr(type(observation.flag), "smart_enabled", lambda self: False)
+    monkeypatch.setattr(type(observation.flag), "tfcrop", lambda self, **kwargs: calls.append("tfcrop") or 0.0)
+    observation.flag.initial()
+    assert calls == [("3C286", ["CM", "DA", "KN", "PI", "JB"]), "tfcrop"]
+    observation._state.mark_complete("flag_tfcrop")
+    calls.clear()
+    observation.flag.initial()                                          # resumed: the step is done
+    assert calls == ["tfcrop"]
+
+
 def test_every_calibrator_is_fringe_fitted_the_amplitude_calibrator_included(tmp_path, monkeypatch):
     observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA"], fringe_finder="J1905")
     asked = {}

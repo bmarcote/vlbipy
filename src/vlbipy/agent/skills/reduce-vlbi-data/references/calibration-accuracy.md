@@ -85,10 +85,10 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
   self-calibrate with the rest of the array. If Jb has no data, use the outstation with the most as the reference.
 - A scan observed only by e-MERLIN and Jb needs a reference antenna among them: a survey or fringe fit referenced to
   a station absent from that scan finds nothing.
-- Outstations can carry unflagged noise while off source (seen: the first 5 of 7.5 min of the scan, with Jb
-  flagged over the same stretch); a solve over the scan averages it into the gains. The step flags such stretches
-  per baseline from the raw amplitude's mean over its scatter in each channel (about 1.9 for noise, the SNR for a
-  source), which a residual delay cannot hide. Check the log line, and plot amplitude against time if in doubt.
+- Outstations can carry unflagged noise while off source (seen: 5 of 7.5 min of the scan); a solve over the scan
+  averages it into the gains, and a fringe fit over the scan loses the source in it (seen: SNR 250 -> 7). Such
+  stretches are flagged before any fringe fit, per baseline, from the raw amplitude's mean over its scatter in each
+  channel (about 1.9 for noise, the SNR for a source), which a residual delay cannot hide. Check the log line.
 - 3C286 observed by e-MERLIN outstations is the amplitude calibrator, whatever role a schedule or an inference gives
   it: the fringe fit solves its own delays and rates (applied to it alone, as for every calibrator), and it stays
   out of the instrumental delay, the bandpass and every other source's solutions. Left without fringe solutions it

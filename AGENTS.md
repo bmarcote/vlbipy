@@ -120,10 +120,12 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   `fringefit` solves every calibrator (fringe finders, references, amplitude and polarization calibrators), so 3C286
   gets its own mbd/mbd2 delays and rates (`mbd@3C286`), never another source's, and stays out of the SBD/bandpass.
   GG087A/B 2026-12-10: it had been `other` (the role inference judged detection by the whole array's median SNR - zero
-  for a source only e-MERLIN and Jb observed; now the antennas detected) and was never fringe-fitted. The step flags
-  the stretches of 3C286 that carry only noise on the e-MERLIN baselines (outstations off source without a slew log;
-  `fluxcheck.no_signal_stretches`: 350 s of a 478-s scan), refuses to solve without the field's own fringe solutions
-  in the chain, then solves the phases per integration (`phase_solint = "int"`: CM's factor went x0.75 -> 0.62 -> 0.59
+  for a source only e-MERLIN and Jb observed; now the antennas detected) and was never fringe-fitted. The stretches
+  of 3C286 that carry only noise on the e-MERLIN baselines (outstations off source without a slew log;
+  `fluxcheck.no_signal_stretches`: 350 s of a 478-s scan) are flagged by the pre-calibration flagging
+  (`flag.initial` -> `calibrate.flag_amplitude_calibrator_noise`), before any fringe fit: left in, they took the
+  mbd SNR of DA/KN/PI from ~250 to ~7 (GG087A run17: unsolved, their 3C286 data flagged on apply). The step repeats
+  that flagging, refuses to solve without the field's own fringe solutions in the chain, then solves the phases per integration (`phase_solint = "int"`: CM's factor went x0.75 -> 0.62 -> 0.59
   -> 0.58 at 30 s, 10 s, 4 s and int with delays and rates fitted, KN 4%, JB 1%, DA/PI unmoved - phase wander within
   30 s on ~200 km at C band) and one amplitude gain per antenna, subband and hand over all 3C286 scans; the phase
   table is an intermediate. All on the baselines among the outstations and Jb (Jb solved too; `hold_reference` keeps

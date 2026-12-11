@@ -1561,7 +1561,28 @@ class CalibrateNamespace(Namespace):
         obs._state.mark_complete("emerlin_scale", outputs=["emgain"])
         return table
 
-    def _flag_without_signal(self, field: str, members: list) -> dict:
+    def flag_amplitude_calibrator_noise(self) -> dict:
+        """Flag the stretches of every amplitude calibrator observed by e-MERLIN that carry only noise on the
+        baselines among the outstations and Jb (:meth:`_flag_without_signal`), before any fringe fit.
+
+        The fringe fit solves the amplitude calibrator's own delays and rates (:meth:`fringefit`), one per scan:
+        left in, minutes of noise on the outstation baselines swamp the fringe search (seen: SNR 250 -> 7, below
+        the threshold, so those antennas went unsolved and their data flagged on apply). The pre-calibration
+        flagging (:meth:`FlagNamespace.initial`) therefore runs this; :meth:`emerlin_scale` repeats it on the
+        flags of its own time. Returns ``{field: detection report}``."""
+        obs = self._obs
+        if obs.metadata is None:
+            return {}
+        present = {n.lower(): n for n in _antennas_with_data(obs.metadata)}
+        outstations = [present[n] for n in present if n in {s.lower() for s in self.EMERLIN_OUTSTATIONS}]
+        if not outstations:
+            return {}
+        jb = [present[n] for n in present if n.startswith(self.EMERLIN_REFERENCE.lower())][:1]
+        observed = set(obs.metadata.source_names or [])
+        return {source.name: self._flag_without_signal(source.name, [*outstations, *jb], label="e-MERLIN")
+                for source in obs.sources.amplitude_calibrators if source.name in observed}
+
+    def _flag_without_signal(self, field: str, members: list, *, label: str = "emerlin_scale") -> dict:
         """Flag the stretches of ``field`` on the baselines among ``members`` that carry only noise.
 
         The e-MERLIN outstations have no slew log, and the off-source flagging transfers only their typical
@@ -1580,16 +1601,16 @@ class CalibrateNamespace(Namespace):
                 return {}
             found = no_signal_stretches(ms, field, members, spws=spws)
         except Exception as exc:  # noqa: BLE001 - the solve can go on with the data as they are
-            logger.warning("emerlin_scale: could not look for {} stretches without signal ({})", field, exc)
+            logger.warning("{}: could not look for {} stretches without signal ({})", label, field, exc)
             return {}
         if not found["commands"]:
-            logger.info("emerlin_scale: {} has signal wherever it is unflagged on the e-MERLIN baselines ({} "
-                        "baseline-subbands judged)", field, found["judged"])
+            logger.info("{}: {} has signal wherever it is unflagged on the e-MERLIN baselines ({} "
+                        "baseline-subbands judged)", label, field, found["judged"])
             return found
         self._backend.tasks.flagdata(vis=str(ms), mode="list", inpfile=found["commands"], flagbackup=False,
                                      action="apply")
-        logger.info("emerlin_scale: {} carried only noise on some e-MERLIN baselines (off source, unflagged); "
-                    "flagged, longest stretch per antenna: {}", field,
+        logger.info("{}: {} carried only noise on some e-MERLIN baselines (off source, unflagged); "
+                    "flagged, longest stretch per antenna: {}", label, field,
                     ", ".join(f"{name} {seconds:.0f} s" for name, seconds in
                               sorted(found["antennas"].items(), key=lambda item: -item[1])))
         return found
@@ -2352,11 +2373,19 @@ class FlagNamespace(Namespace):
 
         Only strong outliers are meant to go here — spikes, near-zero
         amplitudes, clearly bad scans. With the smart flagger (:meth:`smart_outliers`, ``[flagging.smart]``,
-        dask-ms) this is its ``precal`` pass on the raw data of the fringe finders and phase calibrators;
-        otherwise the per-baseline tfcrop with its default cutoffs. Deep flagging waits until the data are
+        dask-ms) this is its ``precal`` pass on the raw data of every calibrator the fringe fit solves on;
+        otherwise the per-baseline tfcrop with its default cutoffs. Before either, the stretches of an amplitude
+        calibrator observed by e-MERLIN that carry only noise on the outstation baselines are flagged
+        (:meth:`CalibrateNamespace.flag_amplitude_calibrator_noise`). Deep flagging waits until the data are
         calibrated (see :meth:`outliers`).
         """
-        if self.smart_enabled():
+        smart = self.smart_enabled()
+        step = self.SMART_STAGES["precal"][0] if smart else "flag_tfcrop"
+        # The amplitude calibrator's noise stretches first: the fringe fit solves it on its own, and the outlier
+        # statistics should not model the noise either.
+        if force or self._obs._state.status(step) != "done":
+            self._obs.calibrate.flag_amplitude_calibrator_noise()
+        if smart:
             return float(self.smart_outliers(stage="precal", force=force).get("flagged_fraction_of_data", 0.0))
         return self.tfcrop(force=force, column="data")
 
