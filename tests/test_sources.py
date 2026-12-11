@@ -421,6 +421,30 @@ def test_the_amplitude_calibrator_noise_is_flagged_before_any_fringe_fit(tmp_pat
     assert calls == ["tfcrop"]
 
 
+def test_a_fringe_fit_resumed_after_the_precalibration_flagging_still_flags_the_noise_first(tmp_path, monkeypatch):
+    """A run resumed after the pre-calibration flagging (or with its flags restored) never ran it: the fringe fit
+    flags the amplitude calibrator's noise stretches itself before it solves."""
+    import vlbipy.namespaces as namespaces
+    observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA", "KN", "PI"], fringe_finder="J1905")
+    monkeypatch.setattr(namespaces, "_antennas_with_data", lambda metadata: ["EF", "JB", "CM", "DA", "KN", "PI"])
+    calls = []
+
+    class Stop(Exception):
+        pass
+
+    monkeypatch.setattr(type(observation.calibrate), "_flag_without_signal",
+                        lambda self, field, members, label="": calls.append(("noise", field)) or {})
+
+    def solve(code, field, refant, **kwargs):
+        calls.append(("fringefit", field))
+        raise Stop
+
+    monkeypatch.setattr(observation._backend.calibrate, "fringefit", solve)
+    with pytest.raises(Stop):
+        observation.calibrate.fringefit(plot=False)
+    assert calls == [("noise", "3C286"), ("fringefit", "J1905,3C286")]
+
+
 def test_every_calibrator_is_fringe_fitted_the_amplitude_calibrator_included(tmp_path, monkeypatch):
     observation = _emerlin_observation(tmp_path, ["JB", "CM", "DA"], fringe_finder="J1905")
     asked = {}

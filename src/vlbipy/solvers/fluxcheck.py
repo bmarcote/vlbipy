@@ -210,9 +210,25 @@ def coverage(ms, field: str, antennas: list[str], *, engine: Optional[str] = Non
 RAYLEIGH_RATIO = float(np.sqrt(np.pi / (4.0 - np.pi)))
 
 
+#: Where the delay spectrum of correlator noise can peak, over its mean (``1 + 2 sum |rho_k|``: correlated neighbouring
+#: channels, rho1 ~ 0.5, give ~2; taken generously, since the raw data's correlation is not measured here).
+NOISE_SPECTRUM_SHAPE = 2.5
+#: A bin's delay-spectrum peak counts as noise below ``NOISE_SPECTRUM_SHAPE * (1 + NOISE_PEAK_MARGIN / sqrt(rows))``
+#: times its mean (one row: what noise exceeds in ~1% of bins; many rows: closer to the shape).
+NOISE_PEAK_MARGIN = 5.0
+
+
+def _delay_power(data: np.ndarray, flags: np.ndarray) -> np.ndarray:
+    """``|FFT|^2`` across the channels (zero-padded twice) of every row and hand: ``(nrow, 2 nchan, nhand)``."""
+    nchan = data.shape[1]
+    spectrum = np.fft.fft(np.where(flags | ~np.isfinite(data), 0, data).astype(np.complex64), n=2 * nchan, axis=1)
+    return (spectrum.real ** 2 + spectrum.imag ** 2).astype(np.float32)
+
+
 def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[list[int]] = None,
                         bin_seconds: float = 10.0, noise_level: float = 2.5, signal_level: float = 5.0,
-                        engine: Optional[str] = None, max_rows: int = CHECK_ROWS) -> dict:
+                        coherent_signal: float = 2.0, engine: Optional[str] = None,
+                        max_rows: int = CHECK_ROWS) -> dict:
     """The stretches of ``field`` on the baselines among ``antennas`` that carry nothing but noise.
 
     Stations without a slew log (the e-MERLIN outstations) leave their off-source time unflagged, and on a flux
@@ -220,9 +236,18 @@ def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[l
     from a residual delay. Per baseline, subband, hand and channel, over the integrations of ``bin_seconds``, the
     raw amplitude's mean over its standard deviation is blind to phase and to the correlator's channel
     response: ``sqrt(pi / (4 - pi)) = 1.91`` for noise (Rayleigh), the SNR of one sample for a source. Its
-    median over the channels and hands judges the bin: noise below ``noise_level`` on a baseline that elsewhere
-    reaches ``signal_level`` (90th percentile), so a baseline weak throughout is never judged. ``spws`` limits the
-    read to the subbands that have data on those baselines.
+    median over the channels and hands is the bin's amplitude ratio. That cannot tell noise from a source of SNR
+    ~2 per sample (an antenna whose correlated amplitude is several times low: 2.5-2.9 on source, 1.9 off), so the
+    bin is also judged coherently across the channels: the delay spectrum (``|FFT|^2`` across the channels of
+    every row, summed over the bin's rows) peaks at the source's delay, whatever it is, up to the number of
+    channels times its mean, while noise stays near :data:`NOISE_SPECTRUM_SHAPE`; the bin's coherent score is its
+    peak over ``NOISE_SPECTRUM_SHAPE * (1 + NOISE_PEAK_MARGIN / sqrt(rows))`` times the mean, the larger of the
+    two hands (1 is the most noise reaches; seen: noise 0.4-0.9, a source of SNR 2 per sample 3-6, the ceiling
+    for 64 channels ~8). A bin is noise when both say so: an amplitude ratio below
+    ``noise_level`` and a coherent score below 1. Only a baseline that elsewhere shows a source is judged: its
+    amplitude ratio reaches ``signal_level`` or its coherent score ``coherent_signal`` (90th percentiles), so a
+    baseline without any signal throughout is never flagged. ``spws`` limits the read to the subbands that have
+    data on those baselines.
 
     Returns
     -------
@@ -247,7 +272,7 @@ def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[l
     corr_types = setup.get("corr_types") or _corr_types(ms, engine)
     hands = np.flatnonzero(_corr_parallel(corr_types, ncorr))
     ddids = None if spws is None else {d for d, s in enumerate(setup["ddid_to_spw"]) if int(s) in set(spws)}
-    parts: dict[str, list] = {"key": [], "time": [], "interval": [], "amp": []}
+    parts: dict[str, list] = {"key": [], "time": [], "interval": [], "amp": [], "power": []}
     for chunk in split_rows(run_specs(layout, select_runs(layout, fields={field_id}, ddids=ddids)), max_rows):
         block = read_view_runs(chunk, ["DATA", "FLAG", "TIME", "INTERVAL", "ANTENNA1", "ANTENNA2"], engine=engine)
         if not block:
@@ -264,11 +289,13 @@ def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[l
         parts["time"].append(np.asarray(block["TIME"], dtype=np.float64)[keep])
         parts["interval"].append(np.asarray(block["INTERVAL"], dtype=np.float64)[keep])
         parts["amp"].append(np.where(flags | ~np.isfinite(data), np.nan, np.abs(data)).astype(np.float32))
+        parts["power"].append(_delay_power(data, flags))
     if not parts["key"]:
         out["seconds"] = _time.perf_counter() - started
         return out
     keys, time, interval = (np.concatenate(parts[k]) for k in ("key", "time", "interval"))
     amp = np.concatenate(parts["amp"])
+    power = np.concatenate(parts["power"])
     origin = float(time.min())
     step = float(np.median(interval)) if interval.size else 1.0
     width = max(float(bin_seconds), 5.0 * step)
@@ -283,8 +310,10 @@ def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[l
         bins = np.floor((time[sel] - origin) / width).astype(np.int64)
         unique, inverse = np.unique(bins, return_inverse=True)
         ratio = np.full(unique.size, np.nan)
+        score = np.full(unique.size, np.nan)
         for k in range(unique.size):
-            values = amp[sel[inverse == k]]                         # (n_time, nchan, nhand)
+            members = sel[inverse == k]
+            values = amp[members]                                   # (n_time, nchan, nhand)
             if values.shape[0] < 3:
                 continue
             with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
@@ -294,13 +323,21 @@ def no_signal_stretches(ms, field: str, antennas: list[str], *, spws: Optional[l
                 spread = np.nanstd(values, axis=0, ddof=1)
                 cell = np.where((count >= 3) & (spread > 0), mean / spread, np.nan)
                 ratio[k] = np.nanmedian(cell) if np.isfinite(cell).any() else np.nan
+                rows = np.isfinite(values).any(axis=1).sum(axis=0)    # (nhand,)
+                summed = power[members].sum(axis=0, dtype=np.float64)  # (nfft, nhand)
+                level = summed.mean(axis=0)
+                ceiling = NOISE_SPECTRUM_SHAPE * (1.0 + NOISE_PEAK_MARGIN / np.sqrt(np.maximum(rows, 1)))
+                hands = np.where((rows > 0) & (level > 0), summed.max(axis=0) / (ceiling * level), np.nan)
+                score[k] = np.nanmax(hands) if np.isfinite(hands).any() else np.nan
         judged = np.isfinite(ratio)
         if judged.sum() < 2:
             continue
         out["judged"] += 1
-        if np.percentile(ratio[judged], 90) < signal_level:
+        coherent = np.isfinite(score) & judged
+        if np.percentile(ratio[judged], 90) < signal_level and \
+                not (coherent.any() and np.percentile(score[coherent], 90) >= coherent_signal):
             continue
-        quiet = judged & (ratio < noise_level)
+        quiet = judged & (ratio < noise_level) & ~(score >= 1.0)
         label = f"{names[i]}-{names[j]}"
         k = 0
         while k < unique.size:

@@ -43,6 +43,10 @@
 - **e-MERLIN outstations (Cm, Da, De, Kn, Pi):** unreliable a-priori Tsys, large subband-to-subband amplitude
   differences, often only part of the EVN band; set their scale on 3C286 (`amplitude-calibration.md`). Their
   baselines among themselves are short: they can detect a scatter-broadened calibrator the long baselines cannot (2026).
+- **An e-MERLIN outstation can fail quietly** (2026): a clock that jumped between scans (0, +23, +635 ns), a correlated
+  amplitude ~5x below the other outstations', cross hands at 50-75% of the parallel hands, and baselines that
+  disagreed with each other by +-20% on 3C286. Per-scan fringe fits follow the clock, but no antenna gain fits the
+  rest: flag it for the epoch (it adds almost no sensitivity), after asking the user.
 - **e-MERLIN and Westerbork:** slewing at scan start often not covered by the a-priori flags (quack).
 - **Westerbork:** polarisation leakage can be tens of per cent.
 - **Large dishes (EF, FAST, the GBT):** narrow primary beams (wide-field work) and pointing losses at

@@ -10,8 +10,14 @@ That scatter counts everything that is not constant across the subband as noise:
 delay (a calibrator without fringe solutions of its own: a phase slope of a turn across the band), the bandpass
 ripple or the source's structure. Weights hundreds of times too low followed on such a field. The default estimator
 (``"differences"``) measures the noise from the second differences across the channels instead,
-``V[c+1] - 2 V[c] + V[c-1]``, which cancel anything smooth in frequency (a phase slope of a turn per subband leaves a
-fraction of a percent), with a mean that ignores RFI spikes (values beyond ten times the median).
+``V[c+1] - 2 V[c] + V[c-1]``, which cancel anything smooth in frequency, with a mean that ignores RFI spikes (values
+beyond ten times the median). A phase that winds across the channels is not smooth: a residual delay of hundreds of ns
+(a station clock that jumped between scans, a fringe solution found in noise) turns the phase by a large fraction of a
+turn per channel, and the second differences of a bright source then hold its signal (seen: weights 200x too low on
+an antenna's 3C286 baselines). Such a delay is taken out first (:func:`residual_phase_steps`): the delay spectrum is
+summed over the rows of each baseline, subband, hand and scan, and where its peak stands clear of what noise reaches,
+every row of the group is derotated by it. The group's own delay is not fitted to any one row's noise, and the
+channel-noise correlation is rotated with the data, so the noise is measured without bias either way.
 
 Correlator channels are not independent: a window function makes the noise of neighbouring channels correlated (an
 EVN correlator gives rho1 ~ +0.5 next door, ~0 beyond). Both estimators then go wrong in absolute terms: the second
@@ -69,6 +75,61 @@ _CLIPPED_MEAN = (1.0 - np.exp(-CLIP_MEDIANS * np.log(2.0)) * (1.0 + CLIP_MEDIANS
     / (1.0 - np.exp(-CLIP_MEDIANS * np.log(2.0)))
 #: Lags of the channel-noise correlation measured and used.
 CORRELATION_LAGS = 3
+#: A residual delay is taken out of a group of rows when the peak of their summed delay spectrum exceeds its mean
+#: over the lags by ``shape * (1 + DELAY_PEAK_MARGIN / sqrt(rows))``, ``shape`` being where the spectrum of the
+#: correlated channel noise peaks (``1 + 2 sum |rho_k|``): noise stays below it (one row: ~2% of groups at most).
+DELAY_PEAK_MARGIN = 5.0
+#: Rows transformed at once by :func:`residual_phase_steps` (bounds its memory: 4096 x 128 x 4 float32, 8 MB).
+DELAY_BLOCK_ROWS = 4096
+
+
+def residual_phase_steps(values: np.ndarray, flags: np.ndarray, groups: Optional[np.ndarray] = None,
+                         rho=None) -> np.ndarray:
+    """The phase step per channel (radians) of a significant residual delay, per row and correlation; 0 elsewhere.
+
+    ``values``/``flags`` are ``(nrow, nchan, ncorr)``; ``groups`` labels the rows that share one delay (a baseline,
+    subband and scan; every row its own without it); ``rho`` the channel-noise lag correlations (``(lags,)`` or
+    ``(nrow, lags)``). The power of the delay spectrum (``|FFT|^2`` across the channels, zero-padded twice) is
+    summed over the rows of each group; a peak above ``shape * (1 + DELAY_PEAK_MARGIN / sqrt(rows))`` times the mean
+    over the lags (:data:`DELAY_PEAK_MARGIN`) is a delay, its position refined between the lags by a parabola.
+    """
+    nrow, nchan, ncorr = values.shape
+    steps = np.zeros((nrow, ncorr))
+    if nchan < 8 or nrow == 0:
+        return steps
+    nfft = 2 * nchan
+    good = ~flags
+    labels = np.arange(nrow) if groups is None else np.unique(np.asarray(groups), return_inverse=True)[1].ravel()
+    ngroup = int(labels.max()) + 1
+    order = np.argsort(labels, kind="stable")
+    ordered = labels[order]
+    power = np.zeros((ngroup, nfft, ncorr), dtype=np.float32)
+    rows = np.zeros((ngroup, ncorr))
+    for lo in range(0, nrow, DELAY_BLOCK_ROWS):
+        pick = order[lo:lo + DELAY_BLOCK_ROWS]
+        lab = ordered[lo:lo + DELAY_BLOCK_ROWS]
+        spectrum = np.fft.fft(np.where(good[pick], values[pick], 0).astype(np.complex64), n=nfft, axis=1)
+        runs = np.r_[0, np.flatnonzero(np.diff(lab)) + 1]
+        power[lab[runs]] += np.add.reduceat((spectrum.real ** 2 + spectrum.imag ** 2).astype(np.float32), runs,
+                                            axis=0)
+        rows[lab[runs]] += np.add.reduceat((good[pick].sum(axis=1) >= 4).astype(np.float64), runs, axis=0)
+    mean = power.mean(axis=1, dtype=np.float64)
+    peak_at = power.argmax(axis=1)                                           # (ngroup, ncorr)
+    pick = lambda k: np.take_along_axis(power, (k % nfft)[:, None, :], axis=1)[:, 0, :].astype(np.float64)
+    peak, below, above = pick(peak_at), pick(peak_at - 1), pick(peak_at + 1)
+    lags = np.zeros((nrow, 1)) if rho is None else np.asarray(rho, dtype=np.float64)
+    lags = np.broadcast_to(lags if lags.ndim == 2 else lags[None, :], (nrow, lags.shape[-1]))
+    first = np.zeros(ngroup, dtype=np.int64)
+    first[ordered[::-1]] = order[::-1]                                       # a row of every group
+    shape = 1.0 + 2.0 * np.abs(lags[first]).sum(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        significant = (rows > 0) & (peak > shape * (1.0 + DELAY_PEAK_MARGIN / np.sqrt(np.maximum(rows, 1.0))) * mean)
+        curvature = below - 2.0 * peak + above
+        shift = np.where(curvature < 0, 0.5 * (below - above) / np.where(curvature < 0, curvature, -1.0), 0.0)
+    cycles = (peak_at + np.clip(shift, -0.5, 0.5)) / nfft
+    cycles = (cycles + 0.5) % 1.0 - 0.5                                      # cycles per channel, [-0.5, 0.5)
+    group_steps = np.where(significant, 2.0 * np.pi * cycles, 0.0)
+    return group_steps[labels]
 
 
 def noise_factors(rho, nchan: int) -> tuple[float, float]:
@@ -86,7 +147,7 @@ def noise_factors(rho, nchan: int) -> tuple[float, float]:
 
 
 def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2, *, estimator: str = "differences",
-                rho=None, inflation=1.0) -> tuple[np.ndarray, np.ndarray]:
+                rho=None, inflation=1.0, groups: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
     """The weight of every row and correlation from ``(nrow, nchan, ncorr)`` values and flags.
 
     ``estimator="classic"``: casatasks.statwt's, ``2 / (var_re + var_im)`` from the scatter across the channels.
@@ -96,7 +157,9 @@ def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2, *, esti
     scatter. ``rho`` (lag correlations of the channel noise, ``(lags,)`` or ``(nrow, lags)``; independent channels
     without it) and ``inflation`` (:func:`noise_factors`; a number or an ``(nrow, 1)`` array) describe the
     correlation of neighbouring channels: the variance of a second difference is ``6 - 8 rho1 + 2 rho2`` times
-    a channel's.
+    a channel's. A significant residual delay of the rows a ``groups`` label shares (a baseline, subband and scan)
+    is taken out first (:func:`residual_phase_steps`); the noise turns with it, so a phase step ``theta`` per channel
+    makes that ``6 - 8 rho1 cos(theta) + 2 rho2 cos(2 theta)``.
 
     Returns
     -------
@@ -124,13 +187,18 @@ def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2, *, esti
         return weight.astype(np.float32), starved
     sigma2 = variance / 2.0
     if values.shape[1] >= 3:
-        # A phase slope of phi per channel (a residual delay) leaves A phi^2 in every second difference: under 5% on
-        # the weight up to 1.5 turns per subband at an SNR of 20 per channel, beyond any field the chain calibrates.
-        # (Derotating each spectrum by its own phase step would fit part of the noise: 15% low on pure noise.)
+        # A phase step of phi per channel (a residual delay) leaves |2 sin(phi / 2)|^2 A in every second difference:
+        # a delay the chain left (hundreds of ns: a clock jump, a fringe solution found in noise) makes a bright
+        # source's second differences mostly signal. The delay a group of rows shares is taken out when it stands
+        # clear of the noise; fitting each spectrum's own delay would fit part of its noise (15% low on pure noise).
         lags = np.zeros((values.shape[0], 2)) if rho is None else np.asarray(rho, dtype=np.float64)
         lags = np.broadcast_to(lags if lags.ndim == 2 else lags[None, :], (values.shape[0], lags.shape[-1]))
         lags = np.pad(lags, ((0, 0), (0, max(0, 2 - lags.shape[1]))))
-        kappa = np.maximum(6.0 - 8.0 * lags[:, :1] + 2.0 * lags[:, 1:2], 0.5)
+        steps = residual_phase_steps(values, flags, groups, lags)
+        if steps.any():
+            values = values * np.exp(-1j * steps[:, None, :] * np.arange(values.shape[1])[None, :, None]).astype(
+                np.complex64 if values.dtype == np.complex64 else np.complex128)
+        kappa = np.maximum(6.0 - 8.0 * lags[:, :1] * np.cos(steps) + 2.0 * lags[:, 1:2] * np.cos(2.0 * steps), 0.5)
         second = values[:, 2:] - 2.0 * values[:, 1:-1] + values[:, :-2]
         usable = good[:, 2:] & good[:, 1:-1] & good[:, :-2]
         power = np.where(usable, np.abs(second.astype(np.complex128)) ** 2, np.nan)
@@ -316,7 +384,16 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
             width = max(len(v) for v in lags.values())
             rho = np.array([lags[int(d)] + [0.0] * (width - len(lags[int(d)])) for d in ddids])
             inflation = np.array([noise_factors(lags[int(d)], values.shape[1])[1] for d in ddids])[:, None]
-        weight, starved = row_weights(values, flags, minsamp, estimator=estimator, rho=rho, inflation=inflation)
+            # The rows that share one residual delay: a baseline, subband and scan.
+            groups = np.unique(np.column_stack([
+                ddids, np.asarray(handle.getcol("ANTENNA1", start, nrow), dtype=np.int64),
+                np.asarray(handle.getcol("ANTENNA2", start, nrow), dtype=np.int64),
+                np.asarray(handle.getcol("SCAN_NUMBER", start, nrow), dtype=np.int64)]), axis=0,
+                return_inverse=True)[1].ravel()
+        else:
+            groups = None
+        weight, starved = row_weights(values, flags, minsamp, estimator=estimator, rho=rho, inflation=inflation,
+                                      groups=groups)
         handle.putcol("SIGMA", rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight), start)
         if has_sigma_spectrum:
             if sigma_spectrum is None:

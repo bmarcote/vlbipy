@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vlbipy.solvers.statwt import lag_correlation, noise_factors, row_weights
+from vlbipy.solvers.statwt import lag_correlation, noise_factors, residual_phase_steps, row_weights
 
 NROW, NCHAN, NCORR, SIGMA = 4000, 64, 2, 0.1
 
@@ -53,6 +53,43 @@ def test_a_bright_source_with_a_residual_delay_gets_the_weight_of_its_noise(dela
     classic, _ = row_weights(data, flags, 2, estimator="classic")
     ratio = np.median(classic) * NCHAN * truth
     assert ratio > 1.8 if delay_turns == 0 else ratio < 0.05
+
+
+@pytest.mark.parametrize("amplitude, rows_per_group", [(2.0, 1), (2.0, 40), (0.05, 40)])
+def test_a_residual_delay_of_many_turns_is_taken_out_before_the_noise_is_measured(amplitude, rows_per_group):
+    """A delay the chain left (an antenna's clock that jumped by ~450 ns: 0.225 turns per 0.5-MHz channel, 14 turns
+    across the subband) puts most of a bright source's signal into its second differences: the weight came out
+    hundreds of times too low. The delay the rows of a baseline, subband and scan share is found in their summed
+    delay spectrum and taken out, for a source bright in every row (SNR 20 per channel) and for one that only the
+    group detects (SNR 0.5 per channel)."""
+    rng = np.random.default_rng(5)
+    nrow = 1200
+    noise = correlated_noise(rng, (nrow, NCHAN, NCORR))
+    step = 2 * np.pi * 0.225
+    data = amplitude * np.exp(1j * (step * np.arange(NCHAN) + 0.7))[None, :, None] + noise
+    flags = np.zeros(data.shape, bool)
+    groups = np.arange(nrow) // rows_per_group
+    found = residual_phase_steps(data, flags, groups, [0.5, 0.0, 0.0])
+    assert np.median(found) == pytest.approx(step, abs=0.01)
+    _, inflation = noise_factors([0.5, 0.0, 0.0], NCHAN)
+    weight, _ = row_weights(data, flags, 2, rho=[0.5, 0.0, 0.0], inflation=inflation, groups=groups)
+    truth = np.mean(np.abs(noise.mean(axis=1)) ** 2) / 2
+    assert np.median(weight) * NCHAN * truth == pytest.approx(1.0, rel=0.05)
+
+
+@pytest.mark.parametrize("rows_per_group", [1, 40])
+def test_noise_alone_is_not_derotated_and_keeps_its_weight(rows_per_group):
+    rng = np.random.default_rng(6)
+    nrow = 4000
+    noise = correlated_noise(rng, (nrow, NCHAN, NCORR))
+    flags = np.zeros(noise.shape, bool)
+    groups = np.arange(nrow) // rows_per_group
+    found = residual_phase_steps(noise, flags, groups, [0.5, 0.0, 0.0])
+    assert np.mean(found != 0) < 0.03
+    _, inflation = noise_factors([0.5, 0.0, 0.0], NCHAN)
+    weight, _ = row_weights(noise, flags, 2, rho=[0.5, 0.0, 0.0], inflation=inflation, groups=groups)
+    truth = np.mean(np.abs(noise.mean(axis=1)) ** 2) / 2
+    assert np.median(weight) * NCHAN * truth == pytest.approx(1.0, rel=0.04)
 
 
 def test_an_rfi_spike_does_not_lower_the_weight_of_its_row():

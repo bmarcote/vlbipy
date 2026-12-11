@@ -124,7 +124,12 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   of 3C286 that carry only noise on the e-MERLIN baselines (outstations off source without a slew log;
   `fluxcheck.no_signal_stretches`: 350 s of a 478-s scan) are flagged by the pre-calibration flagging
   (`flag.initial` -> `calibrate.flag_amplitude_calibrator_noise`), before any fringe fit: left in, they took the
-  mbd SNR of DA/KN/PI from ~250 to ~7 (GG087A run17: unsolved, their 3C286 data flagged on apply). The step repeats
+  mbd SNR of DA/KN/PI from ~250 to ~7 (GG087A run17: unsolved, their 3C286 data flagged on apply). Every fringe-fit
+  step (`initial_calibration`, `fringefit`) runs it again before solving (idempotent), so a run resumed after
+  flag_smart_precal gets it too (GG087B run18 resumed there: DA's 3C286 LL delay was fitted to noise). The detector
+  also judges each bin coherently (delay-spectrum peak over its mean, both hands): the amplitude ratio alone missed
+  DA-KN/DA-PI noise on GG087B, where DA's weak signal gives 2.5-2.9 on source (noise 1.9; coherent score 3-6 vs
+  0.4-0.9). The step repeats
   that flagging, refuses to solve without the field's own fringe solutions in the chain, then solves the phases per integration (`phase_solint = "int"`: CM's factor went x0.75 -> 0.62 -> 0.59
   -> 0.58 at 30 s, 10 s, 4 s and int with delays and rates fitted, KN 4%, JB 1%, DA/PI unmoved - phase wander within
   30 s on ~200 km at C band) and one amplitude gain per antenna, subband and hand over all 3C286 scans; the phase
@@ -143,8 +148,13 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   sum to the true weight of the subband average. Classic statwt (CASA's, `estimator = "classic"`) gave the subband
   average 2.0-2.7x its true weight on noise (the per-source splits measured 2.3-2.5x on every field), and 0.2-7% of it
   on 3C286 with uncorrected delays (SIGMA carried 15-20x into the MS); the new one 0.95-1.2 and 0.89-1.0 (validated on
-  the GG087A 3C286 scan, off-source noise vs on-source). No derotation before differencing: fitting each spectrum's
-  phase step absorbs 15% of pure noise.
+  the GG087A 3C286 scan, off-source noise vs on-source). A residual delay of hundreds of ns still leaks a bright
+  source into the second differences (GG087B 2026-12-11: DA's clock +635 ns on 3C286, its LL mbd found in noise at
+  +184 ns; DA's weights 100-600x low, its e-MERLIN phases failed). `residual_phase_steps` takes out the delay a
+  group of rows shares (baseline, subband, scan: `statwt_part_job` passes the groups) where the summed delay spectrum
+  peaks above `shape * (1 + 5 / sqrt(rows))` times its mean (shape 1 + 2 sum |rho|), and kappa turns with it
+  (6 - 8 rho1 cos theta + 2 rho2 cos 2 theta). Per-row derotation would fit noise (15% low): never per row alone.
+  On the GG087B copy: DA's weights 0.02-1.1e5 -> 11-14e5, the other baselines 11-13e5 unchanged.
 - A resume (`--from-step`) forgets the per-source steps after the split (`selfcal_*`, `joint_*`, `clean_*`,
   `epoch_products`, `final_plots`) and drops their tables; before, they stayed "done" and their self-cal tables
   became the priors of the re-solved step. A re-run of the AI distribution flagging restores its previous flags.

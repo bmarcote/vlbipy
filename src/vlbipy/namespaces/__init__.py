@@ -961,6 +961,8 @@ class CalibrateNamespace(Namespace):
         step = f"initial_calibration_{suffix}" if suffix != "sbd" else "initial_calibration"
         if not obs._state.should_run(step, force=force):
             return obs._table(suffix)
+        # Every fringe fit sees the amplitude calibrator's signal only, whichever step the run resumed from.
+        self.flag_amplitude_calibrator_noise()
         if scans is None:
             antennas, scans = self.select_calibration_data()
         cal_cfg = obs.config.get("calibration", {})
@@ -1568,8 +1570,11 @@ class CalibrateNamespace(Namespace):
         The fringe fit solves the amplitude calibrator's own delays and rates (:meth:`fringefit`), one per scan:
         left in, minutes of noise on the outstation baselines swamp the fringe search (seen: SNR 250 -> 7, below
         the threshold, so those antennas went unsolved and their data flagged on apply). The pre-calibration
-        flagging (:meth:`FlagNamespace.initial`) therefore runs this; :meth:`emerlin_scale` repeats it on the
-        flags of its own time. Returns ``{field: detection report}``."""
+        flagging (:meth:`FlagNamespace.initial`) therefore runs this, and so does every fringe-fit step
+        (:meth:`initial_calibration`, :meth:`fringefit`) before it solves: a run resumed after the pre-calibration
+        flagging, or one whose flags were restored, would otherwise fit the noise (seen: a delay found in it, 450 ns
+        off). It only flags what is still noise, so repeating it costs a read of the calibrator's e-MERLIN baselines.
+        :meth:`emerlin_scale` repeats it on the flags of its own time. Returns ``{field: detection report}``."""
         obs = self._obs
         if obs.metadata is None:
             return {}
@@ -1588,9 +1593,10 @@ class CalibrateNamespace(Namespace):
         The e-MERLIN outstations have no slew log, and the off-source flagging transfers only their typical
         arrival time to a calibrator it cannot measure: a scan they reached minutes late (seen: 5.5 of 7.5 min)
         keeps its noise unflagged. A solve over the scan averages that noise into the gains and a fringe fit
-        finds its delays in it. Measured on the raw amplitudes per channel
-        (:func:`vlbipy.solvers.fluxcheck.no_signal_stretches`), blind to the phase this field has not had
-        calibrated. Returns the detection report ({} when it cannot run)."""
+        finds its delays in it. Measured on the raw data (:func:`vlbipy.solvers.fluxcheck.no_signal_stretches`): the
+        amplitudes per channel and the delay spectrum across them, both blind to the phase this field has not had
+        calibrated, so that the noise is found on an antenna's weak baselines too. Returns the detection report
+        ({} when it cannot run)."""
         from ..solvers.fluxcheck import coverage, no_signal_stretches
         if not self._backend.requires_data_files:
             return {}
@@ -1794,6 +1800,9 @@ class CalibrateNamespace(Namespace):
         step = "fringefit" if suffix == "mbd" else f"fringefit_{suffix}"
         if not obs._state.should_run(step, force=force):
             return obs._table(suffix)
+        # The amplitude calibrator's own delays and rates need its noise stretches out (flag_amplitude_calibrator_noise),
+        # also when the run resumed after the pre-calibration flagging that does it first.
+        self.flag_amplitude_calibrator_noise()
         plan = obs.phaseref_plan()
         finders = [s.name for s in obs.sources.fringe_finders]
         first = plan.references[:1] if plan.strategy == "sequential" else plan.references

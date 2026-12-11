@@ -2,10 +2,18 @@
 
 ## Estimating the noise
 
-- **From time differences, never channel differences.** Adjacent channels are correlated: SFXC's windowed FFT gives an
-  adjacent-channel correlation rho1 ~ 0.5, so channel differences underestimate the variance several times (~3x) and
-  the variance of an average over n channels is `sigma^2 (1 + 2 rho1) / n`, not `sigma^2 / n`. Measure rho1 per hand
-  if you need channel averages; use the time-difference estimate for every SNR, z-score and weight.
+- **Channel differences need the channel correlation taken out.** Adjacent channels are correlated: SFXC's windowed
+  FFT gives an adjacent-channel correlation rho1 ~ 0.5, so uncorrected channel differences underestimate the variance
+  several times (~3x; a second difference's variance is `6 - 8 rho1 + 2 rho2` times a channel's), and the variance of
+  an average over n channels is `sigma^2 (1 + 2 rho1) / n`, not `sigma^2 / n`. Measure rho on noise
+  (consecutive-integration differences cancel a steady source) and correct both; time differences need neither.
+- **Channel differences cancel only what is smooth in frequency.** A residual delay that turns the phase by a large
+  fraction of a turn per channel (hundreds of ns: a station clock that jumped between scans, a fringe solution found
+  in noise) puts a bright source's signal into them: weights came out 200-600x too low on one antenna's baselines.
+  Take out the delay a baseline, subband and scan share where their summed delay spectrum peaks clear of the noise,
+  and rotate the correlation with it (`6 - 8 rho1 cos(theta) + 2 rho2 cos(2 theta)` for theta per channel). Fitting
+  each spectrum's own delay fits part of its noise (~15% low). On the brightest baselines bandpass ripple can still
+  leak (weights a few times low).
 - A phase-independent amplitude `sqrt(power - noise^2)` is only as good as that noise estimate: a wrong noise invents
   "decorrelation" on the noisiest antenna.
 - Re-weighting tools that take the scatter across channels inherit the same bias in absolute terms; relative weights

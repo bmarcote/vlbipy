@@ -71,6 +71,11 @@ The outstations (Cm, Da, De, Kn, Pi) lack reliable a-priori Tsys and their subba
   antenna, subband and hand over all 3C286 scans**, on the baselines among the e-MERLIN antennas **including Jb**
   (Jb is solved with the outstations, not held at 1). Subbands where e-MERLIN did not observe take the nearest
   observed subband's gains (spwmap).
+- **A weak antenna's phases:** solvers that scale every antenna's SNR by the misfit of the whole solve (CASA's
+  convention) let the strong baselines' closure errors set it on a bright calibrator: a weak outstation's honest
+  per-integration SNR (~40) fell to ~2 and most of its phases failed; its few noisy ones then pushed one hand of
+  every antenna below the cut. Count per antenna and hand the integrations whose phases solved; one hand unsolved
+  for every antenna points to one bad antenna.
 - **Only amplitudes** go to the other sources (write the gains as their modulus): the phases solved on 3C286 only
   average its own data coherently.
 - **Check:** after applying, the calibrated 3C286 amplitudes on those baselines should match the model in every
