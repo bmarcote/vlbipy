@@ -104,8 +104,8 @@ it. A low image noise is no evidence: the noise scales with the flux scale.
 - Expect some antennas or hands without a solution, and report them as such: one hand solved and the other not
   is common when the data are weak.
 - After the step, plot amplitude and phase against time and frequency on every e-MERLIN baseline, data and model
-  together. The data/model ratio per antenna, subband and hand should be 1 within ~5%, per baseline too (one
-  antenna with mutually inconsistent baselines shifts its neighbours'). Again after self-calibration.
+  together. The data/model ratio per antenna, subband and hand should be 1 within ~5% (per baseline the model
+  itself can miss by ~10%: `amplitude-calibration.md`). Again after self-calibration.
 - At a band without a model image: scale the nearest band's model to the Perley-Butler flux density at the observed
   frequency, or calibrate e-MERLIN like the other antennas. A point-source model is wrong on baselines that resolve
   3C286.

@@ -67,6 +67,12 @@ The outstations (Cm, Da, De, Kn, Pi) lack reliable a-priori Tsys and their subba
   `*.model.tt0` or AIPS `.ICL001` images; shipped with the eMCP pipeline and with vlbipy), scaled channel by channel to
   the Perley & Butler (2017) spectrum.
   Check the model orientation when converting between formats: a reader that takes |CDELT| mirrors the image in RA.
+  Its phases matter too (the phase step solves against them): predict it in the data's sign convention, and test
+  that on closure phases (bispectrum of data and model summed per triangle). A point-reflected model keeps every
+  amplitude yet missed the data's closure phases by 14-18 deg rms (4-5 deg when right), and moved the gains 1-3%.
+- **Model limits:** the data's closure amplitudes on the outstation baselines missed the model's by ~12% rms, the
+  same in both hands, subbands and two epochs (a point source fitted better). Antenna gains absorb part of it: the
+  fewer antennas, the more (with three, all of it). Judge an antenna by its closure amplitudes against that level.
 - **Solve:** phases first (short interval, so the amplitudes average coherently), then **one amplitude gain per
   antenna, subband and hand over all 3C286 scans**, on the baselines among the e-MERLIN antennas **including Jb**
   (Jb is solved with the outstations, not held at 1). Subbands where e-MERLIN did not observe take the nearest

@@ -29,9 +29,24 @@ def test_prediction_is_the_direct_sum():
     flux, l, m = rng.uniform(-0.2, 1.0, 40), rng.normal(0, 3e-7, 40), rng.normal(0, 3e-7, 40)
     uvw = rng.normal(0, 1e5, (25, 3))
     for freqs in (1.6e9 + 0.5e6 * np.arange(16), np.array([1.6e9, 1.61e9, 1.65e9])):
-        direct = np.array([[np.sum(flux * np.exp(-2j * np.pi * (u * l + v * m) * f / setjy.SPEED_OF_LIGHT))
+        direct = np.array([[np.sum(flux * np.exp(2j * np.pi * (u * l + v * m) * f / setjy.SPEED_OF_LIGHT))
                             for f in freqs] for u, v, _ in uvw])
         np.testing.assert_allclose(setjy.predict(uvw, freqs, flux, l, m, max_cells=100), direct, atol=1e-9)
+
+
+def test_an_image_model_is_predicted_with_the_sign_of_the_component_models():
+    """The image model (setjy) and the component models (skymodel) follow one phase convention, the data's: a
+    component east and north of the phase centre gets the same visibility from both. The opposite sign
+    point-reflects the source, which keeps the amplitudes and breaks every closure phase."""
+    from vlbipy.solvers import skymodel
+    rng = np.random.default_rng(2)
+    uvw = rng.normal(0, 1e5, (12, 3))
+    freqs = 4.8e9 + 1e6 * np.arange(4)
+    x_mas, y_mas = 30.0, -12.0
+    mas = np.pi / 180 / 3600 / 1000
+    image = setjy.predict(uvw, freqs, np.array([1.5]), np.array([x_mas * mas]), np.array([y_mas * mas]))
+    component = skymodel.predict([{"type": "delta", "flux": 1.5, "x": x_mas, "y": y_mas}], uvw, freqs)
+    np.testing.assert_allclose(image, component, atol=1e-9)
 
 
 def test_only_a_standard_follows_its_catalogue_spectrum():

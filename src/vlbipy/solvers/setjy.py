@@ -8,10 +8,13 @@ that frequency, as CASA's ``setjy`` does with ``model=`` and ``scalebychan=True`
 gains their absolute scale, the role ``setjy`` + ``getjy`` play in a CASA flow.
 
 Visibilities are computed per row and channel as the direct sum
-``V(u, v) = sum_k A_k exp(-2 pi i (u l_k + v m_k))`` with ``u, v`` in wavelengths and ``l`` growing to the
-east (the image's own, signed, increments); amplitude corrections (the only use of this model in the pipeline)
-do not depend on the phase sign convention. Parallel hands get ``V``, cross hands get 0 — the model is
-Stokes I only.
+``V(u, v) = sum_k A_k exp(+2 pi i (u l_k + v m_k))`` with ``u, v`` the measurement set's UVW in wavelengths and
+``l`` growing to the east (the image's own, signed, increments): the convention of the data and of
+:func:`vlbipy.solvers.skymodel.predict`. The sign matters although the model sets only amplitudes: the e-MERLIN
+step solves the phases per integration against it first. With the opposite sign (until 2026-12-12) the model was
+3C286 point-reflected: the closure phases on the e-MERLIN triangles missed the data's by 14-18 deg rms (4-5 deg
+with this sign), the phase solutions took up what does not close, and the amplitude gains moved by 1-3%.
+Parallel hands get ``V``, cross hands get 0 — the model is Stokes I only.
 """
 from __future__ import annotations
 
@@ -120,7 +123,7 @@ def predict(uvw: np.ndarray, freqs: np.ndarray, flux: np.ndarray, l: np.ndarray,
     block = max(1, int(max_cells) // max(flux.size, 1))
     for start in range(0, uvw.shape[0], block):
         rows = slice(start, start + block)
-        k = (-2j * np.pi / SPEED_OF_LIGHT) * (uvw[rows, 0:1] * l[None, :] + uvw[rows, 1:2] * m[None, :])
+        k = (2j * np.pi / SPEED_OF_LIGHT) * (uvw[rows, 0:1] * l[None, :] + uvw[rows, 1:2] * m[None, :])
         if even:
             phasor, advance = np.exp(k * freqs[0]), np.exp(k * step)
             for channel in range(freqs.size):

@@ -140,7 +140,14 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   hold the phases too. `emerlin_check` compares the calibrated 3C286 amplitudes (scalar, per sample: phase-blind) with
   the model per antenna, subband and hand after the step and after self-calibration (`emerlin_check_<stage>.json`).
   The native setjy had read FITS models with |CDELT| (mirrored in RA) and never scaled to the catalogue spectrum;
-  neither applies now.
+  neither applies now. `setjy.predict` used exp(-2 pi i (ul + vm)) with the MS UVW, the opposite of the data and of
+  `skymodel.predict` (+, verified on V589A): 3C286 point-reflected (2026-12-12). Closure phases on the e-MERLIN
+  triangles (GG087A/B, bispectrum summed per triangle): data - model 13.7/17.9 deg rms, 3.8/4.8 with +. The phase
+  step solves against the model, so the gains moved: emulated solve +1.5% CM (GG087A), up to +3% CM LL (GG087B).
+  Left open: the closure amplitudes miss the model by ~12% rms per baseline (both hands, subbands, epochs; a point
+  source fits 4.7%; neither epoch's UVW nor antenna positions are mirrored). GG087A's per-antenna medians hide it
+  (5 antennas); GG087B without DA has 4 in RR, 3 in LL (PI LL flagged a priori: a triangle fits anything), so its
+  check reads CM RR 0.94, PI RR 1.06-1.09 against LL within 0.5%.
 - statwt (`solvers/statwt.py`, 2026-12-10): `estimator = "differences"` (default) measures the noise from second
   differences across channels and divides out the channel-noise correlation (`channel_correlation`: lag correlations
   of consecutive-integration differences, noise-like ones only; EVN correlator rho1 = +0.51, rho2 = 0.04): kappa = 6 -
