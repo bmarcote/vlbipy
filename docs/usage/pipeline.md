@@ -70,10 +70,19 @@ vlbipy run -p rsm07 ... --from-step fringefit  # redo from a step onward
 vlbipy run -p rsm07 ... --scratch              # start over, reset the data
 ```
 
-`--scratch` also runs `clearcal` and unflags the measurement set, so a fresh run
-does not inherit a previous attempt's flags. Without it, resuming deliberately
-*keeps* the flags and corrected data, because those are the run's own work in
-progress. Existing flags are saved as a restorable flag version first.
+`--scratch` also puts the measurement set back to the state of its import, so a
+fresh run inherits nothing from a previous attempt:
+
+- the flags return to the import's (the `as_imported` flag version);
+- CORRECTED_DATA and MODEL_DATA are removed (no import writes them);
+- the weights are computed again by the importer's rule, because the fringe fit and
+  the bandpass solve with them before the reweighting.
+
+Existing flags are saved as a restorable flag version first. The parts of a Multi-MS
+are reset in parallel.
+
+Without `--scratch`, resuming deliberately *keeps* the flags, weights and corrected
+data, because those are the run's own work in progress.
 
 ## Campaigns
 

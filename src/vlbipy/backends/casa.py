@@ -754,30 +754,32 @@ class CasaDataOps(DataOps):
         self.backend.register_ms(project_code, ms_path)
         logger.info("adopted existing MS {} for {}", ms_path, project_code)
 
+    #: Whether this backend's importer writes per-channel weights (WEIGHT_SPECTRUM, SIGMA_SPECTRUM), which the
+    #: reset then rebuilds; CASA's ``importfitsidi`` does not, so they are removed (:mod:`vlbipy.solvers.reset`).
+    IMPORT_WRITES_SPECTRA = False
+
     def reset_calibration(self, project_code: str, *, unflag: bool = True,
                           backup_flags: bool = True) -> dict:
-        """Return an already-imported measurement set to its as-correlated state.
+        """Return an already-imported measurement set to the state of its import.
 
-        Runs ``clearcal`` (resetting CORRECTED_DATA to DATA and dropping MODEL_DATA)
-        and, unless disabled, ``flagdata(mode='unflag')``. Flags only ever
-        accumulate across runs, so without this a re-run inherits every flag a
-        previous attempt made and works on a progressively smaller array.
+        Flags only ever accumulate across runs, so without this a re-run inherits every flag a previous attempt
+        made and works on a progressively smaller array; and ``applycal`` and the ``statwt`` reweighting leave
+        the weights holding that attempt's calibration, which the fringe fit and the bandpass of the next would
+        solve with. In order:
 
-        The weights are put back to their as-imported values as well
-        (:meth:`_reset_weights`): ``applycal`` and the ``statwt`` reweighting of a
-        previous attempt leave WEIGHT holding that attempt's calibration, which a
-        new a-priori calibration would then scale a second time.
-
-        The flags go back to those of the import (data the correlator gave zero
-        weight, saved as the ``as_imported`` flag version); every flag made since
-        is cleared, and the a-priori flagging step applies the observatory's again.
+        1. the current flags are saved as a version (``backup_flags``), so hand-made flags survive;
+        2. a virtual model (CASA's setjy without a scratch column) is removed (``delmod``);
+        3. the flags go back to those of the import (``unflag``: the ``as_imported`` version; data the
+           correlator gave zero weight stay flagged), not to no flags at all;
+        4. CORRECTED_DATA and MODEL_DATA are removed and the weights rebuilt by the import's rule
+           (:func:`vlbipy.solvers.reset.reset_to_import`, on the parts of a Multi-MS in parallel).
 
         Parameters
         ----------
         project_code : str
             Project code.
         unflag : bool
-            Clear every flag (``[import].unflag_existing``).
+            Put the flags back to the import's (``[import].unflag_existing``).
         backup_flags : bool
             Save a ``flagmanager`` version first (``[import].backup_flags``), so
             hand-made flags survive as a restorable version.
@@ -785,8 +787,10 @@ class CasaDataOps(DataOps):
         Returns
         -------
         dict
-            ``flagged_before`` / ``flagged_after`` fractions and ``backup``.
+            ``flagged_before`` / ``flagged_after`` fractions, ``backup`` and the ``reset`` report.
         """
+        from ..solvers.clearcal import has_virtual_model
+        from ..solvers.reset import reset_to_import
         ms = self.backend.ms_path(project_code)
         if not ms.is_dir():
             raise BackendError(f"{project_code}: measurement set {ms} not found")
@@ -800,17 +804,17 @@ class CasaDataOps(DataOps):
                 pass  # no previous backup of this name; nothing to replace
             self.backend.tasks.flagmanager(vis=str(ms), mode="save", versionname=backup)
             logger.info("saved current flags as version {!r} before resetting", backup)
-        logger.info("clearcal: resetting the corrected data of {}", ms.name)
-        try:
-            self.backend.tasks.clearcal(vis=str(ms), addmodel=False)
-        except RuntimeError as exc:
-            raise BackendError(f"{project_code}: clearcal failed: {exc}") from exc
+        if has_virtual_model(ms):
+            logger.info("{} holds a virtual model: removing it (delmod)", ms.name)
+            self.backend.tasks.delmod(vis=str(ms), otf=True, scr=False)
+        zero_from = "data"                  # without the import's flags, the samples without data get weight 0
         if unflag:
             imported = ms.with_name(f"{ms.name}.flagversions") / f"flags.{IMPORT_FLAG_VERSION}"
             try:
                 if imported.exists():
                     # Back to the flags of the import (zero-weight data), not to no flags at all.
                     self.backend.tasks.flagmanager(vis=str(ms), mode="restore", versionname=IMPORT_FLAG_VERSION)
+                    zero_from = "flag"
                 else:
                     logger.warning("{} has no saved as-imported flags (imported by an older version): clearing "
                                    "every flag, including those of data the correlator gave zero weight; "
@@ -818,79 +822,14 @@ class CasaDataOps(DataOps):
                     self.backend.tasks.flagdata(vis=str(ms), mode="unflag", flagbackup=False)
             except RuntimeError as exc:
                 raise BackendError(f"{project_code}: unflag failed: {exc}") from exc
-        with CASA_LOCK:                             # casatools table, in-process
-            self._reset_weights(ms)
+        try:
+            report = reset_to_import(ms, spectra=self.IMPORT_WRITES_SPECTRA, zero_from=zero_from)
+        except Exception as exc:  # noqa: BLE001 - reported as the reset's failure
+            raise BackendError(f"{project_code}: could not reset the columns and weights of {ms.name}: {exc}") from exc
         after = self.backend.flag.flagged_fraction(project_code)
-        logger.info("reset {}: flagged {:.1%} -> {:.1%}; corrected data cleared{}",
-                    ms.name, before, after,
-                    f" (previous flags kept as {backup!r})" if backup else "")
-        return {"flagged_before": before, "flagged_after": after, "backup": backup}
-
-    def _reset_weights(self, ms: Path, *, chunk_rows: int = 200_000) -> None:
-        """Put WEIGHT and SIGMA of ``ms`` back to their as-imported values and drop the per-channel weights.
-
-        ``importfitsidi`` gives a visibility the weight ``2 x channel width x
-        integration time`` (the number of independent samples, e.g. 2e6 for 0.5 MHz
-        and 2 s), with ``SIGMA = 1 / sqrt(WEIGHT)``, and weight 0 / sigma 1 where the
-        correlator recorded nothing. Fringe-fit SNRs are scaled by these weights, so
-        they must not simply be set to 1: that makes every detection look a thousand
-        times weaker and the antenna selection rejects the whole array.
-
-        Rows with no data in a polarization (all-zero visibilities: an antenna that
-        did not record that subband) get weight 0 again, so they can never be
-        averaged in after an unflag. The correlator's valid-data fraction of
-        partially filled integrations is the one thing that cannot be recovered
-        without re-importing; those integrations get the full nominal weight.
-
-        WEIGHT_SPECTRUM and SIGMA_SPECTRUM are not written by the import; ``statwt``
-        adds them (tens of GB on a large dataset) and recreates them when it runs.
-        """
-        widths = self._channel_widths_by_ddid(ms)
-        handle = self.backend.tools.table()
-        if not handle.open(str(ms), nomodify=False):
-            raise BackendError(f"could not open {ms} to reset its weights")
-        try:
-            dropped = [c for c in ("WEIGHT_SPECTRUM", "SIGMA_SPECTRUM") if c in handle.colnames()]
-            if dropped:
-                handle.removecols(dropped)
-            n_rows, n_empty = int(handle.nrows()), 0
-            for start in range(0, n_rows, chunk_rows):
-                count = min(chunk_rows, n_rows - start)
-                data = np.asarray(handle.getcol("DATA", startrow=start, nrow=count))           # (npol, nchan, nrow)
-                recorded = (data != 0).any(axis=1)                                             # (npol, nrow)
-                del data
-                exposure = np.asarray(handle.getcol("EXPOSURE", startrow=start, nrow=count), dtype=float)
-                ddid = np.asarray(handle.getcol("DATA_DESC_ID", startrow=start, nrow=count))
-                nominal = 2.0 * widths[ddid] * exposure                                         # (nrow,)
-                weight = np.where(recorded, nominal[np.newaxis, :], 0.0).astype(np.float32)
-                with np.errstate(divide="ignore"):
-                    sigma = np.where(weight > 0, 1.0 / np.sqrt(weight), 1.0).astype(np.float32)
-                handle.putcol("WEIGHT", weight, startrow=start, nrow=count)
-                handle.putcol("SIGMA", sigma, startrow=start, nrow=count)
-                n_empty += int((~recorded).sum())
-        finally:
-            handle.close()
-        logger.info("reset {}: WEIGHT = 2 x channel width x integration time over {} row(s) ({:.0%} of the "
-                    "row/polarization cells carry no data and got weight 0){}", ms.name, n_rows,
-                    n_empty / max(4 * n_rows, 1), f"; dropped {', '.join(dropped)}" if dropped else "")
-
-    def _channel_widths_by_ddid(self, ms: Path) -> np.ndarray:
-        """Channel width in Hz of every DATA_DESC_ID of ``ms`` (the first channel of its spectral window)."""
-        handle = self.backend.tools.table()
-        if not handle.open(str(ms / "DATA_DESCRIPTION")):
-            raise BackendError(f"could not open {ms}/DATA_DESCRIPTION")
-        try:
-            spw_ids = np.asarray(handle.getcol("SPECTRAL_WINDOW_ID"))
-        finally:
-            handle.close()
-        if not handle.open(str(ms / "SPECTRAL_WINDOW")):
-            raise BackendError(f"could not open {ms}/SPECTRAL_WINDOW")
-        try:
-            widths = np.array([abs(float(np.asarray(handle.getcell("CHAN_WIDTH", int(row))).ravel()[0]))
-                               for row in range(handle.nrows())])
-        finally:
-            handle.close()
-        return widths[spw_ids]
+        logger.info("reset {}: flagged {:.1%} -> {:.1%}; calibration columns removed, weights of the import{}",
+                    ms.name, before, after, f" (previous flags kept as {backup!r})" if backup else "")
+        return {"flagged_before": before, "flagged_after": after, "backup": backup, "reset": report}
 
     def _fix_antenna_names(self, ms: Path) -> None:
         """Restore antenna names from the STATION column when AIPS left numbers in NAME."""

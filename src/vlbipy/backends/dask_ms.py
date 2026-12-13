@@ -642,6 +642,9 @@ class DaskMsPlotReads:
 class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
     """CASA data operations plus lazy dask-ms access and the optional zarr store."""
 
+    #: The native importer (:mod:`vlbipy.solvers.idi_import`) writes per-channel weights: a reset rebuilds them.
+    IMPORT_WRITES_SPECTRA = True
+
     def _has_ms(self, project_code: str) -> bool:
         """True when the project's measurement set is on disk and complete (an interrupted import's is not)."""
         return is_complete_table(self.backend.ms_path(project_code))

@@ -173,7 +173,7 @@ def test_casa_tasks_get_a_deferred_calibration_written_before_reading_it(tmp_pat
     assert run("plotms") == ["plotms"] and run("plotms", ydatacolumn="corrected") == ["write", "plotms"]
     import vlbipy.solvers.clearcal as native_clearcal
     monkeypatch.setattr(native_clearcal, "clearcal", lambda vis, addmodel=False: calls.append(f"native:{addmodel}"))
-    assert run("clearcal") == ["native:False"]                         # the whole-MS reset runs natively
+    assert run("clearcal") == ["native:False"]                         # a whole-MS clearcal runs natively
     assert run("clearcal", addmodel=True) == ["native:True"]
     assert run("clearcal", field="3C286") == ["clearcal", "forget"]     # a selection goes to CASA
     monkeypatch.setattr(native_clearcal, "has_virtual_model", lambda vis: True)
