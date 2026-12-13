@@ -89,13 +89,32 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   `CasaBackend.tasks`, `dask_ms._CASA_LOCK` is the same lock). A `--scratch` campaign ran three `clearcal`s at once and
   one failed in CASA's table layer (`RegularFile::move error ... table.dat_tmp`, GG087B), and the reset went on with
   the previous run's flags and weights.
-- The dask-ms reset no longer uses CASA: `NativeFlagTasks.clearcal` runs `solvers/clearcal.clearcal` (worker processes
-  per part) for a whole-MS call; a selection, or an MS holding a virtual model (`has_virtual_model`: CASA's clearcal
-  also clears those records), still goes to CASA. Its MODEL_DATA is CASA's unpolarized 1 Jy point (1 in the parallel
-  hands, 0 in the cross hands: it had written 1 in all four), checked identical to CASA on a GG088 subset.
-  `_reset_weights` (casatools table) holds the lock.
+- `NativeFlagTasks.clearcal` runs `solvers/clearcal.clearcal` (worker processes per part) for a whole-MS call; a
+  selection, or an MS holding a virtual model (`has_virtual_model`: CASA's clearcal also clears those records), still
+  goes to CASA. Its MODEL_DATA is CASA's unpolarized 1 Jy point (1 in the parallel hands, 0 in the cross hands: it had
+  written 1 in all four), checked identical to CASA on a GG088 subset.
+- The `--scratch` reset (`CasaDataOps.reset_calibration`) no longer runs clearcal or the casatools `_reset_weights`:
+  `solvers/reset.reset_to_import` removes CORRECTED_DATA and MODEL_DATA from every part (no import writes them;
+  rewriting them took 69 min for GG088's 250 GB) and rebuilds the weights by the importer's rule
+  (`IMPORT_WRITES_SPECTRA`: the native importer's WEIGHT_SPECTRUM/SIGMA_SPECTRUM with x1 autocorrelations and
+  WEIGHT = 1/median(SIGMA_SPECTRUM)^2, checked against `idi_import.convert_block`; CASA's importfitsidi: WEIGHT only),
+  weight 0 where the restored `as_imported` flags flag. `_reset_weights` had opened the Multi-MS as one table: a
+  ConcatTable cannot remove columns (SEVERE), so the previous run's statwt WEIGHT_SPECTRUM stayed. CASA's own
+  `initweights` fails on a Multi-MS the same way. No run before 2026-12-13 ever reset the weights: they resumed on the
+  previous statwt/applycal weights, which the fringe fit and bandpass (before `reweight`) solved with. The correlator's
+  per-sample weight and VIS_SCAL are not in the MS; the reset takes both as 1 (the FITS-IDI of GG087A/B and GG088 are
+  deleted, so their import weights cannot be compared).
 - A failed `--scratch` reset now stops that project (`BackendError` from `_reset_existing_data`) instead of an
   anomaly: going on calibrates on the previous attempt's flags and weights, which `--scratch` exists to prevent.
+- Fringe finders' amplitude tables (`SelfcalNamespace._apply_to`, `calibrator`): a finder's `selfamp_` goes to every
+  field but the finders before it in `obs.sources.fringe_finders` (the solve order), and stays on the finder when
+  the session's `model_misfit` (`difmap.model_misfit`: sqrt((chisq - ndata) / sum w|M|^2) after the time-amplitude
+  step) exceeds `[selfcal].transfer_max_misfit` (0.05). Before, every finder's table went everywhere and the calibrators
+  split for their sessions took the later tables in place: GG088's 3C286 (resolved by the VLBA, misfit ~9%, station
+  corrections HN 1.62, YY 1.54, NL 1.28, BR 0.80) put J1905+1943's final image at 190 mJy against 128 from its own
+  session, and J1923+2010's at 60 against 41; the phase calibrator's gains (HN 0.64, YY 0.66, NL 0.79, BR 1.25) undid
+  it for the target. Measured on run19 splits after per-scan amplitude self-cal: compact finders and phase
+  calibrators 0-2.5%, GG088 3C286 8.6%, GG087B J1925_FF 16%, J1925+211 41%.
 
 ## Calibration lessons (EB104G, 2026-10-30)
 

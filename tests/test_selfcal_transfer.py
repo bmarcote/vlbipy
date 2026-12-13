@@ -1,6 +1,7 @@
 """Which fields a calibrator's self-calibration tables go to, without real data."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vlbipy.backends import difmap
@@ -286,3 +287,57 @@ def test_without_coordinates_one_check_source_refines():
     namespace = object.__new__(SelfcalNamespace)
     namespace._obs = obs
     assert namespace._check_assignment(["CHK", "CHK2"], ["TGT"]) == {"CHK": ["TGT"]}
+
+
+def test_a_fringe_finder_amplitude_table_skips_the_finders_solved_before_it(tmp_path, difmapy):
+    """The finders are self-calibrated in turn; each one's own session is its calibration, so a later finder's
+    amplitudes go to every field but the earlier finders (the first one's still reach every field)."""
+    obs = _obs(tmp_path)
+    obs.sources.fringe_finders = [SimpleNamespace(name="FF"), SimpleNamespace(name="FF2")]
+    obs.metadata.source_names = obs.sources.names = ["FF", "FF2", "PC", "TGT", "CHK"]
+    SelfcalNamespace(obs).calibrator("FF")
+    SelfcalNamespace(obs).calibrator("FF2")
+    chain = _chain(obs)
+    assert chain["selfamp_FF"] == ("amp.G", "") and chain["selfamp_FF2"] == ("amp.G", "FF2,PC,TGT,CHK")
+
+
+@pytest.mark.parametrize("misfit, applied", [(0.02, ""), (0.09, "FF"), (None, "")])
+def test_a_fringe_finder_whose_model_misses_its_data_keeps_its_amplitudes(tmp_path, monkeypatch, misfit, applied):
+    """A model this far from the data (a source the long baselines resolve) gives station gains carrying its
+    error: they calibrate the finder only. Without a measure the table transfers as before."""
+    def calibrate_source(split, parent, prefix, **kwargs):
+        for suffix in (".phase", ".amp.G"):
+            (tmp_path / f"{prefix}{suffix}").mkdir(parents=True)
+        return {"images": {}, "rounds": [{"accepted": True, "solint": "60s"}], "phase_table": f"{prefix}.phase",
+                "amplitude": {"caltable": f"{prefix}.amp.G"}, "time_amplitude": {"table": ""},
+                "model_misfit": misfit}
+
+    monkeypatch.setattr(difmap, "calibrate_source", calibrate_source)
+    obs = _obs(tmp_path)
+    SelfcalNamespace(obs).calibrator("FF")
+    assert _chain(obs)["selfamp_FF"] == ("amp.G", applied)
+
+
+def test_the_model_misfit_is_the_unexplained_fraction_of_the_amplitude():
+    """sqrt((chisq - ndata) / sum w|M|^2): noise alone reads 0, a model 10% off reads 0.1 whatever the flux."""
+    rng = np.random.default_rng(3)
+
+    class Core:
+        def __init__(self, vis, model):
+            self.vis, self.model = vis, model
+
+        def stream_vis(self):
+            return self.vis, np.ones(self.vis.shape)
+
+        def stream_model(self):
+            return self.model
+
+        def selection(self):
+            return {"if_used": [True]}
+
+    noise = (rng.normal(size=(200000, 1)) + 1j * rng.normal(size=(200000, 1)))
+    for flux in (0.05, 5.0):
+        model = np.full((200000, 1), flux * 100, complex)              # unit weights: noise sigma 1 per part
+        assert difmap.model_misfit(SimpleNamespace(_core=Core(model + noise, model))) < 0.01
+        off = SimpleNamespace(_core=Core(model * 1.1 + noise, model))
+        assert difmap.model_misfit(off) == pytest.approx(0.1, abs=0.005)

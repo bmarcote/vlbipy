@@ -63,12 +63,23 @@ unity (the model misses flux). Self-calibration is second-order: amplitudes shou
 
 | Correction | Applies to |
 |---|---|
-| a fringe finder's amplitude table (gscale per station and subband) | every field |
+| a fringe finder's amplitude table (gscale per station and subband) | every field except the fringe finders self-calibrated before it; only itself when its model does not fit its data (below) |
 | a fringe finder's phase table and time-dependent amplitude curve | itself only |
 | the phase calibrator's phase x amplitude table | itself and the fields it calibrates |
 
   The corrections multiply: the total per antenna and subband is scalar bandpass x every self-cal amplitude table
   applied to the target.
+- **Each calibrator's own session is its calibration.** A later finder's table, solved on data that already carried
+  the earlier ones, would move an earlier finder's image away from its own self-consistent solution, by whatever
+  the later model gets wrong. Its flux density can then be off by tens of percent while the target is unaffected.
+- **Transfer amplitudes only from a model that fits.** Station gains solved against a model inherit the model's
+  error. Judge the model by its *fractional* misfit after self-calibration, not by its reduced chi-squared, which
+  grows with brightness: sqrt((chi^2 - N_data) / sum w|M|^2) is the rms of the data-model difference beyond the
+  noise, as a fraction of the model amplitude. Compact, well-modelled calibrators reach 0-3%. A source the longest
+  baselines resolve, such as a flux-density calibrator with kpc-scale structure on a global array, can stay near
+  10% or more with a few Gaussians. Its station corrections (factors of 0.8-1.6 on the long-baseline stations) are
+  then the model's, and the phase calibrator has to undo them. Above ~5%, keep that calibrator's amplitude table
+  on itself.
 - **Per-station level with per-subband shrinkage:** solve one level per station and let each subband deviate around it
   with a prior (e.g. sigma ~ 0.1, a Bayesian gscale). Weak stations' per-subband noise collapses onto the station level,
   while real subband steps (5-15% left by a scalar bandpass a weak calibrator could not solve) are still corrected.

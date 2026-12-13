@@ -4009,15 +4009,21 @@ class SelfcalNamespace(Namespace):
     def _apply_to(self, source: str) -> str:
         """Fields a calibrator's solutions are applied to.
 
-        A fringe finder's: every field. A phase-reference source's: itself and the fields it serves, the targets
-        and check sources (:meth:`vlbipy.phaseref.PhaseRefPlan.apply_to`), never a fringe finder or another
-        calibrator. Any other source's: itself only.
+        A fringe finder's: every field but the fringe finders self-calibrated before it (they are solved in the
+        order of ``obs.sources.fringe_finders``). Each of those has its own session, solved on the data as they
+        stood then; a later finder's table on top of it would move its image away from its own self-consistent
+        calibration by the later finder's corrections (EVN + VLBA: a fringe finder's final image at 190 mJy
+        against 128 mJy from its own session, once a resolved finder's table was added). A phase-reference
+        source's: itself and the fields it serves, the targets and check sources
+        (:meth:`vlbipy.phaseref.PhaseRefPlan.apply_to`), never a fringe finder or another calibrator. Any other
+        source's: itself only.
         """
         obs = self._obs
-        finders = {s.name for s in obs.sources.fringe_finders}
-        if source in finders:
-            return ""
         names = obs.metadata.source_names if obs.metadata else list(obs.sources.names)
+        order = [s.name for s in obs.sources.fringe_finders]
+        if source in order:
+            earlier = set(order[:order.index(source)])
+            return ",".join(name for name in names if name not in earlier) if earlier & set(names) else ""
         planned = obs.phaseref_plan().apply_to(source, names)
         return planned if planned is not None else source
 
@@ -4121,9 +4127,20 @@ class SelfcalNamespace(Namespace):
                         sum(r["accepted"] for r in rounds), " -> ".join(t.cal_type for t in obs.gaintables))
             return result
         amp_path = report["amplitude"].get("caltable", "")
+        amp_to = apply_to
+        misfit = report.get("model_misfit")
+        limit = float(cfg.get("transfer_max_misfit", 0.05) or 0.0)
+        if is_finder and limit > 0 and misfit is not None and misfit > limit and amp_to != src:
+            # Station gains solved against a model this far from the data carry its error (a source the longest
+            # baselines resolve): they calibrate the finder's own image, and the phase calibrator's session
+            # levels the stations for the fields it serves.
+            amp_to = src
+            warnings.warn(f"{self._code}: the model of fringe finder {src} misses its calibrated data by "
+                          f"{misfit:.0%} of its amplitude (more than [selfcal].transfer_max_misfit = {limit:.0%}): "
+                          "its amplitude corrections are applied to it only")
         if amp_path and Path(amp_path).is_dir():
             obs.add_gaintable(CalTable(cal_type=f"selfamp_{src}", path=amp_path, field=src, gainfield=src,
-                                       interp="nearest", apply_to=apply_to, snr=0.0), step)
+                                       interp="nearest", apply_to=amp_to, snr=0.0), step)
         if time_entry is not None:
             obs.add_gaintable(time_entry, step)
         if report.get("phase_table") and Path(report["phase_table"]).is_dir():

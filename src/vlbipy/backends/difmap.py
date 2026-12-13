@@ -933,6 +933,36 @@ def measure_structure(obs, max_components: int, images: dict, imaging_kwargs: di
             "stopped": fit.get("stopped", ""), "used_rchisq": used.get("rchisq")}
 
 
+def model_misfit(obs) -> Optional[float]:
+    """How far the model is from the calibrated data, as a fraction of the model's amplitude.
+
+    ``sqrt((chisq - ndata) / sum(w |M|^2))``: the weighted rms of the data-model difference beyond the noise,
+    over the weighted rms of the model visibilities (unflagged samples of the IFs in use, as ``moddif``). Unlike
+    the reduced chi-squared it does not grow with the source's brightness: a model that leaves 10% of the
+    amplitude unexplained reads 0.1 on a 50 mJy and on a 5 Jy source alike. Measured after the self-calibration,
+    it is what the station gains could not absorb, the part of the model's error that is not the same on every
+    baseline of a station. A calibrator whose model is that far from its data gives station gains biased by a
+    similar amount, which then go wherever its table is applied (EVN + VLBA, 3C286 at 5 GHz, which the VLBA's
+    long baselines resolve: 9% after the session, station corrections of 0.80-1.62 that the phase calibrator
+    had to undo). None when it cannot be computed.
+    """
+    try:
+        vis, wt = obs._core.stream_vis()
+        model = np.asarray(obs._core.stream_model())
+        used = np.asarray(obs._core.selection()["if_used"], dtype=bool)
+    except Exception:  # noqa: BLE001 - a difmapy without these accessors: no measure
+        return None
+    vis, wt = np.asarray(vis), np.asarray(wt, dtype=np.float64)
+    good = (wt > 0) & used[None, :]
+    if not good.any():
+        return None
+    residual = float(np.sum(wt[good] * np.abs(vis[good].astype(np.complex128) - model[good]) ** 2))
+    power = float(np.sum(wt[good] * np.abs(model[good]) ** 2))
+    if not power > 0:
+        return None
+    return float(np.sqrt(max(residual - 2.0 * int(good.sum()), 0.0) / power))
+
+
 def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_values=(-2.0, 0.0, 2.0),
                      solints: Optional[list[str]] = None, min_improvement: float = 0.002,
                      max_bad_fraction: float = 0.25, bayes_models=("current", "gauss1", "gauss2", "gauss3"),
@@ -1077,6 +1107,10 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                                                    min_improvement=time_amplitude_min_improvement, fixed=fixed)
         except Exception as exc:  # noqa: BLE001 - the constant amplitude calibration stands without it
             logger.warning("difmapy: time-dependent amplitude self-calibration failed ({})", exc)
+    misfit = model_misfit(obs)
+    if misfit is not None:
+        logger.info("difmapy: the model of {} misses the calibrated data by {:.1%} of its amplitude", obs.source,
+                    misfit)
     obs.auto_mapsize(npix=int(mapsize))
     images = image_all_robust(obs, imagename or prefix, robust_values, **imaging_kwargs)
     if any(shift):
@@ -1091,7 +1125,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
               "image_model": next(iter(images.values()), {}).get("model", {}),
               "station_gains": {k: float(v) for k, v in obs.station_gains().items()},
               "station_gains_per_if": gains["gain_per_if"], "gains_file": f"{prefix}.gains.json",
-              "structure_model": structure, "method": method, "hybrid_mapping": hybrid}
+              "structure_model": structure, "method": method, "hybrid_mapping": hybrid, "model_misfit": misfit}
     Path(f"{prefix}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     return report
 
