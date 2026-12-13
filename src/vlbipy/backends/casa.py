@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import functools
 import json
 import math
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -93,6 +95,32 @@ _SCANS_PER_READ = 10
 
 #: Name of the flag version saved right after the import (see ``CasaDataOps.reset_calibration``).
 IMPORT_FLAG_VERSION = "as_imported"
+
+#: casatasks and casatools are not thread-safe, and the projects of a campaign calibrate in threads of one process
+#: (:meth:`vlbipy.vlbiobs.VLBIObs._calibrate_projects`): every casatasks call holds this lock, so two projects never
+#: run CASA at the same time. Re-entrant, so a task wrapper that takes it again in the same thread does not block.
+#: Two clearcal runs at once on different measurement sets failed in CASA's table layer ("RegularFile::move error
+#: ... table.dat_tmp"), which left one project carrying the previous run's flags.
+CASA_LOCK = threading.RLock()
+
+
+class SerialTasks:
+    """``casatasks`` with every task call under :data:`CASA_LOCK`; any other attribute (``casalog``) as it is."""
+
+    def __init__(self, tasks) -> None:
+        self._tasks = tasks
+
+    def __getattr__(self, name):
+        task = getattr(self._tasks, name)
+        if not callable(task) or name.startswith("_"):
+            return task
+
+        @functools.wraps(task)
+        def serial(*args, **kwargs):
+            with CASA_LOCK:
+                return task(*args, **kwargs)
+
+        return serial
 
 
 def is_complete_table(path: Path) -> bool:
@@ -790,7 +818,8 @@ class CasaDataOps(DataOps):
                     self.backend.tasks.flagdata(vis=str(ms), mode="unflag", flagbackup=False)
             except RuntimeError as exc:
                 raise BackendError(f"{project_code}: unflag failed: {exc}") from exc
-        self._reset_weights(ms)
+        with CASA_LOCK:                             # casatools table, in-process
+            self._reset_weights(ms)
         after = self.backend.flag.flagged_fraction(project_code)
         logger.info("reset {}: flagged {:.1%} -> {:.1%}; corrected data cleared{}",
                     ms.name, before, after,
@@ -7418,7 +7447,7 @@ class CasaBackend(Backend):
         except ImportError as exc:
             raise BackendError("the CASA backend requires casatools/casatasks: "
                                "pip install vlbipy[casa]") from exc
-        self.tasks = casatasks
+        self.tasks = SerialTasks(casatasks)
         self.tools = casatools
         self._ms_overrides: dict[str, Path] = {}
         super().__init__(work_dir)

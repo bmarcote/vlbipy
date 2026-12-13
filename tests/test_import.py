@@ -508,8 +508,10 @@ def test_reset_can_be_disabled(tmp_path):
     assert backend.reset_calls == []
 
 
-def test_reset_failure_does_not_block_the_run(tmp_path):
-    """A dataset that cannot be reset is reported, not fatal."""
+def test_a_failed_scratch_reset_stops_the_project(tmp_path):
+    """A --scratch run whose data cannot be reset stops: it would calibrate on the previous run's flags and weights."""
+    from vlbipy.errors import BackendError
+
     backend = ResettingBackend()
 
     def boom(*a, **kw):
@@ -518,7 +520,10 @@ def test_reset_failure_does_not_block_the_run(tmp_path):
     backend.data.reset_calibration = boom
     obs = _make_obs(tmp_path, backend)
     obs.prepare_run(scratch=True)
-    assert obs.import_data() is not None      # metadata still loaded
+    with pytest.raises(BackendError, match="previous run's flags and weights") as failure:
+        obs.import_data()
+    obs._state.mark_failed("import_data", str(failure.value))      # as the campaign does: the next run redoes it
+    assert "import_data" not in obs._state.completed()
 
 
 def test_import_fanout_runs_projects_in_parallel():

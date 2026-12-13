@@ -48,15 +48,15 @@ from ..logging_utils import get_logger, warnings
 from ..models import Antenna, FreqSetup, ObsMetadata, Scan, Stokes
 from ..solvers.msio import table_engine
 from ..tools import space_available_gb
-from .casa import (IMPORT_FLAG_VERSION, is_complete_table, CasaBackend, CasaCalibrationOps, CasaDataOps, CasaExportOps,
-                   CasaFlagOps)
+from .casa import (CASA_LOCK, IMPORT_FLAG_VERSION, is_complete_table, CasaBackend, CasaCalibrationOps, CasaDataOps,
+                   CasaExportOps, CasaFlagOps)
 
 logger = get_logger()
 
 #: casatools/casatasks are not thread-safe: the CASA fallbacks (a file the native FITS-IDI import does
 #: not cover, a plain-MS request, an MS upgrade) go through this lock, so a parallel multi-epoch
-#: fan-out runs them one project at a time.
-_CASA_LOCK = threading.Lock()
+#: fan-out runs them one project at a time. The same lock as every casatasks call (:data:`.casa.CASA_LOCK`).
+_CASA_LOCK = CASA_LOCK
 #: The native FITS-IDI conversions of a campaign run one project at a time (the downloads before them stay
 #: parallel): each already keeps the whole worker pool busy on the same disks, and the epochs' file indexes,
 #: job lists and subtables held together in the main process got it killed by the kernel (out of memory).
@@ -1229,6 +1229,22 @@ class NativeFlagTasks:
             return result
 
         return guarded
+
+    def clearcal(self, *args, **kwargs):
+        """Run ``clearcal`` natively (:func:`vlbipy.solvers.clearcal.clearcal`) when it resets the whole measurement
+        set, which is every call the pipeline makes; a selection (field, spw, intent) or a measurement set holding a
+        virtual model (which CASA's clearcal removes) goes to CASA.
+
+        The native reset copies each part in a worker process of its own, so the projects of a campaign can reset
+        their data side by side without CASA's table layer, which is not thread-safe.
+        """
+        vis = kwargs.pop("vis", args[0] if args else None)
+        addmodel = bool(kwargs.pop("addmodel", False))
+        selection = {key: value for key, value in kwargs.items() if value not in (None, "", [], False)}
+        from ..solvers.clearcal import clearcal, has_virtual_model
+        if vis is None or selection or not Path(str(vis)).is_dir() or has_virtual_model(vis):
+            return self.__getattr__("clearcal")(vis=vis, addmodel=addmodel, **kwargs)     # CASA, guarded
+        return clearcal(str(vis), addmodel=addmodel)
 
     def flagmanager(self, **kwargs):
         """Run ``flagmanager`` natively (:mod:`vlbipy.solvers.flagmanager` — same files), CASA as fallback."""

@@ -201,9 +201,12 @@ class ImportDataNamespace(Namespace):
             self._backend.data.reset_calibration(
                 self._code, unflag=imp_cfg.get("unflag_existing", True),
                 backup_flags=imp_cfg.get("backup_flags", True))
-        except Exception as exc:  # noqa: BLE001 - a failed reset must not block the run
-            warnings.anomaly(f"{self._code}: could not reset the existing dataset ({exc}); "
-                             "it still carries the previous attempt's flags")
+        except Exception as exc:  # noqa: BLE001 - reported as the import's own failure
+            # Going on would calibrate on the previous attempt's flags and weights: a --scratch run whose result
+            # depends on what ran before is exactly what it exists to prevent, so the project stops here.
+            raise BackendError(f"{self._code}: --scratch could not reset the measurement set to its as-imported "
+                               f"state ({exc}); it still carries the previous run's flags and weights, so this "
+                               "project stops rather than calibrate on them. Run again with --scratch") from exc
 
     def _load_metadata(self):
         """Read the full observation metadata and enrich it before anything else runs.

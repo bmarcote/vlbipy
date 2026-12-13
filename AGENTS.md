@@ -82,6 +82,21 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   highest degree down with the lower ones refitted (plain rounding cost 2.5e-3 in zenith angle), and a warning when no
   8-term fit reaches the tolerance (horizon to zenith: 370%; the 8-88 deg default range: 2%).
 
+## Campaign threads and CASA (2026-12-13)
+
+- The projects of a campaign calibrate in threads of one process (`VLBIObs._calibrate_projects`), and casatasks /
+  casatools are not thread-safe. Every casatasks call now holds `casa.CASA_LOCK` (an RLock; `SerialTasks` wraps
+  `CasaBackend.tasks`, `dask_ms._CASA_LOCK` is the same lock). A `--scratch` campaign ran three `clearcal`s at once and
+  one failed in CASA's table layer (`RegularFile::move error ... table.dat_tmp`, GG087B), and the reset went on with
+  the previous run's flags and weights.
+- The dask-ms reset no longer uses CASA: `NativeFlagTasks.clearcal` runs `solvers/clearcal.clearcal` (worker processes
+  per part) for a whole-MS call; a selection, or an MS holding a virtual model (`has_virtual_model`: CASA's clearcal
+  also clears those records), still goes to CASA. Its MODEL_DATA is CASA's unpolarized 1 Jy point (1 in the parallel
+  hands, 0 in the cross hands: it had written 1 in all four), checked identical to CASA on a GG088 subset.
+  `_reset_weights` (casatools table) holds the lock.
+- A failed `--scratch` reset now stops that project (`BackendError` from `_reset_existing_data`) instead of an
+  anomaly: going on calibrates on the previous attempt's flags and weights, which `--scratch` exists to prevent.
+
 ## Calibration lessons (EB104G, 2026-10-30)
 
 - The scalar bandpass levels the two hands together (`level_hands`): nothing downstream can correct an RCP/LCP

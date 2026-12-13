@@ -171,7 +171,13 @@ def test_casa_tasks_get_a_deferred_calibration_written_before_reading_it(tmp_pat
     assert run("split", datacolumn="corrected") == ["write", "split"]
     assert run("flagmanager", mode="save") == ["flagmanager"]
     assert run("plotms") == ["plotms"] and run("plotms", ydatacolumn="corrected") == ["write", "plotms"]
-    assert run("clearcal") == ["clearcal", "forget"]
+    import vlbipy.solvers.clearcal as native_clearcal
+    monkeypatch.setattr(native_clearcal, "clearcal", lambda vis, addmodel=False: calls.append(f"native:{addmodel}"))
+    assert run("clearcal") == ["native:False"]                         # the whole-MS reset runs natively
+    assert run("clearcal", addmodel=True) == ["native:True"]
+    assert run("clearcal", field="3C286") == ["clearcal", "forget"]     # a selection goes to CASA
+    monkeypatch.setattr(native_clearcal, "has_virtual_model", lambda vis: True)
+    assert run("clearcal") == ["clearcal", "forget"]                    # so does a virtual model CASA must clear
     assert run("applycal") == ["write", "applycal", "external:casa"]
     assert run("tclean", vis=plain) == ["tclean"]                     # no record: nothing deferred there
 
@@ -293,3 +299,37 @@ def test_native_imports_of_a_campaign_run_one_at_a_time(tmp_path, monkeypatch):
     for t in threads:
         t.join()
     assert peak[0] == 1
+
+
+def test_casa_tasks_never_run_in_two_threads_at_once():
+    """casatasks is not thread-safe: the projects of a campaign (threads of one process) take turns calling it,
+    and a wrapper that calls a task again in the same thread does not block."""
+    import threading
+    import time
+
+    from types import SimpleNamespace
+
+    from vlbipy.backends.casa import CASA_LOCK, SerialTasks
+
+    state = {"running": 0, "peak": 0}
+    guard = threading.Lock()
+
+    def slow(**kwargs):
+        with guard:
+            state["running"] += 1
+            state["peak"] = max(state["peak"], state["running"])
+        time.sleep(0.05)
+        with guard:
+            state["running"] -= 1
+        return kwargs.get("vis")
+
+    tasks = SerialTasks(SimpleNamespace(clearcal=slow, casalog="log"))
+    threads = [threading.Thread(target=tasks.clearcal, kwargs={"vis": f"p{i}.ms"}) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert state["peak"] == 1
+    assert tasks.casalog == "log"                                       # not a task: passed through
+    with CASA_LOCK:
+        assert tasks.clearcal(vis="nested.ms") == "nested.ms"           # re-entrant in one thread
