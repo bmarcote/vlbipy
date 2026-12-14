@@ -4129,7 +4129,7 @@ class SelfcalNamespace(Namespace):
         amp_path = report["amplitude"].get("caltable", "")
         amp_to = apply_to
         misfit = report.get("model_misfit")
-        limit = float(cfg.get("transfer_max_misfit", 0.05) or 0.0)
+        limit = float(cfg.get("transfer_max_misfit", 0.10) or 0.0)
         if is_finder and limit > 0 and misfit is not None and misfit > limit and amp_to != src:
             # Station gains solved against a model this far from the data carry its error (a source the longest
             # baselines resolve): they calibrate the finder's own image, and the phase calibrator's session

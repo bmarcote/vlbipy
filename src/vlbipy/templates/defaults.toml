@@ -366,8 +366,9 @@ max_anchor_shift = 0.2       # held stations (e-MERLIN) moving the others' media
 time_amplitude_transfer = false   # also apply a phase calibrator's time curve to its targets/check sources (off:
                                   # solved against its own model it carries some of its structure; on EB104G it
                                   # made the check source worse)
-transfer_max_misfit = 0.05   # a fringe finder whose model misses its self-calibrated data by more than this
-                             # fraction of its amplitude keeps its amplitude corrections (0: always transfer)
+transfer_max_misfit = 0.10   # a fringe finder whose model misses its self-calibrated data by more than this
+                             # fraction of its amplitude keeps its amplitude corrections (0: always transfer); compact
+                             # sources at C band already miss by 7-8% (closure errors the station gains cannot take)
 
 # Antennas on the longest baselines, ignored until the model has converged on the rest of the
 # array; they join for a second selfcal loop against the improved model. Per network.

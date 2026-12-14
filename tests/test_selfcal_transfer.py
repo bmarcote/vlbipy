@@ -301,7 +301,7 @@ def test_a_fringe_finder_amplitude_table_skips_the_finders_solved_before_it(tmp_
     assert chain["selfamp_FF"] == ("amp.G", "") and chain["selfamp_FF2"] == ("amp.G", "FF2,PC,TGT,CHK")
 
 
-@pytest.mark.parametrize("misfit, applied", [(0.02, ""), (0.09, "FF"), (None, "")])
+@pytest.mark.parametrize("misfit, applied", [(0.02, ""), (0.08, ""), (0.12, "FF"), (None, "")])
 def test_a_fringe_finder_whose_model_misses_its_data_keeps_its_amplitudes(tmp_path, monkeypatch, misfit, applied):
     """A model this far from the data (a source the long baselines resolve) gives station gains carrying its
     error: they calibrate the finder only. Without a measure the table transfers as before."""

@@ -109,7 +109,8 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - Fringe finders' amplitude tables (`SelfcalNamespace._apply_to`, `calibrator`): a finder's `selfamp_` goes to every
   field but the finders before it in `obs.sources.fringe_finders` (the solve order), and stays on the finder when
   the session's `model_misfit` (`difmap.model_misfit`: sqrt((chisq - ndata) / sum w|M|^2) after the time-amplitude
-  step) exceeds `[selfcal].transfer_max_misfit` (0.05). Before, every finder's table went everywhere and the calibrators
+  step) exceeds `[selfcal].transfer_max_misfit` (0.10; it was 0.05, but compact C-band
+  finders and the phase calibrator itself miss by 7-8%, so every finder stayed local). Before, every finder's table went everywhere and the calibrators
   split for their sessions took the later tables in place: GG088's 3C286 (resolved by the VLBA, misfit ~9%, station
   corrections HN 1.62, YY 1.54, NL 1.28, BR 0.80) put J1905+1943's final image at 190 mJy against 128 from its own
   session, and J1923+2010's at 60 against 41; the phase calibrator's gains (HN 0.64, YY 0.66, NL 0.79, BR 1.25) undid

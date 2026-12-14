@@ -83,7 +83,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | `[phase_referencing] rates`, `max_separation` | `connect`: phases connected between calibrator scans on the turn the median rates predict; targets and check sources further than `max_separation` (10 deg) are not phase-referenced. Only targets and check sources ever take the phase calibrator's solutions |
 | `[selfcal] check_max_separation`, `max_anchor_shift` | check-source refinement from the nearest check source within 1 deg only; a hold of the e-MERLIN amplitudes refused when it moves the rest of the array by more than 20% |
 | `[selfcal] bayes_per_if`, `bayes_if_sigma` | per-station Bayesian gscale with per-subband shrinkage |
-| `[selfcal] transfer_max_misfit` | a fringe finder whose model misses its data by more than this fraction (0.05) keeps its amplitude table; otherwise it goes to every field but the finders solved before it |
+| `[selfcal] transfer_max_misfit` | a fringe finder whose model misses its data by more than this fraction (0.10) keeps its amplitude table; otherwise it goes to every field but the finders solved before it |
 | `[selfcal] time_amplitude`, `time_amplitude_transfer` | per-scan amplitude self-cal; transfer of the calibrator's curve to targets (off by default) |
 | `[imaging] method`, `max_components` | `modelfit` with one Gaussian by default; CLEAN only on explicit request |
 | `[ai] enabled`, `repair_tsys`, `flag_distribution` | AI mode switches |
