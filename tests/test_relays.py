@@ -193,3 +193,28 @@ def test_no_relay_is_tried_beyond_reach(tmp_path, monkeypatch):
     far = dict(POSITIONS, DD=(0.0, 6.4e6, 4.0e6))                       # 4000 km
     adopted, calls, store, main, relay = _relay_case(tmp_path, monkeypatch, [3.0, 3.1, 3.2, 3.1], positions=far)
     assert not any(c.get("refant") == "DD" for c in calls) and store["FLAG"][..., 8:12].all()
+
+
+def test_the_sbd_relay_tries_only_the_selected_antennas_and_stops_where_there_is_no_data(tmp_path, monkeypatch):
+    """An antenna outside the stage's selection is not tried; one with no data on the scan is tried once, quietly."""
+    from vlbipy.backends.casa import BackendError, CasaCalibrationOps
+    from vlbipy.models import Antenna, ObsMetadata, Scan
+    ops = CasaCalibrationOps.__new__(CasaCalibrationOps)
+    table = tmp_path / "X.sbd"
+    table.mkdir()
+    meta = ObsMetadata.__new__(ObsMetadata)
+    meta.scans = [Scan(scan_number=7, source="CAL", antennas=["AA", "BB", "CC", "DD"])]
+    meta.antennas = {name: Antenna(name=name, position=xyz, observed=True) for name, xyz in POSITIONS.items()}
+    monkeypatch.setattr(ops, "_solved_scans", lambda path: {"AA": {7}, "DD": {7}, "BB": set(), "CC": set()})
+    monkeypatch.setattr(ops, "_stage_window", lambda *args, **kwargs: "")
+    calls = []
+
+    def fake_fringefit(project_code, params, gaintable, *, field="", callib=False):
+        calls.append(params["antenna"])
+        raise BackendError(f"X: fringefit produced no table at {params['caltable']}.new")
+
+    monkeypatch.setattr(ops, "_fringefit", fake_fringefit)
+    done = ops._relay_sbd("X", meta, {"field": "CAL"}, table, [], 7, 0.0, "sbd", max_km=3000.0, candidates=3,
+                          selected=["AA", "CC", "DD"])
+    assert done == []
+    assert calls == ["CC,DD&"]                   # BB is outside the selection; CC has no data: one try, no more

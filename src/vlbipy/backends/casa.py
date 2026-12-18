@@ -76,6 +76,13 @@ RELIABLE_FRINGE_SNR = 20.0
 EMPTY_SELECTION_PATTERNS = ("no solution interval had data", "no data for field", "selects zero rows",
                             "nullselection", "no unflagged data", "no data selected")
 
+
+def _no_data(exc: Exception) -> bool:
+    """A fringe-fit failure that only means the selection held no unflagged data (no table, or an empty
+    selection): a relay can find nothing there, which is not an error worth reporting as one."""
+    text = str(exc).lower()
+    return "produced no table" in text or any(pattern in text for pattern in EMPTY_SELECTION_PATTERNS)
+
 #: Parallel-hand polarization pairs, by correlation basis.
 _PARALLEL_HANDS = {Stokes.RR: "RR", Stokes.LL: "LL", Stokes.XX: "XX", Stokes.YY: "YY"}
 
@@ -3191,20 +3198,25 @@ class CasaCalibrationOps(CalibrationOps):
         first_scan = int(stages[0]["scan"]) if stages else (int(scans[0]) if scans and len(scans) == 1 else None)
         if relay_km and relay_candidates and first_scan is not None:
             self._relay_sbd(project_code, meta, base, table_path, gaintable, first_scan, max_window_sec, suffix,
-                            max_km=float(relay_km), candidates=int(relay_candidates), callib=callib)
+                            max_km=float(relay_km), candidates=int(relay_candidates), callib=callib,
+                            selected=list(stages[0]["antennas"]) if stages and stages[0].get("antennas") else None)
         return CalTable(cal_type=suffix, path=str(table_path), field=field, interp="nearest",
                         snr=self._median_table_snr(table_path))
 
     def _relay_sbd(self, project_code: str, meta: ObsMetadata, base: dict, table_path: Path,
                    gaintable: Optional[list], scan_number: int, max_window_sec: float, suffix: str, *,
-                   max_km: float, candidates: int, callib: bool = False) -> list[str]:
+                   max_km: float, candidates: int, callib: bool = False,
+                   selected: Optional[list[str]] = None) -> list[str]:
         """Solve the instrumental delay of antennas left without one through a nearby solved antenna.
 
         The antennas that observed ``scan_number`` (the SBD scan, or the first stage's) but hold no unflagged
         solution in ``table_path`` are fringe-fitted on that scan against each of the ``candidates`` nearest
         antennas within ``max_km`` that have one, on the baselines among them only; the first relay that solves
         an antenna in some subband is re-based onto the main reference with :meth:`_rebase_and_append` (the relay's
-        own solution is added, exactly as for a later stage of a staged SBD). Returns the antennas solved so.
+        own solution is added, exactly as for a later stage of a staged SBD). ``selected``: the antennas the stage
+        solved for (the instrumental selection); the others have no usable data on the scan and are not tried
+        (RSM07: three e-MERLIN stations outside the selection took six solves that could only find no data).
+        Returns the antennas solved so.
         """
         from ..relays import relay_candidates
         if not table_path.is_dir():
@@ -3214,7 +3226,7 @@ class CasaCalibrationOps(CalibrationOps):
             return []
         solved = self._solved_scans(table_path)
         have = {name for name, scans in solved.items() if scans}
-        missing = sorted(a for a in scan.antennas if a not in have)
+        missing = sorted(a for a in scan.antennas if a not in have and (selected is None or a in selected))
         if not missing or not have:
             return []
         antennas = meta.antennas.values() if isinstance(meta.antennas, dict) else meta.antennas
@@ -3243,6 +3255,10 @@ class CasaCalibrationOps(CalibrationOps):
                         continue
                     added = self._rebase_and_append(table_path, target, meta, relay, [name])
                 except BackendError as exc:
+                    if _no_data(exc):
+                        logger.info("initial_calibration[{}]: {} has no unflagged data on scan {}: nothing to relay",
+                                    suffix, name, scan_number)
+                        break
                     logger.info("initial_calibration[{}]: relay solve of {} through {} failed ({})", suffix, name,
                                 relay, exc)
                     continue
@@ -4093,8 +4109,12 @@ class CasaCalibrationOps(CalibrationOps):
                     try:
                         self._fringefit(project_code, sub, gaintable, field=source, callib=callib)
                     except BackendError as exc:
-                        logger.info("fringefit: relay solve of {} through {} on {} failed ({})",
-                                    ",".join(sorted(members)), relay, source, exc)
+                        if _no_data(exc):
+                            logger.info("fringefit: no unflagged data of {} on {} on the scans {} solved: nothing to "
+                                        "relay through it", ",".join(sorted(members)), source, relay)
+                        else:
+                            logger.info("fringefit: relay solve of {} through {} on {} failed ({})",
+                                        ",".join(sorted(members)), relay, source, exc)
                         continue
                     paths[relay] = path
                     real, _ = self._referenced_solutions(path)
