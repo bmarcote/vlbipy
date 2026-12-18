@@ -130,13 +130,14 @@ amplitude, flux-scale and phase errors a self-cal against it hands on).
   adds: closure phases/amplitudes of R (gain-free), the residual Gaussian in |R| fitted with per-scan antenna gains,
   and the dirty image of R after self-cal.
 - Choosing among candidates (point, 1 Gaussian, up to 5 Gaussians, phase-only hybrid CLEAN, the last two refined by
-  division) by the largest off-peak residual of the R image (beam scaled to the peak removed), over 50 synthetic cases
-  (two noise/gain seeds): mean damage (amplitude rms + flux-scale error) 8.1% against 8.6% for always the Gaussians
-  (the pipeline's choice), 10.2% for always CLEAN, 6.6% for the best candidate; paired against the Gaussians it is
-  better in 27 cases and worse in 12. Self-cal misfit and closure-amplitude chi-squared pick better models as often
-  but lose badly now and then (mean +0.0 / +0.3 points, worst case 23%); closure phases do not predict amplitude
-  damage. The metric rankings change between seeds (off-peak Spearman 0.94 on one, 0.65 on the other): the gain is
-  real but small, and model selection by any of these metrics is no substitute for a model that fits.
+  division) does not beat always taking the Gaussians (the pipeline's choice) reliably. Over 100 synthetic cases
+  (four noise/gain seeds; damage = induced amplitude rms + flux-scale error, 9.6% on average for the Gaussians, 7.6%
+  for the best candidate): picking by the largest off-peak residual of the V/M image (beam scaled to the peak removed)
+  9.2%, better in 47 cases and worse in 35 (sign test p = 0.2), per-seed means -1.5 to +0.9 points; by self-cal
+  misfit, in-sample or held-out closure-amplitude chi-squared within +-0.3 points of the Gaussians. Every metric ranks
+  the candidates with a median Spearman of only 0.62-0.66 against the damage; the off-peak residual has the smallest
+  regret (mean 1.7%, worst 8.7%). The first two seeds (50 cases) had looked better (27 vs 12): check rankings like
+  these on more than one noise realisation.
 - Held-out scans (cross-validated closure amplitudes) guard against overfitting with many scans, but with 2-3 scans
   (leave one out) they prefer a point source: 4C39.25 (3 scans) would get a point that hands on 30% amplitude errors.
 - Real data carry 2-5% non-closing amplitude errors on some baselines (ES116A: UR -5..+5%, short e-MERLIN ones -1..-2%;
@@ -144,10 +145,10 @@ amplitude, flux-scale and phase errors a self-cal against it hands on).
   -0.6 mas on 1013+2449 for every model (CLEAN too; -0.07 on synthetic data of the same structure). A model cannot be
   certified by an absolute point-likeness; only candidates ranked against each other.
 - Correcting a model by the residual Gaussian (convolve, `refine_by_division`, kept only when the closure amplitudes
-  improve) is not reliable: against the model it starts from, better in 12 and worse in 15 of 50 synthetic cases for
-  the Gaussians, 14 / 19 for CLEAN. Its one clear real success: 3C454.3's 2-component fit 2.3 mas too compact
-  (closure-amplitude chi-squared 577 -> 61, held out 704 -> 243) - amplitude self-cal against a too compact model
-  makes the data agree with it; closures do not.
+  improve) makes things worse more often than better: 20 better / 38 worse of 100 for the Gaussians, 21 / 41 for
+  CLEAN. Its one clear real success: 3C454.3's 2-component fit 2.3 mas too compact (closure-amplitude chi-squared
+  577 -> 61, held out 704 -> 243) - amplitude self-cal against a too compact model makes the data agree with it;
+  closures do not.
 - Failures the gain-free tests catch: 4C39.25's 5-Gaussian fit put 0.21 Jy at 86 mas (3 scans): its closure phases fit
   worse than a point (chi-squared 170 vs 23). 3C286 at 18 cm: phase-only hybrid mapping CLEANs 10.6 of ~12.8 Jy; the
   missing flux goes into the gains (synthetic: flux scale x1.14-1.20).

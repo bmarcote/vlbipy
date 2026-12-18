@@ -84,11 +84,12 @@ unity (the model misses flux). Self-calibration is second-order: amplitudes shou
   the same solve, so how point-like V/M looks after self-cal, read as a chi-squared, is the misfit above. What the
   division adds is gain-free: closure phases and amplitudes of V/M (a model whose closure phases fit worse than a
   point has a spurious component; amplitude self-cal against a too compact model makes the data agree with it, the
-  closure amplitudes do not), and the image of V/M after self-cal, where missing structure stays coherent while noise
-  and non-closing errors spread (its largest off-peak residual ranked candidate models best, by a small margin).
-  Real data carry 2-5% non-closing amplitude errors on some baselines: compare candidates, never certify one by its
-  absolute closure chi-squared. Correcting a model by the residual Gaussian of |V/M| helps as often as it hurts.
-  Held-out scans guard against overfitting only with many scans: with two or three they prefer a point source.
+  closure amplitudes do not), and the image of V/M after self-cal, where missing structure stays coherent. Use them
+  to catch gross failures; as a way to choose between reasonable models (Gaussians, CLEAN) none of these criteria
+  did reliably better than keeping the Gaussian fit, on simulations with known structure. Real data carry 2-5%
+  non-closing amplitude errors on some baselines: never certify a model by its absolute closure chi-squared.
+  Correcting a model by the residual Gaussian of |V/M| hurts more often than it helps. Held-out scans guard against
+  overfitting only with many scans: with two or three they prefer a point source.
 - **Per-station level with per-subband shrinkage:** solve one level per station and let each subband deviate around it
   with a prior (e.g. sigma ~ 0.1, a Bayesian gscale). Weak stations' per-subband noise collapses onto the station level,
   while real subband steps (5-15% left by a scalar bandpass a weak calibrator could not solve) are still corrected.
