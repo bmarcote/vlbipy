@@ -117,6 +117,46 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   it for the target. Measured on run19 splits after per-scan amplitude self-cal: compact finders and phase
   calibrators 0-2.5%, GG088 3C286 8.6%, GG087B J1925_FF 16%, J1925+211 41%.
 
+## Judging calibrator models by model division (branch model-division-check, 2026-12-18)
+
+`modeldiv.py` (metrics), `modelstudy.py` (candidates, cross-validation, synthetic truth); `python -m vlbipy.modelstudy
+SPLIT.ms --out DIR`. Tested on ES116A (1013+2449, 4C39.25), ES123A (3C286, 3C454.3, J1832-2039): real splits plus 25
+synthetic cases per seed (each split's coverage, weights and noise with a known structure: its own CLEAN or Gaussian
+model, gains, random or static non-closing errors), where the damage a model does is known (`induced_errors`: the
+amplitude, flux-scale and phase errors a self-cal against it hands on).
+
+- Self-cal of V against M and point-source self-cal of R = V/M (weights w|M|^2) are the same solve: same gains, same
+  chi-squared. "How point-like V/M is after self-cal", read as a chi-squared, is `model_misfit` again. What division
+  adds: closure phases/amplitudes of R (gain-free), the residual Gaussian in |R| fitted with per-scan antenna gains,
+  and the dirty image of R after self-cal.
+- Choosing among candidates (point, 1 Gaussian, up to 5 Gaussians, phase-only hybrid CLEAN, the last two refined by
+  division) by the largest off-peak residual of the R image (beam scaled to the peak removed), over 50 synthetic cases
+  (two noise/gain seeds): mean damage (amplitude rms + flux-scale error) 8.1% against 8.6% for always the Gaussians
+  (the pipeline's choice), 10.2% for always CLEAN, 6.6% for the best candidate; paired against the Gaussians it is
+  better in 27 cases and worse in 12. Self-cal misfit and closure-amplitude chi-squared pick better models as often
+  but lose badly now and then (mean +0.0 / +0.3 points, worst case 23%); closure phases do not predict amplitude
+  damage. The metric rankings change between seeds (off-peak Spearman 0.94 on one, 0.65 on the other): the gain is
+  real but small, and model selection by any of these metrics is no substitute for a model that fits.
+- Held-out scans (cross-validated closure amplitudes) guard against overfitting with many scans, but with 2-3 scans
+  (leave one out) they prefer a point source: 4C39.25 (3 scans) would get a point that hands on 30% amplitude errors.
+- Real data carry 2-5% non-closing amplitude errors on some baselines (ES116A: UR -5..+5%, short e-MERLIN ones -1..-2%;
+  ME 0.3-0.5%). Closure chi-squared of the best model stays 5-25 at calibrator SNR, and the residual Gaussian reads
+  -0.6 mas on 1013+2449 for every model (CLEAN too; -0.07 on synthetic data of the same structure). A model cannot be
+  certified by an absolute point-likeness; only candidates ranked against each other.
+- Correcting a model by the residual Gaussian (convolve, `refine_by_division`, kept only when the closure amplitudes
+  improve) is not reliable: against the model it starts from, better in 12 and worse in 15 of 50 synthetic cases for
+  the Gaussians, 14 / 19 for CLEAN. Its one clear real success: 3C454.3's 2-component fit 2.3 mas too compact
+  (closure-amplitude chi-squared 577 -> 61, held out 704 -> 243) - amplitude self-cal against a too compact model
+  makes the data agree with it; closures do not.
+- Failures the gain-free tests catch: 4C39.25's 5-Gaussian fit put 0.21 Jy at 86 mas (3 scans): its closure phases fit
+  worse than a point (chi-squared 170 vs 23). 3C286 at 18 cm: phase-only hybrid mapping CLEANs 10.6 of ~12.8 Jy; the
+  missing flux goes into the gains (synthetic: flux scale x1.14-1.20).
+- Per-sample amplitudes cut at an SNR read noise as structure (Rice bias + selection: -0.6 mas); `residual_size` fits
+  debiased powers per window. Synthetic data need realistic residual phases (~30 deg per scan): uniform random phases
+  left the first map incoherent and self-cal settled 180 mas off. Align models before comparing them to a truth
+  (several cross-correlation peaks: sparse coverage has sidelobes within a few per cent).
+- Weak sources (~10-20 mJy, J1029B) give no closure statistics: the tests need SNR >~ 3-5 per scan on most baselines.
+
 ## Calibration lessons (EB104G, 2026-10-30)
 
 - The scalar bandpass levels the two hands together (`level_hands`): nothing downstream can correct an RCP/LCP
