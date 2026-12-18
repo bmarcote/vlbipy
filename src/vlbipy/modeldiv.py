@@ -392,8 +392,8 @@ def residual_size(data: Visibilities, *, gains: bool = True, solint: Optional[fl
     structure). ``a, b, c`` may be negative: a model more extended than the source.
 
     Returns ``theta2_mas2`` (equivalent circular FWHM squared, signed: ``4 ln2 (a + b) / (2 pi^2)``),
-    ``theta_mas`` (its signed root), ``axes_mas`` (major, minor of the ellipse, signed), ``flux_ratio`` (``A``) and
-    the reduced chi-squared of the fit.
+    ``theta_mas`` (its signed root), ``axes_mas`` (major, minor of the ellipse, signed), ``flux_ratio`` (``A``), the
+    reduced chi-squared of the fit and ``quad`` (``[[a, c], [c, b]]``, wavelength^2).
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import lsqr
@@ -444,7 +444,8 @@ def residual_size(data: Visibilities, *, gains: bool = True, solint: Optional[fl
     axes = np.sign(eig) * np.sqrt(FOUR_LN2 * np.abs(eig)) / np.pi * MAS
     return {"n": nsamp, "flux_ratio": float(np.exp(lnA)), "theta2_mas2": float(theta2),
             "theta_mas": float(np.sign(theta2) * np.sqrt(abs(theta2))), "axes_mas": [float(axes[1]), float(axes[0])],
-            "chi2_reduced": chi2 / max(nsamp - nfixed - ngain, 1), "gains": bool(gains)}
+            "chi2_reduced": chi2 / max(nsamp - nfixed - ngain, 1), "gains": bool(gains),
+            "quad": [[float(a), float(c)], [float(c), float(b)]]}
 
 
 def ratio_image(data: Visibilities, *, cell_mas: float, npix: int = 64) -> tuple[np.ndarray, np.ndarray]:
