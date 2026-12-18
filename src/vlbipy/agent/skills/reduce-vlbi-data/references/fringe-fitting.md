@@ -58,9 +58,19 @@ hundred km is one example, it depends on frequency, scattering and the source).
   behave alike.
 - **Intrinsic structure:** each source behaves differently; another calibrator may be fine.
 
-**What to do:** re-solve the nearby undetected antennas as a **sub-array** among themselves (referenced to one of
-them) instead of losing them; flag the baselines between sub-arrays in the per-source data (they have no phase
-connection). A uv taper cannot help: the long baselines have no phase solutions at all. A source that is resolved for
+**What to do first: relay through a nearby sensitive station.** An antenna that finds nothing on its baselines to
+the reference can still be detected strongly on its short baseline to a solved, sensitive neighbour (a large dish
+or a phased array within ~1000-3000 km). Solve it with that neighbour as the reference, on the baselines among them
+only, check the solutions are coherent (delays continuous from scan to scan, not noise), and add the neighbour's own
+solution to bring it onto the main reference: (X - ref) = (X - R) + (R - ref) for the phase, delay, rate and
+dispersive delay alike, the phase moved by R's rate when the two solutions are not at the same time. Example: a
+26-m dish solved on 3 of 27 scans of a scatter-broadened calibrator against the main reference was solved on all
+27, at S/N in the thousands, through a phased array 800 km away. The antenna's long baselines still carry no signal
+of that calibrator; its short baselines and the target data are calibrated.
+
+**Then:** re-solve the nearby undetected antennas that no neighbour detects as a **sub-array** among themselves
+(referenced to one of them) instead of losing them; flag the baselines between sub-arrays in the per-source data
+(they have no phase connection). A uv taper cannot help: the long baselines have no phase solutions at all. A source that is resolved for
 the long baselines limits what the target image can achieve on them.
 
 ## Transfer to the targets (S13)
