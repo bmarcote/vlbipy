@@ -166,9 +166,13 @@ def convolve_model(model: list[dict], quad: np.ndarray) -> list[dict]:
 
 
 def refine_by_division(split_ms: str, model: list[dict], *, keep_scans: Optional[set[int]] = None,
-                       log=print) -> tuple[list[dict], list[dict]]:
+                       guarded: bool = True, log=print) -> tuple[list[dict], list[dict]]:
     """Convolve ``model`` with the residual Gaussian of ``V/M`` until it is below :data:`REFINE_STOP` of the
-    resolution (or :data:`REFINE_MAX_ITER` times). Returns the refined model and the history of residual sizes."""
+    resolution (or :data:`REFINE_MAX_ITER` times). With ``guarded`` (default) a step is kept only when it lowers the
+    closure-amplitude chi-squared of ``V/M`` on the same data: the residual Gaussian also takes up non-closing
+    errors and structure no Gaussian describes, and following it blindly made models worse (1013+2449, 3C454.3's
+    CLEAN model) where it fixed a modelfit that amplitude self-cal had kept too compact (3C454.3: 577 -> 61).
+    Returns the refined model and the history (residual size and closure-amplitude chi-squared per step)."""
     obs = load(split_ms)
     if keep_scans is not None:
         flag_scans(obs, keep_scans)
@@ -176,15 +180,21 @@ def refine_by_division(split_ms: str, model: list[dict], *, keep_scans: Optional
     res = resolution_mas(data)
     history = []
     current = [dict(c) for c in model]
-    for _ in range(REFINE_MAX_ITER):
+    for _ in range(REFINE_MAX_ITER + 1):
         set_model(obs, current)
-        mvis = Visibilities.from_difmapy(obs, model=True).vis
-        size = residual_size(divide(data, mvis))
-        history.append({k: v for k, v in size.items() if k != "quad"})
-        if not np.isfinite(size.get("theta2_mas2", np.nan)) or \
+        ratio = divide(data, Visibilities.from_difmapy(obs, model=True).vis)
+        size = residual_size(ratio)
+        chi2 = closure_amplitude_stats(ratio).get("chi2_reduced", float("nan"))
+        step = {**{k: v for k, v in size.items() if k != "quad"}, "ca_chi2_reduced": chi2}
+        if guarded and history and not chi2 < history[-1]["ca_chi2_reduced"]:
+            history.append({**step, "rejected": True})
+            current = previous
+            break
+        history.append(step)
+        if len(history) > REFINE_MAX_ITER or not np.isfinite(size.get("theta2_mas2", np.nan)) or \
                 max(abs(a) for a in size["axes_mas"]) < REFINE_STOP * res:
             break
-        current = convolve_model(current, size["quad"])
+        previous, current = current, convolve_model(current, size["quad"])
     return current, history
 
 
