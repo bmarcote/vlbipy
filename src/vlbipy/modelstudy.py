@@ -300,7 +300,7 @@ def predict(model: list[dict], u: np.ndarray, v: np.ndarray) -> np.ndarray:
 
 def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, amp_scan: float = 0.10,
                amp_if: float = 0.03, phase_scan_deg: float = 30.0, phase_step_deg: float = 3.0,
-               nonclosing: float = 0.0,
+               nonclosing: float = 0.0, nonclosing_static: float = 0.0,
                noise: Optional[float] = None, gains: bool = True) -> dict:
     """Copy ``split_ms`` to ``out_ms`` with ``DATA`` = ``truth`` x antenna gains (+ non-closing errors) + noise.
 
@@ -309,7 +309,9 @@ def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, 
     ~180 mas) and walks by ``phase_step_deg`` per integration (smooth, so time differences still measure the
     noise), an amplitude per antenna and scan
     (lognormal ``amp_scan``) and per antenna and spw (``amp_if``), the same in both hands. ``nonclosing``: a complex
-    factor ``1 + eps`` per baseline, scan and spw (``eps`` of that rms) - the errors no antenna gain describes.
+    factor ``1 + eps`` per baseline, scan and spw (``eps`` of that rms) - the errors no antenna gain describes;
+    ``nonclosing_static``: the same per baseline and spw, constant over the observation (real splits show
+    persistent per-baseline offsets of 2-5 %).
     Noise per part ``s / sqrt(WEIGHT_SPECTRUM)``, ``s`` chosen so that difmapy's :func:`noise_scale` of the copy
     equals the real split's (or ``noise`` when given). Cross hands carry noise only. Returns what was done.
     """
@@ -362,6 +364,11 @@ def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, 
         ukey, inv = np.unique(bkey, return_inverse=True)
         eps = nonclosing / np.sqrt(2) * (rng.standard_normal(ukey.size) + 1j * rng.standard_normal(ukey.size))
         signal = signal * (1.0 + eps[inv])[:, None]
+    if nonclosing_static > 0:
+        bkey = spw * nant * nant + a1 * nant + a2
+        ukey, inv = np.unique(bkey, return_inverse=True)
+        eps = nonclosing_static / np.sqrt(2) * (rng.standard_normal(ukey.size) + 1j * rng.standard_normal(ukey.size))
+        signal = signal * (1.0 + eps[inv])[:, None]
     unit = (rng.standard_normal((nrow, nchan, ncorr)) + 1j * rng.standard_normal((nrow, nchan, ncorr)))
     unit /= np.sqrt(np.where(weight > 0, weight, 1.0))
 
@@ -380,13 +387,18 @@ def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, 
     write(float(noise), True)
     return {"split": str(split_ms), "seed": seed, "amp_scan": amp_scan, "amp_if": amp_if,
             "phase_scan_deg": phase_scan_deg, "phase_step_deg": phase_step_deg, "nonclosing": nonclosing,
+            "nonclosing_static": nonclosing_static,
             "noise": float(noise), "truth": truth}
 
 
-def model_shift(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities, *, npix: int = 1024) -> tuple:
-    """The shift ``(dx, dy)`` [mas] that best aligns ``model`` with ``truth``: the peak of the cross-correlation
-    image ``Re sum w T M* exp(-2 pi i (u x + v y))`` (an FFT of the gridded products at a quarter of the resolution,
-    then a direct sum on a fine grid around its peak). ``M exp(2 pi i (u dx + v dy))`` is the aligned model."""
+def model_shift(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities, *, npix: int = 1024,
+                peaks: int = 1) -> list[tuple[float, float]]:
+    """Shifts ``(dx, dy)`` [mas] that align ``model`` with ``truth``: the highest ``peaks`` local maxima of the
+    cross-correlation image ``Re sum w T M* exp(-2 pi i (u x + v y))`` (an FFT of the gridded products at a quarter
+    of the resolution, each refined by a direct sum on a fine grid around it), best first.
+    ``M exp(2 pi i (u dx + v dy))`` is the aligned model. The dirty beam of a few scans has sidelobes within a few
+    per cent of its peak, so the highest maximum is not always the right one (3C454.3: 4.5 mas off in y)."""
+    from scipy.ndimage import maximum_filter
     ok = data.weight > 0
     u, v = data.u[ok], data.v[ok]
     prod = data.weight[ok] * truth_vis[ok] * np.conj(model_vis[ok])
@@ -397,19 +409,24 @@ def model_shift(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities
     grid = np.zeros((npix, npix), dtype=np.complex128)
     np.add.at(grid, (ku, kv), np.concatenate([prod, np.conj(prod)]))
     image = np.fft.fft2(grid).real
-    nx, ny = np.unravel_index(int(np.argmax(image)), image.shape)
-    x0 = (nx if nx < npix // 2 else nx - npix) * cell
-    y0 = (ny if ny < npix // 2 else ny - npix) * cell
-    for step in (cell / 5.0, cell / 50.0):
-        offsets = np.arange(-6, 7) * step
-        best = -np.inf
-        for dx in offsets:
-            for dy in offsets:
-                value = float(np.sum(prod * np.exp(-2j * np.pi * (u * (x0 + dx) + v * (y0 + dy)) / MAS)).real)
-                if value > best:
-                    best, bx, by = value, x0 + dx, y0 + dy
-        x0, y0 = bx, by
-    return float(x0), float(y0)
+    local = (image == maximum_filter(image, size=5, mode="wrap")) & (image > 0)
+    order = np.argsort(image[local])[::-1][:max(int(peaks), 1)]
+    found = []
+    for nx, ny in np.argwhere(local)[order]:
+        x0 = (nx if nx < npix // 2 else nx - npix) * cell
+        y0 = (ny if ny < npix // 2 else ny - npix) * cell
+        for step in (cell / 5.0, cell / 50.0):
+            offsets = np.arange(-6, 7) * step
+            best = -np.inf
+            for dx in offsets:
+                for dy in offsets:
+                    value = float(np.sum(prod * np.exp(-2j * np.pi * (u * (x0 + dx) + v * (y0 + dy)) / MAS)).real)
+                    if value > best:
+                        best, bx, by = value, x0 + dx, y0 + dy
+            x0, y0 = bx, by
+        found.append((float(x0), float(y0), best))
+    found.sort(key=lambda f: -f[2])
+    return [(x, y) for x, y, _ in found]
 
 
 def induced_errors(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities) -> dict:
@@ -418,26 +435,33 @@ def induced_errors(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilit
     ``h_a h_b*`` it applies, which a target would receive. Returns the flux-scale error (``exp`` of the weighted
     mean of ``ln|h_a h_b|``), the rms of ``ln|h_a h_b|`` about it (~fractional amplitude error per baseline) and the
     rms baseline phase error (deg), after aligning the model on the truth (:func:`model_shift`, reported as
-    ``shift_mas``: a position error, which self-cal cannot see and moves the fields that take the phases)."""
+    ``shift_mas``: a position error, which self-cal cannot see and moves the fields that take the phases): of the
+    five best cross-correlation peaks, the alignment with the smallest phase error."""
     from .modeldiv import point_selfcal
-    dx, dy = model_shift(truth_vis, model_vis, data)
-    model_vis = model_vis * np.exp(2j * np.pi * (data.u * dx + data.v * dy) / MAS)
     truth = Visibilities(**{**data.__dict__, "vis": truth_vis})
-    ratio = divide(truth, model_vis)
-    calibrated, _ = point_selfcal(ratio)
-    ok = (ratio.weight > 0) & (np.abs(calibrated.vis) > 0)
-    applied = ratio.vis[ok] / calibrated.vis[ok]
-    w = data.weight[ok] * np.abs(truth_vis[ok]) ** 2
-    ln = np.log(np.abs(applied))
-    mean = float(np.average(ln, weights=w))
-    phase = np.angle(applied)
-    return {"flux_scale": float(np.exp(mean)), "amp_rms": float(np.sqrt(np.average((ln - mean) ** 2, weights=w))),
-            "phase_rms_deg": float(np.degrees(np.sqrt(np.average(phase ** 2, weights=w)))),
-            "shift_mas": [dx, dy]}
+    best = None
+    for dx, dy in model_shift(truth_vis, model_vis, data, peaks=5):
+        aligned = model_vis * np.exp(2j * np.pi * (data.u * dx + data.v * dy) / MAS)
+        ratio = divide(truth, aligned)
+        calibrated, _ = point_selfcal(ratio)
+        ok = (ratio.weight > 0) & (np.abs(calibrated.vis) > 0)
+        applied = ratio.vis[ok] / calibrated.vis[ok]
+        w = data.weight[ok] * np.abs(truth_vis[ok]) ** 2
+        ln = np.log(np.abs(applied))
+        mean = float(np.average(ln, weights=w))
+        phase = np.angle(applied)
+        result = {"flux_scale": float(np.exp(mean)),
+                  "amp_rms": float(np.sqrt(np.average((ln - mean) ** 2, weights=w))),
+                  "phase_rms_deg": float(np.degrees(np.sqrt(np.average(phase ** 2, weights=w)))),
+                  "shift_mas": [dx, dy]}
+        if best is None or result["phase_rms_deg"] < best["phase_rms_deg"]:
+            best = result
+    return best
 
 
 def truth_study(split_ms: str, truth: list[dict], workdir: str, *, label: str, seed: int = 1,
-                nonclosing: float = 0.0, clean: bool = True, cross_validate: bool = True, log=print) -> dict:
+                nonclosing: float = 0.0, nonclosing_static: float = 0.0, clean: bool = True,
+                cross_validate: bool = True, log=print) -> dict:
     """:func:`study` on a synthetic copy of ``split_ms`` holding ``truth``, plus each model's induced errors and
     the truth's own scores (the floor every metric reaches with the right model)."""
     import shutil
@@ -453,7 +477,8 @@ def truth_study(split_ms: str, truth: list[dict], workdir: str, *, label: str, s
     shutil.rmtree(check_ms)
     if not predict_check < 1e-3:
         raise RuntimeError(f"synthetic DATA and difmapy's model disagree ({predict_check:.3g}): convention error")
-    sim = synthesize(split_ms, out_ms, truth, seed=seed, nonclosing=nonclosing)
+    sim = synthesize(split_ms, out_ms, truth, seed=seed, nonclosing=nonclosing,
+                     nonclosing_static=nonclosing_static)
     report = study(out_ms, clean=clean, cross_validate=cross_validate, log=log, extra_models={"truth": truth})
     obs = load(out_ms)
     data = Visibilities.from_difmapy(obs)
