@@ -113,7 +113,7 @@ def _nearest_rows(times: np.ndarray, rows: np.ndarray, time: float, intervals: n
 
 
 def compose(main: dict, relay: dict, antenna_id: int, relay_id: int, scans: set[int],
-            f_ref_hz: dict[int, float]) -> tuple[dict, int]:
+            f_ref_hz: dict[int, float], *, replace_ratio: float = 0.0) -> tuple[dict, int, int]:
     """Put the relayed solutions of ``antenna_id`` on the main reference; returns the updated ``main`` columns.
 
     ``main`` and ``relay`` are the columns of two Fringe Jones tables (numpy arrays, casatools layout):
@@ -121,14 +121,19 @@ def compose(main: dict, relay: dict, antenna_id: int, relay_id: int, scans: set[
     PARAMERR, SNR, FLAG`` of shape ``(npol * npar, 1, nrow)``. ``relay`` was solved with ``relay_id`` as the
     reference antenna. For every unflagged relay row of the antenna on ``scans``, the main table's row of
     ``relay_id`` in the same scan, field and subband (nearest in time) is added to it parameter by parameter, and
-    the result fills the cells of the antenna's main row that are still flagged; nothing solved directly is
-    overwritten. The relayed phase is first moved to the main row's time with its own rate (``f_ref_hz`` per
-    subband). ``ANTENNA2`` becomes the main row's reference, ``SNR`` stays the relay fringe's.
+    the result fills the cells of the antenna's main row that are still flagged. A cell solved directly is kept,
+    unless ``replace_ratio`` > 0 and the relay fringe's SNR is at least ``replace_ratio`` times the direct one: a
+    marginal direct solution on a calibrator the long baselines resolve is a noise peak (ES123A model pass: HH's
+    "solutions" from EF at SNR 5-20 with delays of -27 ns, against SNR ~10,000 and 0.0 ns steps through ME), and
+    it would decorrelate the very baseline the relay detects. The relayed phase is first moved to the main row's
+    time with its own rate (``f_ref_hz`` per subband). ``ANTENNA2`` becomes the main row's reference, ``SNR``
+    stays the relay fringe's.
 
     Returns
     -------
-    (dict, int)
-        The new ``FPARAM, PARAMERR, SNR, FLAG, ANTENNA2`` columns of ``main`` and the number of rows filled.
+    (dict, int, int)
+        The new ``FPARAM, PARAMERR, SNR, FLAG, ANTENNA2`` columns of ``main``, the number of rows whose flagged
+        cells were filled and the number of rows whose weaker direct cells were replaced.
     """
     npol = 2 if main["FPARAM"].shape[0] in (6, 8) else 1
     npar = main["FPARAM"].shape[0] // npol
@@ -140,7 +145,7 @@ def compose(main: dict, relay: dict, antenna_id: int, relay_id: int, scans: set[
         group.setdefault(tuple(int(v) for v in key), []).append(index)
     group = {key: np.asarray(rows) for key, rows in group.items()}
     relay_flag = np.asarray(relay["FLAG"], dtype=bool)
-    filled = 0
+    filled = replaced = 0
     wanted = {int(s) for s in scans}
     for row in np.flatnonzero(np.asarray(relay["ANTENNA1"]) == antenna_id):
         scan, field, spw = (int(relay[key][row]) for key in ("SCAN_NUMBER", "FIELD_ID", "SPECTRAL_WINDOW_ID"))
@@ -164,7 +169,13 @@ def compose(main: dict, relay: dict, antenna_id: int, relay_id: int, scans: set[
         params += np.asarray(main["FPARAM"][..., ref_row], dtype=np.float64)
         params[0::npar] = (params[0::npar] + np.pi) % (2 * np.pi) - np.pi
         flag = relay_flag[..., row] | np.asarray(main["FLAG"][..., ref_row], dtype=bool)
-        fill = out["FLAG"][..., target] & ~flag
+        empty = out["FLAG"][..., target] & ~flag
+        weaker = np.zeros_like(empty)
+        if replace_ratio > 0:
+            direct_snr = np.asarray(out["SNR"][..., target], dtype=np.float64)
+            relay_snr = np.asarray(relay["SNR"][..., row], dtype=np.float64)
+            weaker = ~out["FLAG"][..., target] & ~flag & (relay_snr >= replace_ratio * direct_snr)
+        fill = empty | weaker
         if not fill.any():
             continue
         error = np.hypot(np.asarray(relay["PARAMERR"][..., row], dtype=np.float64),
@@ -174,5 +185,8 @@ def compose(main: dict, relay: dict, antenna_id: int, relay_id: int, scans: set[
         out["SNR"][..., target][fill] = np.asarray(relay["SNR"][..., row])[fill]
         out["FLAG"][..., target][fill] = False
         out["ANTENNA2"][target] = main["ANTENNA2"][ref_row]
-        filled += 1
-    return out, filled
+        if weaker.any():
+            replaced += 1
+        else:
+            filled += 1
+    return out, filled, replaced

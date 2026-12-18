@@ -66,7 +66,10 @@ solution to bring it onto the main reference: (X - ref) = (X - R) + (R - ref) fo
 dispersive delay alike, the phase moved by R's rate when the two solutions are not at the same time. Example: a
 26-m dish solved on 3 of 27 scans of a scatter-broadened calibrator against the main reference was solved on all
 27, at S/N in the thousands, through a phased array 800 km away. The antenna's long baselines still carry no signal
-of that calibrator; its short baselines and the target data are calibrated.
+of that calibrator; its short baselines and the target data are calibrated. Prefer the relay also over *marginal*
+direct solutions (S/N ~5-20 when the relay gives thousands): on a resolved calibrator they are noise peaks that can
+pass a delay-continuity test, and they decorrelate the very short baseline the relay detects. Check that baseline
+after applying the fringe solutions: its vector-averaged amplitude should stay close to the scalar one.
 
 **Then:** re-solve the nearby undetected antennas that no neighbour detects as a **sub-array** among themselves
 (referenced to one of them) instead of losing them; flag the baselines between sub-arrays in the per-source data

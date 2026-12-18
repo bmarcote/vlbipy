@@ -71,6 +71,14 @@ NATIVE_FRINGEFIT_KEYS = ("prior_scans", "prior_delay_window_ns", "prior_rate_win
 #: flagging those too left the bandpass and the second SBD with no data).
 RELIABLE_FRINGE_SNR = 20.0
 
+#: A relayed solution replaces an antenna's direct one where the relay fringe is at least this many times stronger.
+#: An antenna solved only marginally from the main reference on a calibrator the long baselines resolve has noise
+#: peaks for solutions, coherent enough to pass the delay-step test: in ES123A's model pass the fit against the
+#: source model "solved" HH from EF on 15 of 27 J1832-2039 scans at SNR >= 3 (delays to -27 ns, steps 3.2 ns), was
+#: adopted, and decorrelated the HH-ME baseline it was never tested on (vector/scalar 0.98 -> 0.08), while ME saw HH
+#: at SNR ~10,000 with 0.0 ns steps. A real direct detection is not this far below the relay.
+RELAY_REPLACE_SNR_RATIO = 5.0
+
 #: Lower-case fragments of the fringe-fit errors (native solver and CASA task) that mean the selection held no
 #: usable data: the solve is then retried on another scan instead of failing the step.
 EMPTY_SELECTION_PATTERNS = ("no solution interval had data", "no data for field", "selects zero rows",
@@ -3795,10 +3803,12 @@ class CasaCalibrationOps(CalibrationOps):
         antennas. Fewer than three solutions on a source cannot show a delay
         step, which is no evidence of noise: they are kept.
 
-        An antenna still unsolved on a source is then fringe-fitted against a
-        nearby antenna the main solve did detect (``relay_km``,
-        :meth:`_solve_relays`); detected, it takes that relay's solutions added
-        to its own and stays on the main reference. The antennas still unsolved
+        An antenna still unsolved on a source, or solved there only by the
+        lower-SNR re-solve, is then fringe-fitted against a nearby antenna the
+        main solve did detect (``relay_km``, :meth:`_solve_relays`); detected,
+        it takes that relay's solutions added to its own where it has none and
+        in place of direct ones the relay fringe beats
+        :data:`RELAY_REPLACE_SNR_RATIO` times, and stays on the main reference. The antennas still unsolved
         after that are grouped by distance
         (``subarray_km``) and each group is fringe-fitted on its own baselines
         with a reference antenna among them (:meth:`_solve_subarrays`); the
@@ -3905,14 +3915,16 @@ class CasaCalibrationOps(CalibrationOps):
                                 "fringe finders)", kept, ", ".join(sorted(lost)), RELIABLE_FRINGE_SNR)
             recovered: set[tuple[str, str]] = set()
             if relay_km > 0 and relay_candidates > 0:
+                # The pairs just adopted from the lower-SNR re-solve go too: their solutions are the marginal
+                # ones a much stronger relay replaces (RELAY_REPLACE_SNR_RATIO).
                 pending: dict[str, set[str]] = {}
                 for name, source in weak:
-                    if (name, source) not in adopted_pairs:
-                        pending.setdefault(source, set()).add(name)
+                    pending.setdefault(source, set()).add(name)
                 recovered |= self._solve_relays(project_code, params, gaintable, meta, pending, observed,
                                                 callib=callib, keep_fraction=keep_fraction,
                                                 max_delay_step=max_delay_step, max_km=relay_km,
-                                                candidates=relay_candidates, peaks=peaks)
+                                                candidates=relay_candidates, peaks=peaks,
+                                                replace_ratio=RELAY_REPLACE_SNR_RATIO)
             if subarray_km > 0:
                 unsolved = {}
                 for name, source in weak:
@@ -4043,8 +4055,9 @@ class CasaCalibrationOps(CalibrationOps):
     def _solve_relays(self, project_code: str, params: dict, gaintable: Optional[list], meta: ObsMetadata,
                       unsolved: dict[str, set[str]], observed: dict[tuple[str, str], set[int]], *,
                       callib: bool, keep_fraction: float, max_delay_step: float, max_km: float,
-                      candidates: int = 3, peaks: Optional[dict[str, set[int]]] = None) -> set[tuple[str, str]]:
-        """Fringe-fit each antenna the main reference does not detect against a nearby antenna it does.
+                      candidates: int = 3, peaks: Optional[dict[str, set[int]]] = None,
+                      replace_ratio: float = 0.0) -> set[tuple[str, str]]:
+        """Fringe-fit each antenna the main reference does not detect (or barely does) against a nearby antenna it does.
 
         A calibrator resolved on the longest baselines gives no fringe from a distant reference to some station,
         while a sensitive station near it still detects the source (ES123A, J1832-2039 at 18 cm: HH not seen from
@@ -4055,7 +4068,8 @@ class CasaCalibrationOps(CalibrationOps):
         source's scans; an antenna counts as detected through it as in the retry - solved on ``keep_fraction`` of
         the scans it observed, delays consistent within ``max_delay_step``. Of the relays that detect it the one
         solving most scans (then the higher median SNR) is kept, and the relay's own main solution is added to its
-        solutions (:func:`vlbipy.relays.compose`): they then fill its flagged rows on the main reference. Antennas
+        solutions (:func:`vlbipy.relays.compose`): they then fill its flagged rows on the main reference, and replace
+        its direct solutions where the relay fringe is ``replace_ratio`` times stronger (0: never). Antennas
         without any data on the source (no fringe peak at all in the main solve, ``peaks``) are not tried.
 
         Returns
@@ -4136,21 +4150,23 @@ class CasaCalibrationOps(CalibrationOps):
                     count, snr, relay, got, distance = max(options, key=lambda item: (item[0], item[1]))
                     main_cols = self._read_fringe_columns(table_path)
                     relay_cols = self._read_fringe_columns(paths[relay])
-                    updated, filled = compose(main_cols, relay_cols, names.index(name), names.index(relay), got,
-                                              self._table_reference_frequencies(table_path))
-                    if not filled:
+                    updated, filled, replaced = compose(main_cols, relay_cols, names.index(name), names.index(relay),
+                                                        got, self._table_reference_frequencies(table_path),
+                                                        replace_ratio=replace_ratio)
+                    if not filled and not replaced:
                         continue
                     self._write_fringe_columns(table_path, updated)
                     recovered.add((name, source))
                     recorded.setdefault(source, {})[name] = relay
-                    logger.info("fringefit: {} is not seen on the baselines to {} on {}, but {} ({:.0f} km away) "
-                                "detects it at median SNR {:.1f} on {} of {} scan(s): {} solution row(s) relayed "
-                                "through {} onto the main reference", name, main_ref, source, relay, distance, snr,
-                                count, len(observed.get((name, source), ())), filled, relay)
-                    warnings.warn(f"{project_code}: {name} does not see {source} on its baselines to {main_ref}, but "
-                                  f"{relay} ({distance:.0f} km away) detects it (median SNR {snr:.0f}, {count}/"
-                                  f"{len(observed.get((name, source), ()))} scans): {name} is solved through {relay}"
-                                  , key=(project_code, "fringe-relay", source, name))
+                    logger.info("fringefit: {} is seen weakly or not at all on the baselines to {} on {}, but {} "
+                                "({:.0f} km away) detects it at median SNR {:.1f} on {} of {} scan(s): {} unsolved "
+                                "row(s) filled and {} weaker direct solution(s) replaced through {} on the main "
+                                "reference", name, main_ref, source, relay, distance, snr, count,
+                                len(observed.get((name, source), ())), filled, replaced, relay)
+                    warnings.warn(f"{project_code}: {name} sees {source} weakly or not at all on its baselines to "
+                                  f"{main_ref}, but {relay} ({distance:.0f} km away) detects it (median SNR {snr:.0f}, "
+                                  f"{count}/{len(observed.get((name, source), ()))} scans): {name} is solved through "
+                                  f"{relay}", key=(project_code, "fringe-relay", source, name))
             finally:
                 for path in paths.values():
                     if path.exists():

@@ -63,7 +63,7 @@ def test_compose_adds_the_relay_solution_term_by_term_and_keeps_direct_solutions
     # Relay table (reference 1): antenna 2 against 1 on both scans, 30 s later than the main interval on scan 1.
     rel = np.array([3.0, -1.0, 2e-13, 0.1] * 2)[:, None].repeat(2, axis=1)
     relay = _columns([2, 2], [1, 2], 1, rel, [False, False], time=[600.0 + 30.0, 1200.0])
-    out, filled = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9})
+    out, filled, _ = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9})
     assert filled == 1                                                       # scan 2 was solved directly
     params = out["FPARAM"][:, 0, 4]
     shift = 2 * np.pi * 1.6e9 * (-30.0) * 2e-13                              # back to the main interval's time
@@ -75,7 +75,7 @@ def test_compose_adds_the_relay_solution_term_by_term_and_keeps_direct_solutions
     assert np.allclose(out["FPARAM"][:, 0, 5], 9.0)                          # the direct solution is untouched
     # A relay flagged in the main table on a scan leaves the antenna flagged there.
     main["FLAG"][..., 2] = True
-    out, filled = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9})
+    out, filled, _ = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9})
     assert filled == 0 and out["FLAG"][..., 4].all()
 
 
@@ -115,7 +115,7 @@ def test_relay_composition_equals_the_direct_solution_on_simulated_data(sim, tmp
     main_cols, relay_cols, direct_cols = read(main), read(relay), read(direct)
     a3 = main_cols["ANTENNA1"] == 3
     assert main_cols["FLAG"][..., a3].all()                                  # not seen from A0
-    out, filled = compose(main_cols, relay_cols, 3, 4, {1, 2}, {0: 1.6e9, 1: 1.7e9})
+    out, filled, _ = compose(main_cols, relay_cols, 3, 4, {1, 2}, {0: 1.6e9, 1: 1.7e9})
     assert filled == int(a3.sum())                                           # every scan and subband
     for row in np.flatnonzero(a3):
         match = np.flatnonzero((direct_cols["ANTENNA1"] == 3)
@@ -128,8 +128,29 @@ def test_relay_composition_equals_the_direct_solution_on_simulated_data(sim, tmp
         assert out["ANTENNA2"][row] == 0
 
 
-def _relay_case(tmp_path, monkeypatch, cc_delays, positions=POSITIONS):
-    """AA (reference) and BB, DD detect CAL; CC is seen by nobody from AA but by DD, 800 km away."""
+def test_a_much_stronger_relay_replaces_a_marginal_direct_solution_but_not_a_real_one():
+    fpar = np.zeros((8, 6))
+    main = _columns([0, 0, 1, 1, 2, 2], [1, 2, 1, 2, 1, 2], 0, fpar, False)
+    main["FPARAM"][[1, 5], 0, 4] = -27.0                                    # antenna 2, scan 1: a noise peak at SNR 6
+    main["SNR"][..., 4] = 6.0
+    main["SNR"][..., 5] = 400.0                                              # scan 2: a real detection
+    relay = _columns([2, 2], [1, 2], 1, np.zeros((8, 2)), [False, False])
+    relay["FPARAM"][[1, 5], 0, :] = 0.3
+    relay["SNR"][:] = 1000.0
+    out, filled, replaced = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9})
+    assert (filled, replaced) == (0, 0) and np.allclose(out["FPARAM"][[1, 5], 0, 4], -27.0)
+    out, filled, replaced = compose(main, relay, 2, 1, {1, 2}, {0: 1.6e9}, replace_ratio=5.0)
+    assert (filled, replaced) == (0, 1)
+    assert np.allclose(out["FPARAM"][[1, 5], 0, 4], 0.3) and np.allclose(out["SNR"][..., 4], 1000.0)
+    assert np.allclose(out["FPARAM"][[1, 5], 0, 5], 0.0) and np.allclose(out["SNR"][..., 5], 400.0)
+
+
+def _relay_case(tmp_path, monkeypatch, cc_delays, positions=POSITIONS, retry_cc=None, relay_snr=9.0):
+    """AA (reference) and BB, DD detect CAL; CC is seen by nobody from AA but by DD, 800 km away.
+
+    ``retry_cc``: CC's delays on scans 1-3 in the SNR-3 re-solve (SNR 4), else that re-solve finds nothing;
+    ``relay_snr``: the SNR of the relay fringes (the main solutions have 9).
+    """
     from vlbipy.backends.casa import CasaCalibrationOps
     from vlbipy.models import Antenna, ObsMetadata, Scan
     ops = CasaCalibrationOps.__new__(CasaCalibrationOps)
@@ -152,7 +173,13 @@ def _relay_case(tmp_path, monkeypatch, cc_delays, positions=POSITIONS):
         calls.append(dict(params))
         if params["caltable"] == str(retry):                            # the SNR-3 retry finds nothing more
             retry.mkdir()
-            _FakeCalTables.stores[str(retry)] = _fringe_store(antennas, scans * 4, [0] * 16)
+            if retry_cc is None:
+                _FakeCalTables.stores[str(retry)] = _fringe_store(antennas, scans * 4, [0] * 16)
+                return
+            found = _fringe_store(antennas, scans * 4, [0] * 8 + [1, 1, 1, 0] + [0] * 4, fparam=0.1,
+                                  delays=[0.0] * 8 + list(retry_cc) + [0.0] * 5)
+            found["SNR"] = np.where(found["FLAG"], 0.0, 4.0)
+            _FakeCalTables.stores[str(retry)] = found
             return
         assert params["caltable"] == str(relay)
         relay.mkdir()
@@ -160,6 +187,7 @@ def _relay_case(tmp_path, monkeypatch, cc_delays, positions=POSITIONS):
                             delays=[0.0] * 8 + list(cc_delays) + [0.0] * 4)
         rel["ANTENNA2"] = np.full(16, 3)                                # referenced to DD
         rel["FPARAM"][:, 0, 12:] = 0.0
+        rel["SNR"] = np.where(rel["FLAG"], 0.0, relay_snr)
         _FakeCalTables.stores[str(relay)] = rel
 
     monkeypatch.setattr(ops, "_fringefit", fake_fringefit)
@@ -181,6 +209,26 @@ def test_an_antenna_the_reference_does_not_see_is_solved_through_a_nearby_one(tm
     assert list(store["ANTENNA2"][cc]) == [0] * 4                       # on the main reference
     assert read_relays(main) == {"CAL": {"CC": "DD"}} and not relay.exists()
     assert not any(str(c.get("caltable", "")).endswith(".subarray") for c in calls)
+
+
+def test_a_strong_relay_replaces_the_noise_peaks_the_lower_snr_retry_adopted(tmp_path, monkeypatch):
+    """The SNR-3 re-solve finds CC on 3 of 4 scans with delays coherent enough to adopt (-27 ns, steps 0.5): noise
+    peaks on a resolved calibrator. DD sees CC at SNR 500: its relayed solutions replace them and fill scan 4."""
+    adopted, calls, store, main, relay = _relay_case(tmp_path, monkeypatch, [3.0, 3.1, 3.2, 3.1],
+                                                     retry_cc=[-27.0, -26.5, -27.2], relay_snr=500.0)
+    assert "CC" in adopted and calls[-1]["refant"] == "DD" and calls[-1]["antenna"] == "CC,DD&"
+    cc = slice(8, 12)
+    assert not store["FLAG"][..., cc].any()
+    assert np.allclose(store["FPARAM"][[1, 5], 0, cc], [[8.0, 8.2, 8.4, 8.2]] * 2)   # CC-DD + DD-AA, no -27 ns left
+    assert np.allclose(store["SNR"][..., cc], 500.0) and read_relays(main) == {"CAL": {"CC": "DD"}}
+
+
+def test_a_relay_no_stronger_than_the_adopted_solutions_leaves_them(tmp_path, monkeypatch):
+    adopted, calls, store, main, relay = _relay_case(tmp_path, monkeypatch, [3.0, 3.1, 3.2, 3.1],
+                                                     retry_cc=[2.0, 2.5, 2.2], relay_snr=9.0)
+    assert "CC" in adopted
+    assert np.allclose(store["FPARAM"][[1, 5], 0, 8:11], [[2.0, 2.5, 2.2]] * 2)    # the direct ones stay
+    assert np.allclose(store["FPARAM"][[1, 5], 0, 11], 8.2)                      # scan 4 filled through DD
 
 
 def test_a_relay_that_finds_only_noise_is_not_adopted(tmp_path, monkeypatch):
