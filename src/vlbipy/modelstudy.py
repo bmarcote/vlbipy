@@ -15,10 +15,14 @@ the models the pipeline can make with difmapy, plus one refined by division:
 Every model is then judged on the data it was built from (closure phases and amplitudes of ``V/M``, residual
 size, point-likeness after a point-source self-cal of ``V/M``) and, as the benchmark of reliability, out of sample:
 built on the even scans and judged on the odd ones, and the other way round (2-fold cross-validation of the
-gain-free closure statistics). A model that is right fits data it has not seen; one that only absorbed noise or
-calibration errors does not. The question the study answers is whether the in-sample division metrics rank the
-models the way the held-out data do - better than the self-cal residual (``point.excess``, which by the identity
-of :mod:`vlbipy.modeldiv` is the self-cal chi-squared against ``M``) does.
+gain-free closure statistics; leave one scan out with two or three scans). A model that is right fits data it has
+not seen; one that only absorbed noise or calibration errors does not. The question the study answers is whether
+the in-sample division metrics rank the models the way the held-out data do - better than the self-cal residual
+(``point.excess``, which by the identity of :mod:`vlbipy.modeldiv` is the self-cal chi-squared against ``M``) does.
+
+:func:`truth_study` repeats it on a synthetic copy of a split that holds a known structure (:func:`synthesize`),
+where each model's real damage is known: the gain errors it imprints on the fields that take its calibration
+(:func:`induced_errors`).
 
 Writes ``<out>/<split stem>.modelstudy.json`` and a summary table on stdout.
 """
@@ -222,7 +226,8 @@ def score_held_out(split_ms: str, models: dict[str, list[dict]], scans: set[int]
     return out
 
 
-def study(split_ms: str, *, clean: bool = True, cross_validate: bool = True, log=print) -> dict:
+def study(split_ms: str, *, clean: bool = True, cross_validate: bool = True, log=print,
+          extra_models: Optional[dict] = None) -> dict:
     t0 = time.time()
     split_ms = str(split_ms)
     log(f"== {Path(split_ms).name}")
@@ -237,20 +242,214 @@ def study(split_ms: str, *, clean: bool = True, cross_validate: bool = True, log
         refined, history = refine_by_division(split_ms, models[name], log=log)
         models[f"{name}+div"] = refined
         report.setdefault("refinement", {})[name] = history
+    models.update(extra_models or {})
     report["models"] = models
     report["in_sample"] = score_in_sample(split_ms, models)
     log(f"   in-sample done ({time.time() - t0:.0f} s)")
-    if cross_validate and len(scans) >= 4:
-        folds = [set(scans[0::2]), set(scans[1::2])]
+    if cross_validate and len(scans) >= 2:
+        # Two folds of alternate scans; with three scans or fewer, leave one scan out.
+        nfold = 2 if len(scans) >= 4 else len(scans)
+        tests = [set(scans[i::nfold]) for i in range(nfold)]
         report["cross_validation"] = []
-        for train, test in ((folds[0], folds[1]), (folds[1], folds[0])):
+        for test in tests:
+            train = set(scans) - test
             trained = build_candidates(split_ms, keep_scans=train, clean=clean, log=log)
             for name in [n for n in ("gaussN", "clean") if n in trained]:
                 trained[f"{name}+div"], _ = refine_by_division(split_ms, trained[name], keep_scans=train, log=log)
+            trained.update(extra_models or {})
             report["cross_validation"].append({"train": sorted(train), "test": sorted(test),
                                                "scores": score_held_out(split_ms, trained, test, noise)})
         log(f"   cross-validation done ({time.time() - t0:.0f} s)")
     report["seconds"] = time.time() - t0
+    return report
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Synthetic truth: a known structure on a real split's coverage, weights, flags and noise
+# ---------------------------------------------------------------------------------------------------------------
+C_LIGHT = 299792458.0
+
+
+def predict(model: list[dict], u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Visibilities of difmap components at ``u, v`` [wavelengths], difmap's convention
+    ``V = sum F exp(+2 pi i (u x + v y))`` (x east, y north, mas) times the Gaussian envelope."""
+    out = np.zeros(np.broadcast(u, v).shape, dtype=np.complex128)
+    for c in model:
+        x, y = float(c.get("x", 0.0)) / MAS, float(c.get("y", 0.0)) / MAS
+        term = float(c["flux"]) * np.exp(2j * np.pi * (u * x + v * y))
+        major = float(c.get("major", 0.0)) / MAS
+        if c.get("type", "delta") == "gauss" and major > 0:
+            phi = math.radians(float(c.get("phi", 0.0)))
+            along = u * math.sin(phi) + v * math.cos(phi)
+            across = u * math.cos(phi) - v * math.sin(phi)
+            minor = major * float(c.get("ratio", 1.0))
+            term = term * np.exp(-np.pi ** 2 / (4.0 * math.log(2.0)) * ((major * along) ** 2 + (minor * across) ** 2))
+        out += term
+    return out
+
+
+def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, amp_scan: float = 0.10,
+               amp_if: float = 0.03, phase_scan_deg: float = 30.0, phase_step_deg: float = 3.0,
+               nonclosing: float = 0.0,
+               noise: Optional[float] = None, gains: bool = True) -> dict:
+    """Copy ``split_ms`` to ``out_ms`` with ``DATA`` = ``truth`` x antenna gains (+ non-closing errors) + noise.
+
+    The gains: a phase per antenna that starts at an offset of ``phase_scan_deg`` rms in each scan (residuals of
+    a fringe fit: uniform random phases leave the first map incoherent and self-cal settles on a source shifted by
+    ~180 mas) and walks by ``phase_step_deg`` per integration (smooth, so time differences still measure the
+    noise), an amplitude per antenna and scan
+    (lognormal ``amp_scan``) and per antenna and spw (``amp_if``), the same in both hands. ``nonclosing``: a complex
+    factor ``1 + eps`` per baseline, scan and spw (``eps`` of that rms) - the errors no antenna gain describes.
+    Noise per part ``s / sqrt(WEIGHT_SPECTRUM)``, ``s`` chosen so that difmapy's :func:`noise_scale` of the copy
+    equals the real split's (or ``noise`` when given). Cross hands carry noise only. Returns what was done.
+    """
+    import shutil
+    from casacore.tables import table
+    rng = np.random.default_rng(seed)
+    out_ms = str(out_ms)
+    if Path(out_ms).exists():
+        shutil.rmtree(out_ms)
+    shutil.copytree(split_ms, out_ms)
+    with table(out_ms, readonly=False, ack=False) as t:
+        uvw = t.getcol("UVW")
+        a1, a2 = t.getcol("ANTENNA1"), t.getcol("ANTENNA2")
+        time_, scan, ddid = t.getcol("TIME"), t.getcol("SCAN_NUMBER"), t.getcol("DATA_DESC_ID")
+        shape = t.getcell("DATA", 0).shape
+        weight = t.getcol("WEIGHT_SPECTRUM") if "WEIGHT_SPECTRUM" in t.colnames() else \
+            np.repeat(t.getcol("WEIGHT")[:, None, :], shape[0], axis=1)
+    with table(out_ms + "/DATA_DESCRIPTION", ack=False) as t:
+        spw_of = t.getcol("SPECTRAL_WINDOW_ID")
+    with table(out_ms + "/SPECTRAL_WINDOW", ack=False) as t:
+        freqs = t.getcol("CHAN_FREQ")
+    with table(out_ms + "/POLARIZATION", ack=False) as t:
+        corr = t.getcol("CORR_TYPE")[0]
+    parallel = np.isin(corr, [5, 8, 9, 12])                      # RR LL XX YY
+    spw = spw_of[ddid]
+    nrow, nchan, ncorr = len(a1), shape[0], shape[1]
+    nant = int(max(a1.max(), a2.max())) + 1
+    lam = C_LIGHT / freqs[spw]                                   # (nrow, nchan)
+    u, v = uvw[:, 0:1] / lam, uvw[:, 1:2] / lam
+    truth_vis = predict(truth, u, v)                             # (nrow, nchan)
+    # Gains.
+    times = np.unique(time_)
+    tindex = np.searchsorted(times, time_)
+    scans = np.unique(scan)
+    sindex = np.searchsorted(scans, scan)
+    phase = np.zeros((times.size, nant))
+    step = np.radians(phase_step_deg) * rng.standard_normal((times.size, nant))
+    scan_of_time = scan[np.unique(time_, return_index=True)[1]]
+    for sc in scans:
+        idx = np.flatnonzero(scan_of_time == sc)
+        phase[idx] = np.radians(phase_scan_deg) * rng.standard_normal(nant) + np.cumsum(step[idx], axis=0)
+    amp_s = np.exp(amp_scan * rng.standard_normal((scans.size, nant)))
+    nspw = freqs.shape[0]
+    amp_i = np.exp(amp_if * rng.standard_normal((nspw, nant)))
+    g1 = amp_s[sindex, a1] * amp_i[spw, a1] * np.exp(1j * phase[tindex, a1])
+    g2 = amp_s[sindex, a2] * amp_i[spw, a2] * np.exp(1j * phase[tindex, a2])
+    signal = truth_vis * (g1 * np.conj(g2))[:, None] if gains else truth_vis
+    if nonclosing > 0:
+        bkey = (sindex * nspw + spw) * nant * nant + a1 * nant + a2
+        ukey, inv = np.unique(bkey, return_inverse=True)
+        eps = nonclosing / np.sqrt(2) * (rng.standard_normal(ukey.size) + 1j * rng.standard_normal(ukey.size))
+        signal = signal * (1.0 + eps[inv])[:, None]
+    unit = (rng.standard_normal((nrow, nchan, ncorr)) + 1j * rng.standard_normal((nrow, nchan, ncorr)))
+    unit /= np.sqrt(np.where(weight > 0, weight, 1.0))
+
+    def write(scale_noise: float, with_signal: bool) -> None:
+        data = unit * scale_noise
+        if with_signal:
+            data[:, :, parallel] += signal[:, :, None]
+        with table(out_ms, readonly=False, ack=False) as t:
+            t.putcol("DATA", data.astype(np.complex64))
+
+    if noise is None:
+        write(1.0, False)
+        sim_scale = noise_scale(Visibilities.from_difmapy(load(out_ms)))
+        real_scale = noise_scale(Visibilities.from_difmapy(load(split_ms)))
+        noise = real_scale / sim_scale
+    write(float(noise), True)
+    return {"split": str(split_ms), "seed": seed, "amp_scan": amp_scan, "amp_if": amp_if,
+            "phase_scan_deg": phase_scan_deg, "phase_step_deg": phase_step_deg, "nonclosing": nonclosing, "noise": float(noise), "truth": truth}
+
+
+def model_shift(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities, *, npix: int = 1024) -> tuple:
+    """The shift ``(dx, dy)`` [mas] that best aligns ``model`` with ``truth``: the peak of the cross-correlation
+    image ``Re sum w T M* exp(-2 pi i (u x + v y))`` (an FFT of the gridded products at a quarter of the resolution,
+    then a direct sum on a fine grid around its peak). ``M exp(2 pi i (u dx + v dy))`` is the aligned model."""
+    ok = data.weight > 0
+    u, v = data.u[ok], data.v[ok]
+    prod = data.weight[ok] * truth_vis[ok] * np.conj(model_vis[ok])
+    cell = resolution_mas(data) / 4.0
+    du = 1.0 / (npix * cell / MAS)
+    ku = np.rint(np.concatenate([u, -u]) / du).astype(np.int64) % npix
+    kv = np.rint(np.concatenate([v, -v]) / du).astype(np.int64) % npix
+    grid = np.zeros((npix, npix), dtype=np.complex128)
+    np.add.at(grid, (ku, kv), np.concatenate([prod, np.conj(prod)]))
+    image = np.fft.fft2(grid).real
+    nx, ny = np.unravel_index(int(np.argmax(image)), image.shape)
+    x0 = (nx if nx < npix // 2 else nx - npix) * cell
+    y0 = (ny if ny < npix // 2 else ny - npix) * cell
+    for step in (cell / 5.0, cell / 50.0):
+        offsets = np.arange(-6, 7) * step
+        best = -np.inf
+        for dx in offsets:
+            for dy in offsets:
+                value = float(np.sum(prod * np.exp(-2j * np.pi * (u * (x0 + dx) + v * (y0 + dy)) / MAS)).real)
+                if value > best:
+                    best, bx, by = value, x0 + dx, y0 + dy
+        x0, y0 = bx, by
+    return float(x0), float(y0)
+
+
+def induced_errors(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities) -> dict:
+    """The calibration error a model imprints: self-calibrate the noise-free truth against ``model`` (point-source
+    self-cal of ``T/M``: phases per integration, amplitudes per scan, the data's weights) and read the baseline gains
+    ``h_a h_b*`` it applies, which a target would receive. Returns the flux-scale error (``exp`` of the weighted
+    mean of ``ln|h_a h_b|``), the rms of ``ln|h_a h_b|`` about it (~fractional amplitude error per baseline) and the
+    rms baseline phase error (deg), after aligning the model on the truth (:func:`model_shift`, reported as
+    ``shift_mas``: a position error, which self-cal cannot see and moves the fields that take the phases)."""
+    from .modeldiv import point_selfcal
+    dx, dy = model_shift(truth_vis, model_vis, data)
+    model_vis = model_vis * np.exp(2j * np.pi * (data.u * dx + data.v * dy) / MAS)
+    truth = Visibilities(**{**data.__dict__, "vis": truth_vis})
+    ratio = divide(truth, model_vis)
+    calibrated, _ = point_selfcal(ratio)
+    ok = (ratio.weight > 0) & (np.abs(calibrated.vis) > 0)
+    applied = ratio.vis[ok] / calibrated.vis[ok]
+    w = data.weight[ok] * np.abs(truth_vis[ok]) ** 2
+    ln = np.log(np.abs(applied))
+    mean = float(np.average(ln, weights=w))
+    phase = np.angle(applied)
+    return {"flux_scale": float(np.exp(mean)), "amp_rms": float(np.sqrt(np.average((ln - mean) ** 2, weights=w))),
+            "phase_rms_deg": float(np.degrees(np.sqrt(np.average(phase ** 2, weights=w)))),
+            "shift_mas": [dx, dy]}
+
+
+def truth_study(split_ms: str, truth: list[dict], workdir: str, *, label: str, seed: int = 1,
+                nonclosing: float = 0.0, clean: bool = True, cross_validate: bool = True, log=print) -> dict:
+    """:func:`study` on a synthetic copy of ``split_ms`` holding ``truth``, plus each model's induced errors and
+    the truth's own scores (the floor every metric reaches with the right model)."""
+    import shutil
+    out_ms = str(Path(workdir) / f"{Path(split_ms).stem}.{label}.ms")
+    # The predictor writing DATA and difmapy's model must agree (sign and units of x, y, major, phi).
+    check_ms = out_ms.replace(".ms", ".check.ms")
+    synthesize(split_ms, check_ms, truth, noise=0.0, gains=False)
+    obs = load(check_ms)
+    written = Visibilities.from_difmapy(obs)
+    expected = model_visibilities(obs, truth)
+    ok = written.weight > 0
+    predict_check = float(np.median(np.abs(written.vis[ok] - expected[ok])) / np.median(np.abs(expected[ok])))
+    shutil.rmtree(check_ms)
+    if not predict_check < 1e-3:
+        raise RuntimeError(f"synthetic DATA and difmapy's model disagree ({predict_check:.3g}): convention error")
+    sim = synthesize(split_ms, out_ms, truth, seed=seed, nonclosing=nonclosing)
+    report = study(out_ms, clean=clean, cross_validate=cross_validate, log=log, extra_models={"truth": truth})
+    obs = load(out_ms)
+    data = Visibilities.from_difmapy(obs)
+    truth_vis = model_visibilities(obs, truth)
+    report["synthetic"] = {**sim, "predict_check": predict_check}
+    report["induced"] = {name: induced_errors(truth_vis, model_visibilities(obs, model), data)
+                         for name, model in report["models"].items()}
     return report
 
 

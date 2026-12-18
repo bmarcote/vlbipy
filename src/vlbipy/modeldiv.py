@@ -384,12 +384,18 @@ def residual_size(data: Visibilities, *, gains: bool = True, solint: Optional[fl
                   min_snr: float = 5.0) -> dict:
     """The elliptical Gaussian left in ``|R|``: ``|R_ab| = A |g_a| |g_b| exp(-(a u^2 + b v^2 + 2 c u v))``.
 
+    The amplitudes are debiased powers ``<|R|^2> - 2 sigma^2`` averaged per baseline, IF and ``solint`` (default:
+    a scan; the same windows as the gains), kept at SNR > ``min_snr`` of that average. Per-sample amplitudes cut at
+    an SNR read the noise as structure: low-SNR long baselines keep their upward fluctuations, and ``E|V| > |V|``,
+    so the long baselines look brighter than the model (a negative size of ~0.6 mas on a 0.5 Jy calibrator, for
+    every model including a 443-component CLEAN one).
+
     ``ln |R|`` is linear in the log antenna gains, ``ln A`` and the quadratic form, so this is one weighted linear
-    least-squares solve (samples at SNR > ``min_snr``, weights ``(|R| / sigma)^2``) - with ``gains`` (default), one
-    log-gain per antenna, IF and ``solint`` (default: per scan), held to a zero mean per group, which makes it the
-    fit of the closure amplitudes: amplitude gain errors neither bias it nor absorb it (an amplitude self-cal
-    against a point would take part of a size error into the gains, a fit without gains takes their errors as
-    structure). ``a, b, c`` may be negative: a model more extended than the source.
+    least-squares solve (weights ``(|R| / sigma)^2`` of the averages) - with ``gains`` (default), one log-gain per
+    antenna, IF and window, which makes it the fit of the closure amplitudes: amplitude gain errors neither bias it
+    nor absorb it (an amplitude self-cal against a point would take part of a size error into the gains, a fit
+    without gains takes their errors as structure). ``a, b, c`` may be negative: a model more extended than the
+    source.
 
     Returns ``theta2_mas2`` (equivalent circular FWHM squared, signed: ``4 ln2 (a + b) / (2 pi^2)``),
     ``theta_mas`` (its signed root), ``axes_mas`` (major, minor of the ellipse, signed), ``flux_ratio`` (``A``), the
@@ -397,31 +403,45 @@ def residual_size(data: Visibilities, *, gains: bool = True, solint: Optional[fl
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import lsqr
-    amplitude = np.abs(data.vis)
-    sigma = np.sqrt(np.where(data.weight > 0, 1.0 / np.where(data.weight > 0, data.weight, 1.0), np.inf))
-    ok = (data.weight > 0) & (amplitude > min_snr * sigma)
+    window = solution_groups(data, solint)
+    good = data.weight > 0
+    rows, ifs = np.nonzero(good)
+    a1, a2 = data.ant1[rows], data.ant2[rows]
+    key = ((window[rows].astype(np.int64) * data.nif + ifs) * data.nant + np.minimum(a1, a2)) * data.nant + \
+        np.maximum(a1, a2)
+    unique, inverse = np.unique(key, return_inverse=True)
+    count = np.bincount(inverse).astype(float)
+    power = np.bincount(inverse, np.abs(data.vis[rows, ifs]) ** 2) / count
+    var = np.bincount(inverse, 1.0 / data.weight[rows, ifs]) / count ** 2        # per part, of the mean
+    power -= 2.0 * var * count                                                    # <|R|^2> - 2 <sigma^2>
+    u2 = np.bincount(inverse, data.u[rows, ifs] ** 2) / count
+    v2 = np.bincount(inverse, data.v[rows, ifs] ** 2) / count
+    uv = np.bincount(inverse, data.u[rows, ifs] * data.v[rows, ifs]) / count
+    amplitude = np.sqrt(np.clip(power, 0.0, None))
+    sigma = np.sqrt(var)
+    ok = amplitude > min_snr * sigma
     nsamp = int(ok.sum())
     if nsamp < 5:
         return {"n": nsamp, "theta2_mas2": float("nan"), "theta_mas": float("nan")}
-    rows, ifs = np.nonzero(ok)
     y = np.log(amplitude[ok])
     w = (amplitude[ok] / sigma[ok]) ** 2
-    u, v = data.u[ok], data.v[ok]
+    uu, vv_, uvp = u2[ok], v2[ok], uv[ok]
+    k = unique[ok]
+    ant2_, rest = k % data.nant, k // data.nant
+    ant1_, group_if = rest % data.nant, rest // data.nant
     # Scale the quadratic unknowns to order one for the solver. With gains, the log gains carry the overall level
     # (sum over the two antennas of a sample), so there is no ln A column.
-    qscale = float(np.max(u * u + v * v))
-    columns = ([] if gains else [np.ones(nsamp)]) + [-u * u / qscale, -v * v / qscale, -2.0 * u * v / qscale]
+    qscale = float(np.max(uu + vv_))
+    columns = ([] if gains else [np.ones(nsamp)]) + [-uu / qscale, -vv_ / qscale, -2.0 * uvp / qscale]
     nfixed = len(columns)
     rr = [np.repeat(np.arange(nsamp), nfixed)]
     cc = [np.tile(np.arange(nfixed), nsamp)]
     vv = [np.stack(columns, axis=1).reshape(-1)]
     ngain = 0
     if gains:
-        group = solution_groups(data, solint)[rows]
-        key = (group * data.nif + ifs) * data.nant
-        index1, index2 = key + data.ant1[rows], key + data.ant2[rows]
-        unique, inverse = np.unique(np.concatenate([index1, index2]), return_inverse=True)
-        ngain = unique.size
+        index1, index2 = group_if * data.nant + ant1_, group_if * data.nant + ant2_
+        gain_ids, inverse = np.unique(np.concatenate([index1, index2]), return_inverse=True)
+        ngain = gain_ids.size
         rr += [np.arange(nsamp), np.arange(nsamp)]
         cc += [nfixed + inverse[:nsamp], nfixed + inverse[nsamp:]]
         vv += [np.ones(nsamp), np.ones(nsamp)]

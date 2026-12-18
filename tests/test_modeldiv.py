@@ -160,3 +160,12 @@ def test_convolving_a_model_with_the_residual_gaussian_gives_the_source_size():
     # Deconvolution stops at a delta.
     shrunk = convolve_model(model, -np.asarray(size["quad"]) * 10)
     assert shrunk[0]["type"] == "delta"
+
+
+def test_model_shift_finds_the_offset_between_model_and_truth():
+    from vlbipy.modelstudy import model_shift
+    truth = [(1.0, 0.0, 0.0, 0.5), (0.4, 3.0, -2.0, 1.0)]
+    data, _, _ = simulate(truth, sigma=0.01)
+    moved = [(f, x - 7.3, y + 12.1, s) for f, x, y, s in truth]
+    dx, dy = model_shift(model_of(data, truth), model_of(data, moved), data)
+    assert dx == pytest.approx(7.3, abs=0.05) and dy == pytest.approx(-12.1, abs=0.05)
