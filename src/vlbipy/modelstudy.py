@@ -369,7 +369,8 @@ def synthesize(split_ms: str, out_ms: str, truth: list[dict], *, seed: int = 1, 
         noise = real_scale / sim_scale
     write(float(noise), True)
     return {"split": str(split_ms), "seed": seed, "amp_scan": amp_scan, "amp_if": amp_if,
-            "phase_scan_deg": phase_scan_deg, "phase_step_deg": phase_step_deg, "nonclosing": nonclosing, "noise": float(noise), "truth": truth}
+            "phase_scan_deg": phase_scan_deg, "phase_step_deg": phase_step_deg, "nonclosing": nonclosing,
+            "noise": float(noise), "truth": truth}
 
 
 def model_shift(truth_vis: np.ndarray, model_vis: np.ndarray, data: Visibilities, *, npix: int = 1024) -> tuple:
