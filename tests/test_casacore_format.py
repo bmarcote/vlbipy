@@ -5,6 +5,8 @@ tables are cross-checked against them (they are the reference implementation of 
 """
 from __future__ import annotations
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -392,6 +394,13 @@ def test_the_table_tool_edits_rows_of_small_tables_natively(tmp_path, monkeypatc
     assert tb.nrows() == 2 and list(tb.getcol("NAME")) == ["w", "y"]
     assert np.array_equal(tb.getcol("GAIN").T, gain[[0, 2]])
     tb.putcol("NAME", np.array(["EFFELSBERG", "y"]))
+    antennas = compat.table()
+    antennas.open(str(tmp_path / "a.tab" / "ANTENNA"), nomodify=False)
+    copied = antennas.copy(str(tmp_path / "ANTENNA.copy"), deep=True, valuecopy=True)
+    assert list(copied.getcol("NAME")) == ["EF"]
+    copied.close()
+    antennas.close()
+    shutil.rmtree(tmp_path / "ANTENNA.copy")
     tb.copyrows(str(tmp_path / "b.tab"))
     tb.addrows(1)
     assert tb.nrows() == 3 and list(tb.getcol("NAME")) == ["EFFELSBERG", "y", ""]
@@ -427,3 +436,44 @@ def test_a_write_the_native_engine_cannot_do_goes_to_casacore(tmp_path, monkeypa
     with msio.open_table(tmp_path / "t.tab") as table:
         assert table.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
         assert table.getcol("SCAN").tolist() == [99, 11, 12, 13, 14, 15]
+
+
+@pytest.mark.parametrize("maker", ["native", "casa"])
+def test_arrays_outside_the_buckets_are_written_in_place(tmp_path, maker):
+    """FPARAM, SNR and FLAG of a calibration table: rewritten by the AI Tsys repair, the flaggers, ..."""
+    casatools = pytest.importorskip("casatools")
+    rng = np.random.default_rng(2)
+    nrow, path = 300, tmp_path / "t.tab"
+    fparam, flag = rng.random((nrow, 4, 2)).astype(np.float32), rng.random((nrow, 4, 2)) > 0.5
+    create_table(path, [array_column("FPARAM", "float"), array_column("FLAG", "boolean"), array_column("NEW", "complex"),
+                        scalar_column("ROW", "int")], nrow,
+                 {"FPARAM": fparam, "FLAG": flag, "NEW": [None] * nrow, "ROW": np.arange(nrow, dtype=np.int32)})
+    tb = casatools.table()
+    if maker == "casa":                                              # the same table in casacore's own layout
+        tb.open(str(path))
+        tb.copy(str(tmp_path / "casa.tab"), deep=True, valuecopy=True).close()
+        tb.close()
+        path = tmp_path / "casa.tab"
+    new = np.arange(7 * 6, dtype=np.float32).reshape(7, 3, 2).astype(np.complex64)
+    size = (path / "table.f0i").stat().st_size
+    with Table(path, readonly=False) as table:
+        table.putcol("FPARAM", fparam[50:250] * 2, 50)
+        table.putcol("FLAG", ~flag[:10], 0)
+        assert np.array_equal(table.getcol("FPARAM", 50, 200), fparam[50:250] * 2)          # before the flush
+    assert (path / "table.f0i").stat().st_size == size                                      # overwritten, not added
+    with Table(path, readonly=False) as table:
+        table.putcol("NEW", new, 290)                                                       # undefined until now
+        table.putcol("FLAG", np.ones((2, 1, 1), dtype=bool), 100)                           # another shape
+    fparam[50:250] *= 2
+    flag[:10] = ~flag[:10]
+    assert tb.open(str(path), nomodify=False)
+    assert np.array_equal(tb.getcol("FPARAM").T, fparam)
+    assert all(np.array_equal(tb.getcell("FLAG", row).T, flag[row]) for row in (0, 9, 10, 99, 102, 299))
+    assert tb.getcell("FLAG", 101).shape == (1, 1) and tb.getcell("FLAG", 101).all()
+    assert np.array_equal(tb.getcell("NEW", 296).T, new[6]) and not tb.iscelldefined("NEW", 297)
+    tb.putcell("NEW", 298, new[0].T)                                                        # casacore appends after it
+    tb.close()
+    with Table(path) as table:
+        assert np.array_equal(table.getcell("NEW", 298), new[0]) and np.array_equal(table.getcell("NEW", 290), new[0])
+        assert np.array_equal(table.getcol("FPARAM"), fparam)
+        assert np.array_equal(table.getcol("ROW"), np.arange(nrow))

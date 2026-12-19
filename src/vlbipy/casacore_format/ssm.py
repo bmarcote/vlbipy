@@ -255,14 +255,19 @@ class StandardManager:
             position += 4 + n
         return np.array(values, dtype=object).reshape(tuple(shape[::-1]))
 
-    def _read_indirect(self, column: ColumnDesc, start: int, nrow: int):
+    def _arrays(self) -> ArrayFile:
+        """The file of the indirect arrays."""
         if self._array_file is None:
-            self._array_file = ArrayFile(self.path / f"table.f{self.seqnr}i", self.big_endian)
+            self._array_file = ArrayFile(self.path / f"table.f{self.seqnr}i", self.big_endian, self.writable)
+        return self._array_file
+
+    def _read_indirect(self, column: ColumnDesc, start: int, nrow: int):
+        arrays = self._arrays()
         offsets = []
         for byte_start, first, count in self._pieces(column.name, start, nrow):
             offsets.extend(np.frombuffer(self.data, dtype=np.dtype("i8").newbyteorder(self.prefix), count=count,
                                          offset=byte_start + first * 8).tolist())
-        cells = [self._array_file.read(int(o), column.dtype) if o else None for o in offsets]
+        cells = [arrays.read(int(o), column.dtype) if o else None for o in offsets]
         shapes = {c.shape for c in cells if c is not None}
         if len(shapes) == 1 and all(c is not None for c in cells):
             return np.stack(cells) if cells else np.zeros((0,) + shapes.pop())
@@ -270,13 +275,26 @@ class StandardManager:
 
     # -- in-place writes --
     def write(self, column: ColumnDesc, start: int, values) -> None:
-        """Overwrite fixed-size cells of rows ``[start, start + len(values))`` (scalars, direct arrays)."""
+        """Overwrite the cells of rows ``[start, start + len(values))``: numbers, bools and arrays of them (an
+        indirect array may change its shape); strings are not written in place."""
         if not self.writable:
             raise PermissionError(f"{self.file.name} was opened read-only")
-        if column.dtype == TP_STRING or (column.is_array and not is_direct(column)):
-            raise UnsupportedTable(f"in-place write of {column.name} (strings / indirect arrays) is not supported")
+        if column.dtype == TP_STRING:
+            raise UnsupportedTable(f"in-place write of the strings of {column.name} is not supported")
         values = np.asarray(values)
         nrow = len(values)
+        if column.is_array and not is_direct(column):
+            arrays, done = self._arrays(), 0
+            for byte_start, first, count in self._pieces(column.name, start, nrow):
+                for k in range(count):
+                    at = byte_start + (first + k) * 8
+                    (offset,) = struct.unpack_from(self.prefix + "q", self.data, at)
+                    now = arrays.write(offset, column.dtype, values[done + k])
+                    if now != offset:
+                        struct.pack_into(self.prefix + "q", self.data, at, now)
+                        self._dirty = True
+                done += count
+            return
         nelem = _nelements(column)
         flat = values.reshape(nrow * nelem)
         if column.dtype == TP_BOOL:
@@ -301,6 +319,8 @@ class StandardManager:
         self._dirty = True
 
     def flush(self) -> None:
+        if self._array_file is not None and self.writable:
+            self._array_file.flush()                           # first: the buckets point into it
         if self._dirty:
             self.file.write_bytes(bytes(self.data))
             self._dirty = False

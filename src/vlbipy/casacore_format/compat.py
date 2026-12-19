@@ -18,6 +18,7 @@ from typing import Optional
 
 import numpy as np
 
+from .aipsio import TableRef
 from .table import Table
 from .tabledat import UnsupportedTable
 
@@ -243,6 +244,19 @@ class table:  # noqa: N801 - mirrors casatools.table
             return False
         finally:
             self._table = Table(self._path, readonly=False)
+
+    def copy(self, newtablename: str, deep: bool = False, valuecopy: bool = False, **other) -> "table":
+        """A copy of this table at ``newtablename``, opened (with its values, for a table without subtables; other
+        copies go to casatools)."""
+        if self._casa is not None or other or any(isinstance(v, TableRef) for v in self._table.dat.keywords.values()):
+            casa = self._casa or self._promote_to_casatools("copy")
+            return casa.copy(newtablename, deep=deep, valuecopy=valuecopy, **other)
+        from .writer import copy_table
+        self._table.flush()
+        copy_table(self._path, newtablename)
+        copied = table()
+        copied.open(str(newtablename))
+        return copied
 
     def addrows(self, nrow: int = 1) -> bool:
         """Append ``nrow`` rows of default values (zeros, empty strings, undefined variable-shape cells)."""
