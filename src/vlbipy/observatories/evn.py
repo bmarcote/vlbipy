@@ -325,8 +325,8 @@ class EVNObservatory(ObservatoryHandler):
             logger.info("keeping the Tsys/GC tables embedded in the FITS-IDI files ([import].use_embedded_tsys)")
             return None, False
         if replace:
-            logger.info("replacing the Tsys/GC tables embedded in the FITS-IDI files with {} (the embedded EVN "
-                        "tables had appending issues; [import].use_embedded_tsys keeps them)", antab)
+            logger.info("Tsys and gain curves from {}, not from the tables embedded in the FITS-IDI files (which had "
+                        "appending issues; [import].use_embedded_tsys keeps them)", antab)
         return antab, replace
 
     def _attach_antab(self, files: list[str], directory: str, project_code: str, **kwargs) -> None:
