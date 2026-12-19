@@ -35,7 +35,7 @@ LBA data is available through the **Australia Telescope Online Archive (ATOA)** 
 LBA data characteristics:
 
 - **Multiple data formats**: FITS-IDI is the standard output, but legacy observations may use RPFITS or UVFITS format.
-- **ANTAB handling**: Similar to the EVN, Tsys and gain curve data may be distributed as a separate ANTAB file that needs to be appended to the FITS-IDI headers before import.
+- **ANTAB handling**: Similar to the EVN, Tsys and gain curve data may be distributed as a separate ANTAB file that is loaded into the measurement set (`dask-ms`) or appended to the FITS-IDI file before the import (CASA).
 - **Experimental download**: Automated download from ATOA is experimental in vlbipy. If it fails, data should be downloaded manually from the archive.
 
 ## vlbipy LBA Workflow
@@ -53,7 +53,7 @@ LBA data characteristics:
    one- or two-digit hours, stamps such as `07:60.00`, a single `DPFU`. A station whose
    `INDEX` covers only part of the band gets the level of the subbands it has for the rest
    (with a warning) instead of losing them. Stations absent from the `.antab` are reported:
-   add nominal values for them and re-import.
+   add nominal values for them and run again with `--replace-tsys --from-step import_data`.
 3. **Flags**: the `.uvflg` (also a concatenation of dialects: header keywords without a
    terminating slash, commas between keywords, zero-padded day numbers) is converted to CASA
    flag commands in `<work_dir>/<code>.flag` by `vlbipy.uvflg`. Records for stations that are

@@ -304,6 +304,10 @@ def test_evn_archive_antab_replaces_embedded_tsys(idi_dir, monkeypatch, embedded
     fake.calls.clear()
     EVNObservatory().prepare_for_import(files, str(idi_dir), project_code=PROJECT, tsys=False)
     assert fake.calls == []                            # the flag-only call never touches the Tsys
+    # a backend that loads the file into the measurement set takes the same decision, and writes nothing
+    chosen = EVNObservatory().antab_to_load(files, str(idi_dir), project_code=PROJECT, use_embedded_tsys=use_embedded)
+    assert chosen == ({"antab": str(idi_dir / f"{PROJECT}.antab"), "replace": True} if expected else None)
+    assert fake.calls == []
 
 
 def test_evn_embedded_tsys_without_antab_tries_the_archive_then_warns(idi_dir, monkeypatch):

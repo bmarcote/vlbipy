@@ -92,11 +92,23 @@ def _load_difmapy():
 
 
 def _read_and_write_natively() -> None:
-    """Make difmapy load measurement sets and write gain tables through vlbipy's native table tool, under the native
-    table engine: the two functions vlbipy uses import casatools for its ``table`` only."""
+    """Make difmapy read and write measurement sets and gain tables through vlbipy's native table tool, under the
+    native table engine.
+
+    difmapy takes it through ``difmapy.io.tables.use``. A difmapy without that module imports casatools, for its
+    ``table`` only, in the two functions vlbipy uses: those are wrapped instead.
+    """
     import importlib
 
-    from ..casacore_format.compat import with_native_tables
+    from ..casacore_format.compat import NativeTools, with_native_tables
+    from ..solvers.msio import table_engine
+    try:
+        from difmapy.io import tables
+    except ImportError:
+        pass
+    else:
+        tables.use(NativeTools() if table_engine() == "native" else None)
+        return
     for module_name, name in (("difmapy.io.ms", "load_ms"), ("difmapy.io.caltable", "save_caltable")):
         module = importlib.import_module(module_name)
         function = getattr(module, name)

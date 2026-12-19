@@ -229,8 +229,7 @@ def _compiled_table(path, readonly: bool):
 
 class _WritableNativeTable(_ContextHandle):
     """A native table open for writing that goes over to the casacore library, for every later call, at the first
-    write the native engine cannot do: a column in an IncrementalStMan (FLAG_ROW of a measurement set CASA wrote)
-    or of strings. The measurement sets vlbipy writes have no such column."""
+    write the native engine cannot do (a column of strings). The measurement sets vlbipy writes have no such column."""
 
     def __init__(self, table) -> None:
         self._table = table

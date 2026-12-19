@@ -116,16 +116,20 @@ class ImportDataNamespace(Namespace):
             # Product already on disk: the MS is the source from here on, so skip the file
             # search/download entirely. A --scratch run resets it to its as-imported state.
             logger.info("import_data: {} already imported; reading metadata", self._code)
-            self._warn_ignored_import_options(imp_cfg, files)
             self._reset_existing_data(imp_cfg)
+            self._warn_ignored_import_options({} if self._replace_tsys(imp_cfg) else imp_cfg, files)
         elif self._backend.requires_data_files:
             file_list = self._locate_files(files, imp_cfg)
-            file_list = obs._observatory_handler.prepare_for_import(
-                file_list, obs.work_dir, project_code=self._code,
-                replace_tsys=imp_cfg.get("replace_tsys", False),
-                use_embedded_tsys=imp_cfg.get("use_embedded_tsys", False),
-                obsdate=imp_cfg.get("obsdate") or None, username=imp_cfg.get("username") or None,
-                password=imp_cfg.get("password") or None)
+            options = dict(project_code=self._code, replace_tsys=imp_cfg.get("replace_tsys", False),
+                           use_embedded_tsys=imp_cfg.get("use_embedded_tsys", False),
+                           obsdate=imp_cfg.get("obsdate") or None, username=imp_cfg.get("username") or None,
+                           password=imp_cfg.get("password") or None)
+            # The .antab goes into the measurement set where the backend can do that: the raw files stay as they are.
+            in_place = self._backend.supports("data", "load_antab")
+            file_list = obs._observatory_handler.prepare_for_import(file_list, obs.work_dir, tsys=not in_place,
+                                                                    **options)
+            if in_place:
+                kwargs["antab"] = obs._observatory_handler.antab_to_load(file_list, obs.work_dir, **options)
             self._backend.data.import_data(self._code, obs.sources.names, scan_gap=scan_gap,
                                            files=file_list, delete=force,
                                            zarr_store=imp_cfg.get("zarr_store", False),
@@ -172,6 +176,19 @@ class ImportDataNamespace(Namespace):
             logger.warning("import_data: {} already imported, so {} has no effect; add --force "
                            "(or --from-step import_data) to import the data again",
                            self._code, " and ".join(ignored))
+
+    def _replace_tsys(self, imp_cfg: dict) -> bool:
+        """``--replace-tsys`` on data already imported: load the ``.antab`` into them, where the backend can.
+        Returns whether the option was dealt with."""
+        if not imp_cfg.get("replace_tsys") or not self._backend.supports("data", "load_antab"):
+            return False
+        handler = self._obs._observatory_handler
+        antab = handler.get_antab_file(self._code, self._obs.work_dir)
+        if antab:
+            self._backend.data.load_antab(self._code, antab, replace=True, fill_bands=handler.fills_tsys_bands)
+        else:
+            warnings.warn(f"{self._code}: --replace-tsys, but there is no .antab file on disk")
+        return True
 
     def _reset_existing_data(self, imp_cfg: dict) -> None:
         """Clear a previous attempt's flags and corrected data from an existing dataset.

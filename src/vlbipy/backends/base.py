@@ -155,6 +155,24 @@ class DataOps(BackendComponent):
         """Import a UVFITS file into the backend's native format."""
         raise self._unsupported("import_uvfits")
 
+    def load_antab(self, project_code: str, antab: str, *, replace: bool = True, fill_bands: bool = False) -> None:
+        """Put the Tsys and gain curves of an ``.antab`` file into the imported data, in place.
+
+        A backend without it needs them in the FITS-IDI files before the import.
+
+        Parameters
+        ----------
+        project_code : str
+            Project code.
+        antab : str
+            The ``.antab`` file.
+        replace : bool
+            Replace the tables the data have already; ``False`` only fills in what is missing.
+        fill_bands : bool
+            Give the subbands an antenna has no Tsys for the level of its other subbands.
+        """
+        raise self._unsupported("load_antab")
+
     def adopt_ms(self, project_code: str, ms: str) -> None:
         """Register an already-existing measurement set as this project's data."""
         raise self._unsupported("adopt_ms")

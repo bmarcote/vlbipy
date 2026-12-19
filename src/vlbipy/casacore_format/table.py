@@ -43,6 +43,18 @@ def _open_manager(path: Path, dat: TableDat, manager: DataManagerEntry, writable
     raise UnsupportedTable(f"data manager {manager.type_name} is not supported")
 
 
+def _runs(rows: np.ndarray, gap: int = 64, span: int = 50_000) -> list:
+    """The positions of the sorted row numbers ``rows`` in groups to access in one piece: no gap over ``gap`` rows
+    inside a group, and at most ``span`` rows from its first to its last."""
+    groups = []
+    for run in np.split(np.arange(rows.size), np.flatnonzero(np.diff(rows) > gap) + 1):
+        if run.size:
+            first, last = rows[run[0]], rows[run[-1]]
+            cuts = np.searchsorted(rows[run], np.arange(first + span, last + 1, span))
+            groups.extend(block for block in np.split(run, cuts) if block.size)
+    return groups
+
+
 class Table:
     """A casacore table on disk.
 
@@ -164,12 +176,10 @@ class Table:
         if not rows.size:
             return np.asarray(self.getcol(name, 0, 0))
         pieces = []
-        for run in np.split(rows, np.flatnonzero(np.diff(rows) > 64) + 1):
-            for block in np.split(run, np.searchsorted(run, np.arange(run[0] + 50_000, run[-1] + 1, 50_000))):
-                if block.size:
-                    first = int(block[0])
-                    cells = np.asarray(self.getcol(name, first, int(block[-1]) - first + 1))
-                    pieces.append(cells if len(cells) == block.size else cells[block - first])
+        for picked in _runs(rows):
+            first = int(rows[picked[0]])
+            cells = np.asarray(self.getcol(name, first, int(rows[picked[-1]]) - first + 1))
+            pieces.append(cells if len(cells) == picked.size else cells[rows[picked] - first])
         return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
 
     def getcolview(self, name: str, start: int = 0, nrow: int = -1):
@@ -219,16 +229,74 @@ class Table:
         """Overwrite rows ``[start, start + len(values))`` of a column (cells must already exist)."""
         if self.readonly:
             raise PermissionError(f"{self.path} was opened read-only")
-        if self.parts:
-            raise UnsupportedTable("writing through a concatenated table; open its parts")
         values = np.asarray(values)
         if nrow is not None and nrow >= 0 and nrow != len(values):
             raise ValueError(f"putcol({name}): {len(values)} rows of values for nrow={nrow}")
+        if self.parts:
+            for part, offset in self._part_offsets():
+                first, last = max(start, offset), min(start + len(values), offset + part.nrows())
+                if last > first:
+                    part.putcol(name, values[first - start:last - start], first - offset)
+            return
         column = self.dat.column(name)
         manager = self._manager(column.seqnr)
         if isinstance(manager, IncrementalManager):
-            raise UnsupportedTable(f"in-place writes to IncrementalStMan column {name}")
+            manager = self._store_standard(column.seqnr)
         manager.write(column, start, values)
+
+    def _store_standard(self, seqnr: int):
+        """Move the columns of IncrementalStMan ``seqnr`` (FLAG_ROW and the ids, in a measurement set CASA wrote) to
+        a new StandardStMan, whose cells can be overwritten; returns it.
+
+        All of its columns: their positions in the file are counted over the columns it has in ``table.dat``.
+        """
+        from .writer import _prepare, write_standard_manager
+        old, nrow = self._manager(seqnr), self.dat.nrow
+        moved = self.dat.columns_of(seqnr)
+        values = {column.name: _prepare(column, old.read(column, 0, nrow), nrow) for column in moved}
+        fresh, name = int(self.dat.seq_count), moved[0].dm_group
+        blob = write_standard_manager(self.path, fresh, name, moved, values, nrow, self.dat.big_endian)
+        self._managers.pop(seqnr).close()
+        for column in moved:
+            column.dm_type, column.seqnr = "StandardStMan", fresh
+        entry = next(k for k, manager in enumerate(self.dat.managers) if manager.seqnr == seqnr)
+        self.dat.managers[entry] = DataManagerEntry("StandardStMan", fresh, blob)
+        self.dat.seq_count = fresh + 1
+        write_table_dat(self.path, self.dat)              # from here on the old files are not used
+        info = read_lock_info(self.path)
+        if info is not None:
+            write_lock_info(self.path, LockInfo(nrow, len(self.dat.columns), info.modify_counter + 1,
+                                                info.table_change_counter + 1,
+                                                tuple(n + 1 for n in info.manager_change_counters)))
+        for path in (self.path / f"table.f{seqnr}", self.path / f"table.f{seqnr}i"):
+            path.unlink(missing_ok=True)
+        return self._manager(fresh)
+
+    def _part_offsets(self) -> list:
+        """``[(part, its first row), ...]`` of a concatenated table."""
+        starts = np.cumsum([0] + [part.nrows() for part in self.parts])
+        return [(part, int(first)) for part, first in zip(self.parts, starts)]
+
+    def putrows(self, name: str, rows, values) -> None:
+        """Overwrite the cells of a column at the sorted row numbers ``rows`` (the counterpart of :meth:`getrows`):
+        rows near each other are read together, changed and written back in one piece."""
+        rows, values = np.asarray(rows, dtype=np.int64), np.asarray(values)
+        if len(rows) != len(values):
+            raise ValueError(f"putrows({name}): {len(values)} rows of values for {len(rows)} rows")
+        if self.parts:
+            for part, offset in self._part_offsets():
+                a, b = np.searchsorted(rows, (offset, offset + part.nrows()))
+                if b > a:
+                    part.putrows(name, rows[a:b] - offset, values[a:b])
+            return
+        for picked in _runs(rows):
+            first, count = int(rows[picked[0]]), int(rows[picked[-1]] - rows[picked[0]]) + 1
+            if count == picked.size:
+                self.putcol(name, values[picked], first)
+                continue
+            block = np.array(self.getcol(name, first, count))
+            block[rows[picked] - first] = values[picked]
+            self.putcol(name, block, first)
 
     def add_column_like(self, name: str, template: str) -> None:
         """Add column ``name`` with the description of array column ``template`` and every cell zero.
@@ -241,6 +309,10 @@ class Table:
             raise PermissionError(f"{self.path} was opened read-only")
         if name in self.colnames():
             raise ValueError(f"{self.path}: column {name} exists")
+        if self.parts:
+            for part in self.parts:
+                part.add_column_like(name, template)
+            return
         source = self.dat.column(template)
         manager_entry = self.dat.manager(source.seqnr)
         seqnr = int(self.dat.seq_count)

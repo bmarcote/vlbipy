@@ -269,8 +269,9 @@ class EVNObservatory(ObservatoryHandler):
         the archive ``.antab`` replaces them (fetched from the archive when it is not on disk and ``fetch``);
         ``use_embedded_tsys`` keeps the embedded tables instead (``replace_tsys`` still forces the replacement).
         Without an ``.antab`` the embedded tables are used with a warning. ``tsys=False`` only converts the
-        flags (the a-priori flag step after the import). The flag conversion is a no-op when the ``.flag`` file
-        already exists. Requires ``casavlbitools`` for the Tsys/GC tables.
+        flags and leaves the FITS-IDI files as they are: the a-priori flag step after the import, and the backends
+        that load the ``.antab`` into the measurement set (:meth:`antab_to_load`). The flag conversion is a no-op
+        when the ``.flag`` file already exists. Requires ``casavlbitools`` for the Tsys/GC tables.
         """
         if not files:
             return list(files)
@@ -285,10 +286,24 @@ class EVNObservatory(ObservatoryHandler):
             self._convert_flags(files, Path(existing), Path(directory) / f"{project_code.lower()}.flag", project_code)
         return list(files)
 
-    def _attach_antab(self, files: list[str], directory: str, project_code: str, *, replace_tsys: bool,
+    def antab_to_load(self, files: list[str], directory: str, *, project_code: str = "",
+                      replace_tsys: bool = False, use_embedded_tsys: bool = False, fetch: bool = True,
+                      obsdate: Optional[str] = None, username: Optional[str] = None,
+                      password: Optional[str] = None, **kwargs) -> Optional[dict]:
+        """The archive ``.antab``, unless the embedded tables are to be kept (see :meth:`prepare_for_import`)."""
+        if not files:
+            return None
+        project_code = project_code or Path(files[0]).name.split("_")[0].split(".")[0]
+        antab, _ = self._choose_antab(files, directory, project_code, replace_tsys=replace_tsys,
+                                      use_embedded_tsys=use_embedded_tsys, fetch=fetch, obsdate=obsdate,
+                                      username=username, password=password)
+        return {"antab": antab, "replace": True} if antab else None
+
+    def _choose_antab(self, files: list[str], directory: str, project_code: str, *, replace_tsys: bool,
                       use_embedded_tsys: bool, fetch: bool, obsdate: Optional[str], username: Optional[str],
-                      password: Optional[str]) -> None:
-        """Put the archive ``.antab`` Tsys/GC tables in the FITS-IDI files (see :meth:`prepare_for_import`)."""
+                      password: Optional[str]) -> tuple[Optional[str], bool]:
+        """``(antab, replace)``: the ``.antab`` to take the Tsys and gain curves from (None: use the embedded ones)
+        and whether it replaces embedded tables."""
         already_has_tsys = fitsidi.has_tsys(files[0])
         replace = already_has_tsys and (replace_tsys or not use_embedded_tsys)
         antab = self.get_antab_file(project_code, directory)
@@ -305,19 +320,26 @@ class EVNObservatory(ObservatoryHandler):
             elif replace:
                 warnings.warn(f"{project_code}: no archive .antab found; using the Tsys/GC tables embedded in the "
                               "FITS-IDI files, which had appending issues — download the .antab to replace them")
-            return
+            return None, False
         if already_has_tsys and not replace:
             logger.info("keeping the Tsys/GC tables embedded in the FITS-IDI files ([import].use_embedded_tsys)")
-            return
-        cvt = _import_casavlbitools()
-        if cvt is None:
-            if not already_has_tsys:
-                warnings.anomaly(f"{project_code}: FITS-IDI files lack Tsys and casavlbitools is "
-                                 "unavailable — amplitude calibration will be wrong")
-            return
+            return None, False
         if replace:
             logger.info("replacing the Tsys/GC tables embedded in the FITS-IDI files with {} (the embedded EVN "
                         "tables had appending issues; [import].use_embedded_tsys keeps them)", antab)
+        return antab, replace
+
+    def _attach_antab(self, files: list[str], directory: str, project_code: str, **kwargs) -> None:
+        """Put the archive ``.antab`` Tsys/GC tables in the FITS-IDI files (see :meth:`prepare_for_import`)."""
+        antab, replace = self._choose_antab(files, directory, project_code, **kwargs)
+        if not antab:
+            return
+        cvt = _import_casavlbitools()
+        if cvt is None:
+            if not replace:
+                warnings.anomaly(f"{project_code}: FITS-IDI files lack Tsys and casavlbitools is "
+                                 "unavailable — amplitude calibration will be wrong")
+            return
         logger.info("appending Tsys from {} to the FITS-IDI files", antab)
         cvt.append_tsys(str(antab), files, replace=replace)
         logger.info("appending gain-curve information from {}", antab)

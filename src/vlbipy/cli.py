@@ -131,9 +131,10 @@ def _common_parser(*, project_required: bool = True) -> argparse.ArgumentParser:
     p.add_argument("--files", nargs="+", metavar="FILE",
                    help="Explicit FITS-IDI file(s) or a glob pattern; skips search/download")
     p.add_argument("--replace-tsys", action="store_true", default=None, dest="replace_tsys",
-                   help="Overwrite the Tsys/GC tables in the FITS-IDI files even if already present "
-                        "(only takes effect when the data are (re-)imported: add --force or "
-                        "--from-step import_data if they already are)")
+                   help="Use the Tsys/gain curves of the .antab even if the data already carry some. The dask-ms "
+                        "backend loads them into the measurement set, the CASA backend into the FITS-IDI files "
+                        "(only takes effect in the import step: add --force, --scratch or --from-step import_data "
+                        "if the data are already imported)")
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose (DEBUG) logging")
     return p
 

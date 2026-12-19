@@ -474,20 +474,24 @@ def test_the_table_tool_edits_rows_of_small_tables_natively(tmp_path, monkeypatc
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.tab", "b.tab"]
 
 
-def test_a_write_the_native_engine_cannot_do_goes_to_casacore(tmp_path, monkeypatch):
-    """FLAG_ROW of a measurement set CASA wrote is in an IncrementalStMan."""
+def test_a_column_in_an_incremental_manager_is_written_natively(tmp_path, monkeypatch):
+    """FLAG_ROW of a measurement set CASA wrote: its storage manager becomes a StandardStMan at the first write."""
     casatools = pytest.importorskip("casatools")
     from vlbipy.solvers import msio
     monkeypatch.setenv(msio.ENGINE_ENV, "native")
-    monkeypatch.setattr(msio, "compiled_engine", lambda: "casatools")
+    monkeypatch.setattr(msio, "_compiled_table", None)                    # the casacore library is not called
     tb = casatools.table()
     described = {name: {"valueType": kind, "dataManagerType": manager, "dataManagerGroup": manager, "option": 0,
                         "maxlen": 0, "comment": "", "keywords": {}}
                  for name, kind, manager in (("FLAG_ROW", "boolean", "IncrementalStMan"),
+                                             ("TIME", "double", "IncrementalStMan"),
+                                             ("STATE", "string", "IncrementalStMan"),
                                              ("SCAN", "int", "StandardStMan"))}
     tb.create(str(tmp_path / "t.tab"), described, nrow=6)
     tb.putcol("FLAG_ROW", np.zeros(6, dtype=bool))
     tb.putcol("SCAN", np.arange(6))
+    tb.putcol("TIME", np.repeat([5.0, 7.0], 3))
+    tb.putcol("STATE", np.array(["on"] * 4 + ["a longer state"] * 2))
     tb.close()
     with msio.open_table(tmp_path / "t.tab", readonly=False) as table:
         table.putcol("SCAN", np.arange(6, dtype=np.int32) + 10)          # native
@@ -496,6 +500,39 @@ def test_a_write_the_native_engine_cannot_do_goes_to_casacore(tmp_path, monkeypa
     with msio.open_table(tmp_path / "t.tab") as table:
         assert table.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
         assert table.getcol("SCAN").tolist() == [99, 11, 12, 13, 14, 15]
+    assert tb.open(str(tmp_path / "t.tab"), nomodify=False)               # and casacore reads and writes the result
+    assert tb.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
+    assert tb.getcol("TIME").tolist() == [5.0] * 3 + [7.0] * 3
+    assert list(tb.getcol("STATE")) == ["on"] * 4 + ["a longer state"] * 2
+    tb.addrows(1)
+    tb.putcell("TIME", 6, 9.0)
+    tb.close()
+    with Table(tmp_path / "t.tab") as table:
+        assert table.getcol("TIME").tolist() == [5.0] * 3 + [7.0] * 3 + [9.0]
+
+
+def test_scattered_rows_of_a_multi_ms_are_written_in_one_call(tmp_path):
+    """putrows: rows of both parts, between others that keep their values; a column added to every part."""
+    from vlbipy.casacore_format.tabledat import write_concat_dat
+    ms = tmp_path / "x.mms"
+    (ms / "SUBMSS").mkdir(parents=True)
+    for k in range(2):
+        create_table(ms / "SUBMSS" / f"{k}.ms", [array_column("DATA", "complex", ndim=2), scalar_column("ROW", "int")],
+                     200, {"ROW": np.arange(200, dtype=np.int32) + 200 * k}, tiled={"DATA": (3, 2)})
+    write_concat_dat(ms, 400, ["SUBMSS/0.ms", "SUBMSS/1.ms"])
+    rows = np.r_[np.arange(5, 260, 4), 390]
+    values = (np.arange(rows.size * 6).reshape(rows.size, 3, 2) + 1j).astype(np.complex64)
+    with Table(ms, readonly=False) as table:
+        table.add_column_like("CORRECTED_DATA", "DATA")
+        table.putrows("CORRECTED_DATA", rows, values)
+        table.putrows("ROW", rows, -rows.astype(np.int32))
+    expected = np.zeros((400, 3, 2), np.complex64)
+    expected[rows] = values
+    with Table(ms) as table:
+        assert np.array_equal(table.getcol("CORRECTED_DATA"), expected)
+        assert np.array_equal(table.getrows("CORRECTED_DATA", rows), values)
+        assert not np.any(table.getcol("DATA"))
+        assert np.array_equal(table.getcol("ROW"), np.where(np.isin(np.arange(400), rows), -1, 1) * np.arange(400))
 
 
 @pytest.mark.parametrize("maker", ["native", "casa"])

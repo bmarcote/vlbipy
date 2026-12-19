@@ -589,7 +589,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
 
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False, mms: bool = True,
-                    zarr_store: bool = False, workers: Optional[int] = None, **kwargs) -> None:
+                    zarr_store: bool = False, workers: Optional[int] = None, antab: Optional[dict] = None,
+                    **kwargs) -> None:
         """Import FITS-IDI files natively (:func:`vlbipy.solvers.idi_import.import_fitsidi`) and optionally
         convert the measurement set to a dask-ms store.
 
@@ -619,6 +620,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             rebuilding the report after the MS is gone. The pipeline itself never reads it.
         workers : int
             Worker processes writing the parts (native import only).
+        antab : dict
+            Arguments of :meth:`load_antab`: the Tsys and gain curves to load once the visibilities are in.
         """
         store = self.backend.store_path(project_code)
         if store.is_dir() and not self._has_ms(project_code) and not delete:
@@ -650,11 +653,38 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             with _CASA_LOCK:
                 super().import_data(project_code, source_names, scan_gap=scan_gap, files=files,
                                     delete=delete, mms=mms, **kwargs)
+        if antab:
+            self.load_antab(project_code, **antab)
         if store.is_dir() and delete:
             logger.warning("removing existing dask-ms store {}", store)
             shutil.rmtree(store)
         if zarr_store and not store.is_dir():
             ms_to_daskms(self.backend.ms_path(project_code), store)
+
+    def load_antab(self, project_code: str, antab: str, *, replace: bool = True, fill_bands: bool = False) -> None:
+        """Write the Tsys and gain curves of ``antab`` into the SYSCAL and GAIN_CURVE subtables
+        (:func:`vlbipy.solvers.antab.load_antab`). Antennas with data the file does not cover are reported; a file
+        without Tsys or gain curves for these data changes nothing and is reported too."""
+        from ..solvers.antab import load_antab
+        ms = self.backend.ms_path(project_code)
+        try:
+            report = load_antab(ms, antab, replace=replace, fill_bands=fill_bands)
+        except ValueError as exc:
+            warnings.anomaly(f"{project_code}: {exc}; amplitude calibration will fail")
+            return
+        if "GAIN_CURVE" in report["written"]:                # what a CASA run set aside before refitting the old curves
+            shutil.rmtree(self.backend.caldir() / f"{project_code}.gain_curve.original", ignore_errors=True)
+        for antenna, per_hand in report["filled"].items():
+            bands = sorted({band for hand in per_hand.values() for band in hand})
+            warnings.warn(f"{project_code}: the .antab gives {antenna} no Tsys for subband(s) "
+                          f"{', '.join(map(str, bands))}; the level of its other subbands was used")
+        observed = self._antennas_with_data(ms, report["antennas_in_ms"])
+        for label, names in (("Tsys", report["without_tsys"]), ("gain curve", report["without_gain"])):
+            missing = [name for name in names if name in observed]
+            if missing:
+                warnings.anomaly(f"{project_code}: {Path(antab).name} has no {label} for {', '.join(missing)}; "
+                                 "those antennas cannot be amplitude-calibrated (add nominal values to it and "
+                                 "run again with --replace-tsys)")
 
     def _import_fitsidi_native(self, project_code: str, files: list[str], target: Path, scan_gap: float,
                                workers: Optional[int]) -> None:

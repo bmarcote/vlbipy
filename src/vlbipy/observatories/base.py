@@ -61,6 +61,8 @@ class ObservatoryHandler:
     needs_eop: bool = False
     #: Whether ACCOR (correlator amplitude) corrections apply.
     needs_accor: bool = False
+    #: Whether the subbands an ``.antab`` gives a station no Tsys for take the level of its others (LBA).
+    fills_tsys_bands: bool = False
     #: Whether the a-priori flags come inside the FITS-IDI file (its FLAG table, imported into FLAG_CMD)
     #: instead of a separate ``.uvflg`` / ``.flag`` file (VLBA).
     flags_in_fitsidi: bool = False
@@ -83,6 +85,15 @@ class ObservatoryHandler:
     def prepare_for_import(self, files: list[str], directory: str, **kwargs) -> list[str]:
         """Perform any pre-import preparation (e.g. append Tsys/GC); return files."""
         return list(files)
+
+    def antab_to_load(self, files: list[str], directory: str, **kwargs) -> Optional[dict]:
+        """The ``.antab`` whose Tsys and gain curves the imported data need, or None when they carry their own.
+
+        Returns the arguments of :meth:`vlbipy.backends.base.DataOps.load_antab`: ``antab`` (path), ``replace``
+        (also replace tables that came with the raw files) and ``fill_bands``. Asked for by the backends that load
+        them into the measurement set; the others have :meth:`prepare_for_import` write them into the raw files.
+        """
+        return None
 
     def fetch_apriori_files(self, project_code: str, directory: str, **kwargs) -> dict:
         """Fetch the a-priori calibration/flag files (``.antab`` / ``.uvflg``).

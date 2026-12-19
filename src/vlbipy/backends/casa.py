@@ -4925,9 +4925,10 @@ class CasaCalibrationOps(CalibrationOps):
 
         Amplitude calibration silently produces garbage when SYSCAL is empty, so
         this refuses to continue instead. The MS is already built by this point,
-        so a missing Tsys cannot be patched in place: the ``.antab`` has to be
+        so a backend that cannot load an ``.antab`` into it needs the file
         appended to the FITS-IDI files and the data re-imported. This reports
-        exactly that, naming the ``.antab`` when one is on disk.
+        exactly that, naming the ``.antab`` when one is on disk; a backend that
+        can (``data.load_antab``) loads it here.
 
         Parameters
         ----------
@@ -4937,6 +4938,16 @@ class CasaCalibrationOps(CalibrationOps):
             Path to the ``.antab`` file, when the caller located one.
         """
         report = self.backend.data.check_apriori_data(project_code)
+        in_place = self.backend.supports("data", "load_antab")
+        if in_place and antab and not (report["has_tsys"] and report["has_gc"]):
+            self.backend.data.load_antab(project_code, antab, replace=False)
+            report = self.backend.data.check_apriori_data(project_code)
+        if in_place and not (report["has_tsys"] and report["has_gc"]):
+            missing = " or ".join(what for what, found in (("system temperatures", report["has_tsys"]),
+                                                           ("gain curves", report["has_gc"])) if not found)
+            raise BackendError(f"{project_code}: the measurement set has no valid {missing}, so amplitudes cannot be "
+                               f"calibrated. Put {project_code}.antab next to the data (EVN: from the archive) and "
+                               "run again: it is loaded into the measurement set, no new import is needed.")
         if not report["has_tsys"]:
             hint = (f"append it with casavlbitools and re-import: the file {antab} is on disk"
                     if antab else

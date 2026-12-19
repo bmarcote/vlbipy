@@ -66,6 +66,12 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - EVN FITS-IDI carry Tsys/GC tables since January 2023, but the appending had issues: `EVNObservatory.prepare_for_import`
   replaces them with the archive `.antab` (fetched from `pipe/` when missing); `[import].use_embedded_tsys = true`
   keeps them. The flag-only call after the import (`_ensure_flag_file`) passes `tsys=False` and never rewrites them.
+- dask-ms (2026-12-19): the FITS-IDI files are not modified. `handler.antab_to_load` says which `.antab` to use and
+  `solvers/antab.load_antab` writes SYSCAL and GAIN_CURVE of the (Multi-)MS in place, after the import or, when they
+  are missing, at the a-priori step. `FT` multiplies Tsys (checked against the raw text on three experiments).
+- CASA backend, not fixed: `append_tsys` replaces the table of the first file only. An experiment correlated in
+  several jobs (ES116A, `_1_1` to `_4_1`) has embedded tables in the first file of each, without `FT`, and
+  importfitsidi concatenates them: four contradictory Tsys per time, off by `1/FT` (UR 5.5) in three of them.
 
 ## Gain curves longer than 8 coefficients (2026-12-04)
 

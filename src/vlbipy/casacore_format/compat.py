@@ -73,6 +73,10 @@ class _Selection:
     def getcol(self, columnname: str):
         return _reverse(_promote(self._table.getrows(columnname, self._rows)))
 
+    def rows_first(self, columnname: str) -> np.ndarray:
+        """The column as stored, ``(nrow, nchan, ncorr)`` and in its own type: no copy into casatools' order."""
+        return self._table.getrows(columnname, self._rows)
+
     def close(self) -> bool:
         self._table.close()
         return True
@@ -288,6 +292,49 @@ class table:  # noqa: N801 - mirrors casatools.table
         self._table.flush()
         return _Selection(self._path, np.flatnonzero(keep))
 
+    def getrows(self, columnname: str, rows) -> np.ndarray:
+        """The cells at the sorted row numbers ``rows``, rows first (not in casatools)."""
+        if self._casa is None:
+            try:
+                return self._table.getrows(columnname, rows)
+            except UnsupportedTable:
+                self._promote_to_casatools("getcol")
+        return np.stack([_reverse(np.asarray(self._casa.getcell(columnname, int(row)))) for row in rows])
+
+    def putrows(self, columnname: str, rows, values) -> bool:
+        """Overwrite the cells at the sorted row numbers ``rows`` with ``values``, rows first (not in casatools)."""
+        if self._casa is None:
+            try:
+                self._table.putrows(columnname, rows, values)
+                return True
+            except UnsupportedTable:
+                self._promote_to_casatools("putcol")
+        for group in np.split(np.arange(len(rows)), np.flatnonzero(np.diff(rows) != 1) + 1):
+            if group.size:
+                self._casa.putcol(columnname, _reverse(np.asarray(values)[group]), int(rows[group[0]]), group.size)
+        return True
+
+    def new_like(self, dest: str, nrow: int, values: dict, cells: dict, drop=()) -> bool:
+        """Write at ``dest`` a measurement set like the open one with ``nrow`` new rows
+        (:func:`~vlbipy.casacore_format.writer.create_ms_like`; values rows first; not in casatools)."""
+        from .writer import create_ms_like
+        self.flush()
+        create_ms_like(self._path, dest, nrow, values, cells, drop=drop)
+        return True
+
+    def addcols(self, desc: dict, *args, **kwargs) -> bool:
+        """Add columns; natively one described like a column the table has (CORRECTED_DATA like DATA), zero-filled."""
+        if self._casa is None and not args and not kwargs:
+            like = {name: next((other for other in self._table.colnames() if self._table.coldesc(other).is_array
+                                and all(self._table.getcoldesc(other).get(key) == value[key]
+                                        for key in ("valueType", "dataManagerType", "ndim") if key in value)), None)
+                    for name, value in desc.items()}
+            if all(like.values()):
+                for name, template in like.items():
+                    self._table.add_column_like(name, template)
+                return True
+        return (self._casa or self._promote_to_casatools("addcols")).addcols(desc, *args, **kwargs)
+
     def create(self, tablename: str, tabledesc: dict, **other) -> bool:
         """Create an empty table (no rows) from casacore's dict description of its columns, open for writing."""
         if other:                                                         # storage managers, tiling, ...: CASA
@@ -434,6 +481,8 @@ class NativeTools:
     ``image``, ...) is casatools', imported the first time one is asked for."""
 
     table = table
+    #: Tables may be read from several threads at once (each with its own ``table()``); casatools' may not.
+    parallel_reads = True
 
     def __init__(self, casatools=None) -> None:
         self._casatools = casatools if casatools is not None else LazyModule("casatools")

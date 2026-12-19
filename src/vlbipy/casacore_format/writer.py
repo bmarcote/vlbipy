@@ -308,6 +308,48 @@ def create_like(source, dest, nrow: int, values: dict) -> Path:
     return dest
 
 
+def create_ms_like(source, dest, nrow: int, values: dict, cells: dict, *, drop=()) -> Path:
+    """Write at ``dest`` a measurement set with the columns and subtables of ``source`` and ``nrow`` new rows.
+
+    Parameters
+    ----------
+    values : dict
+        ``{column: values}`` of the small columns, as :func:`create_table` takes them.
+    cells : dict
+        ``{column: cell shape (C order), or one per row}`` of the bulk columns: tiled, and zero until written with
+        ``Table.putcol`` or ``Table.putrows``. One that ``source`` lacks is described like its ``DATA``.
+    drop : iterable of str
+        Columns of ``source`` to leave out.
+    """
+    import copy
+
+    from .table import Table
+    with Table(source) as table:
+        columns = [copy.deepcopy(column) for column in table.dat.columns if column.name not in set(drop)]
+        keywords, info = dict(table.dat.keywords), table.info()
+        subtables = {name: table.subtable(name) for name, value in keywords.items() if isinstance(value, TableRef)}
+    for name in set(cells) - {column.name for column in columns}:
+        column = copy.deepcopy(next(column for column in columns if column.name == "DATA"))
+        column.name = column.original_name = name
+        column.comment = f"The {name.lower().replace('_', ' ')} column"
+        columns.append(column)
+    tiled = dict(cells)
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+        if column.name in cells or column.name == "FLAG_CATEGORY":
+            column.shape, column.option = None, 0                  # the channels may differ from those of the source
+        if column.name == "FLAG_CATEGORY" and column.name not in cells:
+            tiled[column.name] = [None] * nrow                     # undefined cells, as everywhere
+    present = {name: Path(path).resolve() for name, path in subtables.items() if Path(path).is_dir()}
+    keywords = {name: value for name, value in keywords.items() if name not in subtables}
+    keywords.update({name: TableRef(f"././{name}") for name in present})
+    dest = create_table(dest, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                        readme=info["readme"], tiled=tiled)
+    for name, path in present.items():
+        shutil.copytree(path, dest / name)
+    return dest
+
+
 def join_rows(first, second):
     """The values of one column (as :func:`read_table_values` returns them) of two sets of rows, one after the other."""
     if first is None or second is None:

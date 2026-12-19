@@ -73,7 +73,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | Setting | Meaning |
 |---|---|
 | `[import] use_embedded_tsys` | EVN: keep the Tsys/GC embedded in the FITS-IDI instead of the archive `.antab` (default false: the archive `.antab` replaces them) |
-| `[import] replace_tsys` | force replacing the Tsys/GC in the FITS-IDI with the ANTAB ones |
+| `[import] replace_tsys` | use the ANTAB Tsys/GC even when the data carry some (dask-ms: loaded into the measurement set in place, the FITS-IDI files are not touched; CASA backend: written into the FITS-IDI) |
 | `[calibration] ionos`, `ionos_max_ghz` | dispersive delay in the fringe fit below 8 GHz (`--no-ionos` disables) |
 | `[calibration.mbd] minsnr`, `subarray_km` | fringe-fit threshold; sub-array re-solve for antennas a resolved calibrator leaves unsolved |
 | `[calibration.mbd_smooth] window` | delay/rate smoothing window per field (0 = apply unsmoothed) |
