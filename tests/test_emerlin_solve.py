@@ -46,7 +46,8 @@ def make_ms(path: Path, *, seed: int = 3) -> Path:
         ("TIME", "double"), ("TIME_CENTROID", "double"), ("INTERVAL", "double"), ("EXPOSURE", "double"),
         ("ANTENNA1", "int"), ("ANTENNA2", "int"), ("FIELD_ID", "int"), ("SCAN_NUMBER", "int"),
         ("DATA_DESC_ID", "int"), ("OBSERVATION_ID", "int"), ("ARRAY_ID", "int"), ("FLAG_ROW", "boolean"))]
-    main += [array_column("SIGMA", "float", shape=(NCORR,)), array_column("WEIGHT", "float", shape=(NCORR,))]
+    main += [array_column("SIGMA", "float", shape=(NCORR,)), array_column("WEIGHT", "float", shape=(NCORR,)),
+             array_column("UVW", "double", shape=(3,))]
     cube = (NCHAN, NCORR)
     main += [array_column(name, kind, shape=cube) for name, kind in (("DATA", "complex"), ("FLAG", "boolean"))]
     zeros = np.zeros(nrow, np.int32)
@@ -54,7 +55,8 @@ def make_ms(path: Path, *, seed: int = 3) -> Path:
               "ANTENNA1": ant1.astype(np.int32), "ANTENNA2": ant2.astype(np.int32), "FIELD_ID": zeros,
               "SCAN_NUMBER": zeros + 1, "DATA_DESC_ID": zeros, "OBSERVATION_ID": zeros, "ARRAY_ID": zeros,
               "FLAG_ROW": np.zeros(nrow, bool), "SIGMA": np.ones((nrow, NCORR), np.float32),
-              "WEIGHT": np.ones((nrow, NCORR), np.float32), "DATA": data, "FLAG": np.zeros(data.shape, bool)}
+              "WEIGHT": np.ones((nrow, NCORR), np.float32), "UVW": np.zeros((nrow, 3)),
+              "DATA": data, "FLAG": np.zeros(data.shape, bool)}
     names = ("ANTENNA", "FIELD", "OBSERVATION", "SPECTRAL_WINDOW", "DATA_DESCRIPTION", "POLARIZATION")
     create_table(path, main, nrow, values, keywords={name: TableRef(f"././{name}") for name in names},
                  tiled={name: cube for name in ("DATA", "FLAG")})

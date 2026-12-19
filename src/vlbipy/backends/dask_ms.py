@@ -1459,8 +1459,7 @@ class DaskMsExportOps(CasaExportOps):
         from ..solvers.split import split
         seconds = _timebin_seconds(timebin)
         column = {"corrected": "CORRECTED_DATA", "data": "DATA"}.get(str(datacolumn).lower())
-        # The output table is created with python-casacore; where it is broken (some macOS builds) use CASA.
-        if kwargs or not keepflags or seconds is None or column is None or table_engine() != "casacore":
+        if kwargs or not keepflags or seconds is None or column is None:
             from ..solvers import split_record
             split_record.forget(Path(outputvis) if outputvis else
                                 self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms")
@@ -1514,7 +1513,7 @@ class DaskMsExportOps(CasaExportOps):
         from ..solvers import split_record
         seconds = _timebin_seconds(timebin)
         target = Path(outputvis) if outputvis else self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
-        if seconds is None or not target.is_dir() or table_engine() != "casacore":
+        if seconds is None or not target.is_dir():
             return None
         ms = self.backend.ms_path(project_code)
         from ..interactive import add_to_flag_snapshot, read_flags

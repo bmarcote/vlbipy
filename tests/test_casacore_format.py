@@ -445,8 +445,8 @@ def test_arrays_outside_the_buckets_are_written_in_place(tmp_path, maker):
     rng = np.random.default_rng(2)
     nrow, path = 300, tmp_path / "t.tab"
     fparam, flag = rng.random((nrow, 4, 2)).astype(np.float32), rng.random((nrow, 4, 2)) > 0.5
-    create_table(path, [array_column("FPARAM", "float"), array_column("FLAG", "boolean"), array_column("NEW", "complex"),
-                        scalar_column("ROW", "int")], nrow,
+    create_table(path, [array_column("FPARAM", "float"), array_column("FLAG", "boolean"),
+                        array_column("NEW", "complex"), scalar_column("ROW", "int")], nrow,
                  {"FPARAM": fparam, "FLAG": flag, "NEW": [None] * nrow, "ROW": np.arange(nrow, dtype=np.int32)})
     tb = casatools.table()
     if maker == "casa":                                              # the same table in casacore's own layout

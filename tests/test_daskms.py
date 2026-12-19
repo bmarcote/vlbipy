@@ -382,6 +382,9 @@ assert backend.flag.summary("sim", where="SCAN_NUMBER == 2", exclude_apriori=Fal
 (main,) = backend.data.datasets("sim")
 assert main.DATA.data.compute().shape[0] == main.sizes["row"]
 from vlbipy.casacore_format.table import Table
+split = backend.export.ms("sim", "CAL", datacolumn="data", chanbin=4, timebin="4s")
+with Table(split) as table:
+    assert table.nrows() and table.getcol("DATA").shape[1] == 8
 with Table(ms, readonly=False) as table:
     table.add_column_like("CORRECTED_DATA", "DATA")
 assert remove_columns(ms, ["CORRECTED_DATA"]) == ["CORRECTED_DATA"]
