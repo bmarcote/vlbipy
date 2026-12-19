@@ -3793,6 +3793,12 @@ class CasaCalibrationOps(CalibrationOps):
         transfer random phases to the target), so ``applycal`` flags the data
         they would calibrate rather than calibrating them with noise.
 
+        An antenna solved on enough scans whose delays jump by more than
+        ``max_delay_step`` is treated like one solved on few: noise peaks over
+        the SNR limit in either hand had added up to 14 of 27 scans for an
+        antenna not detected at all (13 the run before), which hid it from the
+        re-solve and the relay.
+
         Every (antenna, calibrator source) pair is judged on its own, and only
         that source's solutions change. An antenna can be detected at SNR 300
         on the fringe finder and not at all on a phase calibrator that is
@@ -3830,13 +3836,30 @@ class CasaCalibrationOps(CalibrationOps):
         solved = self._solved_scans(table_path)
         weak = {pair: scans for pair, scans in observed.items()
                 if len(solved.get(pair[0], set()) & scans) < keep_fraction * len(scans)}
+        # Noise peaks pass the SNR limit on a few scans in each hand: their union can reach keep_fraction of the scans,
+        # and one scan more or less then decided whether the antenna was recovered. Delays that jump are noise as well.
+        jumping = {}
+        for source in sorted({source for _, source in observed}) if max_delay_step else ():
+            scans = set().union(*(got for (_, src), got in observed.items() if src == source))
+            series = self._delay_series(table_path, scans=scans)
+            for name in sorted({key[0] for key in series}):
+                step = self._median_delay_step({key: values for key, values in series.items() if key[0] == name})
+                if (name, source) in observed and (name, source) not in weak and np.isfinite(step) \
+                        and step > max_delay_step:
+                    jumping[name, source] = observed[name, source]
+                    logger.info("fringefit: on {}, {} is solved at SNR >= {:g} on {} of {} scans, but its delays jump "
+                                "by {:.0f} ns between them (a detection: < {:.2f} ns): treated as not detected", source,
+                                name, params["minsnr"], len(solved[name] & observed[name, source]),
+                                len(observed[name, source]), step, max_delay_step)
+        few = dict(weak)
+        weak.update(jumping)
         if not weak:
             return []
         weak_sources = sorted({source for _, source in weak})
-        for source in weak_sources:
+        for source in sorted({source for _, source in few}):
             logger.info("fringefit: on {}, solved at SNR >= {:g} on few of the scans observed: {}", source,
                         params["minsnr"], ", ".join(f"{name} {len(solved.get(name, set()) & scans)}/{len(scans)}"
-                                                    for (name, src), scans in sorted(weak.items()) if src == source))
+                                                    for (name, src), scans in sorted(few.items()) if src == source))
         unsolved = {name: scans - solved.get(name, set()) for (name, _), scans in weak.items()}
         # Where the first solve had no data for an antenna at all (SNR 0: nothing on its baselines to the
         # reference) a lower threshold finds nothing either: only scans it found a peak on are solved again.
