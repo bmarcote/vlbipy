@@ -627,8 +627,8 @@ def _cmd_applycal(obs: Optional[VLBIObs], args: argparse.Namespace) -> int:
         raise SystemExit("applycal: no calibration table given")
     from .solvers.applycal import applycal
     if args.flagbackup:
-        import casatasks
-        casatasks.flagmanager(vis=ms, mode="save", versionname="before_applycal", merge="replace")
+        from .solvers.flagmanager import flagmanager
+        flagmanager(vis=ms, mode="save", versionname="before_applycal", merge="replace")
     count = len(caltables)
     try:
         applycal(ms, [str(Path(path).resolve()) for path in caltables], field=args.field, spw=args.spw,

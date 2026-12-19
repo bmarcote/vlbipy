@@ -1,7 +1,7 @@
 """Measurement-set access for the dask-ms backend's solvers: layout index, chunk reads, column writes.
 
-The measurement set is the single source of truth: CASA flags, images and
-exports it, and the solvers here read and update the same columns. Three things
+The measurement set is the single source of truth: every step (and CASA, on
+the same files) reads and updates the same columns. Three things
 make that fast:
 
 * the **layout** (:func:`read_layout`): the index columns are read once and cut
@@ -116,7 +116,17 @@ def compiled_engine() -> str:
     return "casacore" if probe.returncode == 0 else "casatools"
 
 
-class _CasacoreTable:
+class _ContextHandle:
+    """``with open_table(...) as table:`` for the handles below (the native ``Table`` has its own)."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class _CasacoreTable(_ContextHandle):
     """python-casacore table handle with the minimal row-major interface the solvers need."""
 
     def __init__(self, path: str, readonly: bool) -> None:
@@ -157,7 +167,7 @@ class _CasacoreTable:
         self._table.close()
 
 
-class _CasatoolsTable:
+class _CasatoolsTable(_ContextHandle):
     """``casatools.table`` handle with the same interface (transposes the Fortran-order arrays)."""
 
     def __init__(self, path: str, readonly: bool) -> None:
@@ -212,18 +222,54 @@ class _CasatoolsTable:
         self._table.close()
 
 
+def _compiled_table(path, readonly: bool):
+    """``path`` opened with the casacore library (:func:`compiled_engine`)."""
+    return (_CasacoreTable if compiled_engine() == "casacore" else _CasatoolsTable)(str(path), readonly)
+
+
+class _WritableNativeTable(_ContextHandle):
+    """A native table open for writing that goes over to the casacore library, for every later call, at the first
+    write the native engine cannot do: a column in an IncrementalStMan (FLAG_ROW of a measurement set CASA wrote)
+    or arrays outside the buckets of a StandardStMan. The measurement sets vlbipy writes have neither."""
+
+    def __init__(self, table) -> None:
+        self._table = table
+
+    def __getattr__(self, name):
+        return getattr(self._table, name)
+
+    def putcol(self, name: str, values, start: int = 0) -> None:
+        """Write ``values`` (row-major) to a column from row ``start``."""
+        from ..casacore_format.tabledat import UnsupportedTable
+        try:
+            self._table.putcol(name, values, start)
+        except UnsupportedTable as exc:
+            from ..logging_utils import get_logger
+            path = self._table.path
+            get_logger().info("{}: {}; writing it with {}", Path(path).name, exc, compiled_engine())
+            self._table.close()
+            self._table = _compiled_table(path, False)
+            self._table.putcol(name, values, start)
+
+    def close(self) -> None:
+        """Flush and close."""
+        self._table.close()
+
+
 def open_table(path, *, readonly: bool = True, engine: Optional[str] = None):
     """Open a casacore table with the selected engine; the handle reads and writes row-major arrays.
 
     With the native engine a table that uses a storage manager :mod:`vlbipy.casacore_format` does not implement
-    is opened with :func:`compiled_engine` instead (logged at debug level).
+    is opened with :func:`compiled_engine` instead (logged at debug level), and one with a column it cannot
+    write goes over to it at that write (:class:`_WritableNativeTable`).
     """
     engine = engine or table_engine()
     if engine == "native":
         from ..casacore_format.table import Table
         from ..casacore_format.tabledat import UnsupportedTable
         try:
-            return Table(path, readonly=readonly)
+            table = Table(path, readonly=readonly)
+            return table if readonly else _WritableNativeTable(table)
         except UnsupportedTable as exc:
             from ..logging_utils import get_logger
             get_logger().debug("native table engine: {} ({}); using {}", Path(path).name, exc, compiled_engine())

@@ -257,3 +257,68 @@ def select_rows(values: dict, rows) -> dict:
         else:
             out[name] = [column[r] for r in rows]
     return out
+
+
+def create_like(source, dest, nrow: int, values: dict) -> Path:
+    """Write at ``dest`` a table with the columns, keywords, ``table.info`` and subtables of the (small) table
+    ``source`` and ``nrow`` rows of ``values`` (``{column: values}`` as :func:`create_table` takes them)."""
+    import copy
+
+    from .table import Table
+    with Table(source) as table:
+        columns = [copy.deepcopy(column) for column in table.dat.columns]
+        keywords, info = dict(table.dat.keywords), table.info()
+        subtables = {name: table.subtable(name) for name, value in keywords.items() if isinstance(value, TableRef)}
+    group = next((column.dm_group for column in columns if column.dm_group), "SSM")
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+    keywords.update({name: TableRef(f"././{name}") for name in subtables})
+    dest = create_table(dest, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                        readme=info["readme"], manager_name=group)
+    for name, path in subtables.items():
+        copy_table(path, dest / name)
+    return dest
+
+
+def join_rows(first, second):
+    """The values of one column (as :func:`read_table_values` returns them) of two sets of rows, one after the other."""
+    if first is None or second is None:
+        return second if first is None else first
+    if (isinstance(first, np.ndarray) and isinstance(second, np.ndarray) and first.shape[1:] == second.shape[1:]):
+        return np.concatenate([first, second])
+    return list(first) + list(second)
+
+
+def edit_table(path, transform) -> None:
+    """Rewrite the rows of the small table at ``path`` in place: ``transform(values, nrow) -> (values, nrow)``.
+
+    Like :func:`rewrite_table`, but only the files of the table itself are replaced, so its subtables stay where
+    they are (a calibration table: ANTENNA, FIELD, SPECTRAL_WINDOW, ...). The new files are written to a directory
+    beside the table first. A table with tiled columns (visibilities) raises
+    :class:`~.tabledat.UnsupportedTable`: those are too large to be read whole.
+    """
+    from .tabledat import UnsupportedTable, read_table_dat
+    from .tsm import TILED_TYPES
+    path = Path(path)
+    tiled = [manager.type_name for manager in read_table_dat(path).managers if manager.type_name in TILED_TYPES]
+    if tiled:
+        raise UnsupportedTable(f"{path}: tiled columns are not rewritten")
+    columns, values, nrow, keywords, info = read_table_values(path)
+    for column in columns:
+        if values[column.name] is None:
+            values[column.name] = _default_values(column, nrow)
+    group = next((column.dm_group for column in columns if column.dm_group), "SSM")
+    values, nrow = transform(values, nrow)
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+    fresh = path.with_name(f".{path.name}.edit")
+    try:
+        create_table(fresh, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                     readme=info["readme"], manager_name=group)
+        for old in path.glob("table.*"):
+            if old.is_file():
+                old.unlink()
+        for new in fresh.iterdir():
+            new.replace(path / new.name)
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)

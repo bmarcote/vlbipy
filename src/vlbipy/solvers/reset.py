@@ -52,10 +52,21 @@ SCRATCH_COLUMNS = ("CORRECTED_DATA", "MODEL_DATA")
 SPECTRUM_COLUMNS = ("WEIGHT_SPECTRUM", "SIGMA_SPECTRUM")
 
 
-def remove_columns(path, names) -> list[str]:
-    """Remove the columns ``names`` that table ``path`` has (with the casacore library: the native table engine
-    does not remove columns); returns those removed. A column with a storage manager of its own takes its
-    files with it."""
+def remove_columns(path, names, *, engine: Optional[str] = None) -> list[str]:
+    """Remove the columns ``names`` that table ``path`` has; returns those removed. A column with a storage
+    manager of its own takes its files with it. The native engine removes only such columns (all that vlbipy and
+    CASA add are); one sharing its storage manager is removed with the casacore library."""
+    if (engine or table_engine()) == "native":
+        from ..casacore_format.table import Table
+        from ..casacore_format.tabledat import UnsupportedTable
+        try:
+            with Table(path, readonly=False) as table:
+                present = [name for name in names if name in table.colnames()]
+                if present:
+                    table.remove_columns(present)
+            return present
+        except UnsupportedTable as exc:
+            logger.debug("reset: {}; removing the columns with {}", exc, compiled_engine())
     if compiled_engine() == "casacore":
         from .msio import casacore_tables
         table = casacore_tables().table(str(path), readonly=False, ack=False)
@@ -132,7 +143,7 @@ def import_weights(recorded: np.ndarray, nominal: np.ndarray, *, spectra: bool) 
 
 def reset_part_job(*, path: str, engine: str, chunk_rows: int, spectra: bool, zero_from: str) -> dict:
     """Worker job: :func:`reset_to_import` on one table part."""
-    removed = remove_columns(path, SCRATCH_COLUMNS + (() if spectra else SPECTRUM_COLUMNS))
+    removed = remove_columns(path, SCRATCH_COLUMNS + (() if spectra else SPECTRUM_COLUMNS), engine=engine)
     widths = channel_widths_by_ddid(path, engine=engine)
     handle = open_table(path, readonly=False, engine=engine)
     empty = cells = 0

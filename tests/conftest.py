@@ -42,6 +42,17 @@ def _casa_log_path_restored():
 
 
 @pytest.fixture(autouse=True)
+def _default_table_engine():
+    """Every test starts and ends with no backend-chosen table engine (building a backend sets one for the process
+    and its workers)."""
+    import os
+    from vlbipy.solvers.msio import DEFAULT_ENGINE_ENV
+    os.environ.pop(DEFAULT_ENGINE_ENV, None)
+    yield
+    os.environ.pop(DEFAULT_ENGINE_ENV, None)
+
+
+@pytest.fixture(autouse=True)
 def _no_archive_network(monkeypatch):
     """Tests never reach the archives: an http(s) fetch the code under test tries fails as if offline (local
     ``file://`` URLs still work; tests that exercise a download monkeypatch these themselves)."""

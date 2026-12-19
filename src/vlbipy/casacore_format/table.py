@@ -8,7 +8,7 @@ concatenation of its parts.
 
 Writes are in place: cells that already exist can be overwritten (tiled columns through a memory map,
 fixed-size StandardStMan cells); :meth:`Table.add_column_like` adds a tiled column with the layout of
-another (CORRECTED_DATA like DATA). Anything else raises :class:`UnsupportedTable`, and the caller falls back to
+another (CORRECTED_DATA like DATA) and :meth:`Table.remove_columns` takes such columns away. Anything else raises :class:`UnsupportedTable`, and the caller falls back to
 casacore. The table is not locked: the pipeline never has casacore and this module write the same table at the
 same time.
 """
@@ -285,6 +285,46 @@ class Table:
                                                                      - len(info.manager_change_counters))
             write_lock_info(self.path, LockInfo(self.dat.nrow, len(self.dat.columns), info.modify_counter + 1,
                                                 info.table_change_counter + 1, counters))
+
+    def remove_columns(self, names) -> None:
+        """Remove columns stored in data managers of their own (tiled columns: CORRECTED_DATA, MODEL_DATA, ...),
+        with their files.
+
+        Raises :class:`~.tabledat.UnsupportedTable`, with nothing changed, when a data manager also holds a column
+        that stays: its files would have to be rewritten.
+        """
+        if self.readonly:
+            raise PermissionError(f"{self.path} was opened read-only")
+        if self.parts:
+            raise UnsupportedTable("removing columns of a concatenated table; open its parts")
+        names = list(names)
+        emptied = {self.dat.column(name).seqnr for name in names}
+        for seqnr in sorted(emptied):
+            kept = [column.name for column in self.dat.columns_of(seqnr) if column.name not in names]
+            if kept:
+                raise UnsupportedTable(f"{self.path}: {', '.join(kept)} shares a data manager with a column to remove")
+        for seqnr in emptied:
+            if seqnr in self._managers:
+                self._managers.pop(seqnr).close()
+        kept_managers = [k for k, manager in enumerate(self.dat.managers) if manager.seqnr not in emptied]
+        self.dat.columns = [column for column in self.dat.columns if column.name not in names]
+        self.dat.managers = [self.dat.managers[k] for k in kept_managers]
+        self.dat.private_keywords = type(self.dat.private_keywords)(
+            (key, value) for key, value in self.dat.private_keywords.items()
+            if not (key.startswith("Hypercolumn_") and isinstance(value, dict)
+                    and len(value.get("data", ())) and set(value["data"]) <= set(names)))
+        # The description goes first: files it no longer names are harmless, a column without files is not.
+        write_table_dat(self.path, self.dat)
+        info = read_lock_info(self.path)
+        if info is not None:
+            counters = tuple(info.manager_change_counters[k] if k < len(info.manager_change_counters) else 0
+                             for k in kept_managers)
+            write_lock_info(self.path, LockInfo(self.dat.nrow, len(self.dat.columns), info.modify_counter + 1,
+                                                info.table_change_counter + 1, counters))
+        for seqnr in emptied:
+            for path in (self.path / f"table.f{seqnr}", self.path / f"table.f{seqnr}i",
+                         *self.path.glob(f"table.f{seqnr}_TSM*")):
+                path.unlink(missing_ok=True)
 
     def flush(self) -> None:
         """Write pending changes (memory maps, rewritten StandardStMan files)."""

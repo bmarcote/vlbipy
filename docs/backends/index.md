@@ -46,16 +46,18 @@ vlbipy pipeline -p EG078B -n EVN --backend CASA
 ```toml
 # Via TOML configuration
 [global]
-backend = "casa"   # casa (default) | dask-ms (CASA + fast numpy calibration) | dummy | aips
+backend = "casa"   # casa (default) | dask-ms (fast, native: no CASA in a normal run) | dummy | aips
 ```
 
 ## The dask-ms backend
 
-`backend = "dask-ms"` is a complete pipeline backend. It is the CASA backend
-— import, flagging, plotting and export are all still CASA — with
-the calibration engine replaced by numpy solvers that read and write the
-measurement set directly from parallel worker processes, and with all imaging
-done by difmapy.
+`backend = "dask-ms"` is a complete pipeline backend. Import, flagging,
+calibration, plotting and export are done by vlbipy's own numpy code, which
+reads and writes the measurement set and the calibration tables directly
+(`vlbipy.casacore_format`) from parallel worker processes, and all imaging by
+difmapy. A normal run imports neither `casatasks` nor `casatools`: no CASA log
+file appears. CASA is loaded only when a step has no native version (see
+[Fall-backs to CASA](#fall-backs-to-casa)), and the log says so.
 
 Imaging and self-calibration always run in difmapy on the per-source split
 measurement sets under this backend: a request for `tclean` or `wsclean`
@@ -71,7 +73,7 @@ backend = "dask-ms"
 vlbipy pipeline -p EG078B -n EVN --backend dask-ms
 ```
 
-Install it in addition to CASA:
+Install it, with CASA for the fall-backs:
 
 ```bash
 pip install "vlbipy[casa,daskms]"
@@ -85,8 +87,8 @@ pip install "vlbipy[casa,daskms]"
 | `bandpass` | the instrumental bandpass |
 | `gaincal` | the pipeline's `scalar_bandpass` |
 | `applycal` | `calibrate.apply` |
-
-Everything else runs through CASA exactly as on the `casa` backend.
+| `importfitsidi`, `flagdata`, `flagmanager`, `gencal`, `statwt`, `split`, ... | import, flagging, a-priori calibration, export |
+| `table`, `msmetadata`, `ms` (casatools) | metadata, calibration tables, plots |
 
 ### How it works
 
@@ -196,7 +198,7 @@ The engine lives in `vlbipy.solvers`:
 | `VLBIPY_SYSTEMD_SCOPE=0` (environment) | On Linux with systemd, does not start the command line in a memory-limited `systemd-run --user --scope`. |
 | `VLBIPY_THREADS=N` (environment) | Threads a job uses for its array work. Default: its share of the cores (the cores divided by the jobs running at once). |
 | `VLBIPY_NUMBA=0` (environment) | Uses numpy for the calibration loops even when numba is installed. |
-| `VLBIPY_TABLE_ENGINE=casacore` or `VLBIPY_TABLE_ENGINE=casatools` (environment) | Forces the table I/O library. By default python-casacore (pulled in by dask-ms) is used when it works on the machine, otherwise `casatools.table` is used automatically (python-casacore is broken on some macOS builds). |
+| `VLBIPY_TABLE_ENGINE=casacore` or `VLBIPY_TABLE_ENGINE=casatools` (environment) | Forces the table I/O library. The dask-ms backend reads and writes tables natively (`native`). For a table the native code cannot handle (a column in an unusual storage manager, as in some measurement sets CASA wrote), and outside this backend, python-casacore (pulled in by dask-ms) is used when it works on the machine, otherwise `casatools.table` is used automatically (python-casacore is broken on some macOS builds). |
 | `[import] mms` | `true` (default) imports to a Multi-MS, which lets `applycal` run in parallel over its sub-MSs. |
 | `[import] zarr_store` | `true` also writes the zarr store `<code>.zarr` (default `false`). |
 
@@ -284,7 +286,11 @@ warning:
 - `bandtype='BPOLY'`;
 - gain types other than `G`;
 - `combine='spw'` in `bandpass` or `gaincal`;
-- an `applymode` other than `calflag`, `calflagstrict` or `calonly`.
+- an `applymode` other than `calflag`, `calflagstrict` or `calonly`;
+- `listobs`, and a FITS-IDI or UVFITS import the native importer refuses.
+
+These need `casatasks` (`pip install "vlbipy[casa]"`); without it the step
+stops with an error that says so.
 
 ## Adding a New Backend
 

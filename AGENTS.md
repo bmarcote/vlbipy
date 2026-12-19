@@ -411,3 +411,16 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   MS finds 0-0.03%. Floors matter: phases of calibrated data still wander 10-20 deg; a 3-deg tolerance flagged 34%.
 - Raw/target phases are never tested: antenna-coherent phase wander is atmosphere, not a defect, and the antenna
   statistic is built to find antenna-coherent departures.
+
+## No CASA in a dask-ms run (2026-12-19)
+
+- `DaskMsBackend.__init__` imports no CASA: `tasks` is `NativeFlagTasks(SerialTasks(LazyModule("casatasks")))`, `tools` is
+  `compat.NativeTools`, and it calls `set_default_engine("native")` (workers inherit it). This wiring existed (408f6e8,
+  348749f) and was lost in 922b145 ("dummy to drop"). `tests/test_daskms.py::test_the_backend_works_with_no_casa_installed`
+  runs the backend with casatools / casatasks / casacore blocked: keep it passing.
+- New code reads tables with `msio.open_table` (row-major) or `msio.table_tool()` (casatools-like), never
+  `import casatools` / `casacore.tables`. Metadata: hook `_ms_summary`; rows of the solve window: hook `_usable_rows`.
+- Small tables (calibration tables) are edited natively by rewriting them (`writer.edit_table`; `compat.table`
+  addrows / removerows / copyrows / putcol of strings); tiled columns are removed by `Table.remove_columns`.
+- Writes the native engine cannot do (IncrementalStMan FLAG_ROW of a CASA-written MS) switch that table to casacore
+  (`msio._WritableNativeTable`). `LazyModule` logs "... loaded" when a step does need CASA.

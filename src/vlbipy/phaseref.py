@@ -92,7 +92,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Optional
@@ -794,7 +793,7 @@ def interpolated_table(first: tuple, second: Optional[tuple], x: float, receiver
         ``rows``, ``flagged`` (fraction of rows neither reference could give), ``one_sided`` (fraction only
         one could), ``time_interpolated`` (fraction beyond ``max_gap``), ``rates`` and ``kind``.
     """
-    import casatools
+    from .casacore_format.writer import create_like
     from .solvers.apply import load_caltable
     if rates not in RATE_MODES:
         raise ValueError(f"rates must be one of {RATE_MODES}, got {rates!r}")
@@ -868,46 +867,15 @@ def interpolated_table(first: tuple, second: Optional[tuple], x: float, receiver
         flags = flag[:, None, :]
         column = "CPARAM"
     out_path = Path(out_path)
-    if out_path.exists():
-        shutil.rmtree(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    source = Path(first[0]).absolute()
-    handle = casatools.table()
-    handle.open(str(source))
-    try:
-        # The main table without its rows; ``norows`` empties the subtables too, so they are copied whole.
-        handle.copy(str(out_path.absolute()), deep=True, valuecopy=True, norows=True).close()
-        subtables = [name for name, value in handle.getkeywords().items()
-                     if isinstance(value, str) and value.startswith("Table:")]
-    finally:
-        handle.close()
-    for name in subtables:
-        shutil.rmtree(out_path / name, ignore_errors=True)
-        handle.open(str(source / name))
-        try:
-            handle.copy(str((out_path / name).absolute()), deep=True, valuecopy=True).close()
-        finally:
-            handle.close()
-    handle = casatools.table()
-    handle.open(str(out_path), nomodify=False)
-    try:
-        handle.addrows(nrow)
-        handle.putcol("TIME", t)
-        handle.putcol("INTERVAL", np.zeros(nrow))
-        handle.putcol("FIELD_ID", np.full(nrow, id_out, dtype=np.int32))
-        handle.putcol("SPECTRAL_WINDOW_ID", spw.astype(np.int32))
-        handle.putcol("ANTENNA1", antenna.astype(np.int32))
-        handle.putcol("ANTENNA2", np.full(nrow, -1, dtype=np.int32))
-        handle.putcol("SCAN_NUMBER", np.zeros(nrow, dtype=np.int32))
-        handle.putcol("OBSERVATION_ID", np.zeros(nrow, dtype=np.int32))
-        # casatools takes Fortran order: (npar, nchan, nrow).
-        dtype = np.float32 if column == "FPARAM" else np.complex64
-        handle.putcol(column, param.astype(dtype).transpose(2, 1, 0))
-        handle.putcol("PARAMERR", np.zeros(param.shape, dtype=np.float32).transpose(2, 1, 0))
-        handle.putcol("SNR", np.where(flags, 0.0, 1.0).astype(np.float32).transpose(2, 1, 0))
-        handle.putcol("FLAG", flags.transpose(2, 1, 0))
-    finally:
-        handle.close()
+    zeros = np.zeros(nrow, dtype=np.int32)
+    create_like(Path(first[0]).absolute(), out_path.absolute(), nrow, {
+        "TIME": t, "INTERVAL": np.zeros(nrow), "FIELD_ID": np.full(nrow, id_out, dtype=np.int32),
+        "SPECTRAL_WINDOW_ID": spw.astype(np.int32), "ANTENNA1": antenna.astype(np.int32),
+        "ANTENNA2": np.full(nrow, -1, dtype=np.int32), "SCAN_NUMBER": zeros, "OBSERVATION_ID": zeros,
+        column: param.astype(np.float32 if column == "FPARAM" else np.complex64),
+        "PARAMERR": np.zeros(param.shape, dtype=np.float32),
+        "SNR": np.where(flags, 0.0, 1.0).astype(np.float32), "FLAG": np.ascontiguousarray(flags)})
     one_sided = float(np.mean((va["flag"] ^ vb["flag"]))) if nrow and not single else 0.0
     summary = {"rows": int(nrow), "kind": ta.kind, "flagged": float(np.mean(flag)) if nrow else 0.0,
                "one_sided": one_sided, "time_interpolated": float(np.mean(sparse)) if nrow else 0.0,

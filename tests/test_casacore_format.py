@@ -15,7 +15,7 @@ except ImportError:
 
 from vlbipy.casacore_format.aipsio import AipsReader, AipsWriter, TableRef
 from vlbipy.casacore_format.table import Table
-from vlbipy.casacore_format.tabledat import read_table_dat, serialize_table_dat
+from vlbipy.casacore_format.tabledat import UnsupportedTable, read_table_dat, serialize_table_dat
 from vlbipy.casacore_format.writer import array_column, copy_table, create_table, rewrite_table, scalar_column
 
 NROW = 300
@@ -337,3 +337,93 @@ def test_release_maps_between_block_writes_keeps_the_table_identical(tmp_path):
     assert files and files == sorted(p.name for p in paths[1].glob("table.f*_TSM*"))
     for name in files:
         assert (paths[0] / name).read_bytes() == (paths[1] / name).read_bytes()
+
+
+def test_columns_are_removed_with_their_files(written):
+    path, values = written
+    with Table(path, readonly=False) as table:
+        table.add_column_like("CORRECTED_DATA", "DATA")
+    files = {p.name for p in path.iterdir()}
+    with Table(path, readonly=False) as table:
+        with pytest.raises(UnsupportedTable):
+            table.remove_columns(["CORRECTED_DATA", "I"])              # I shares its storage manager
+        assert "CORRECTED_DATA" in table.colnames() and "I" in table.colnames()
+        table.remove_columns(["CORRECTED_DATA", "DATA"])
+    with Table(path) as table:
+        assert "DATA" not in table.colnames() and "CORRECTED_DATA" not in table.colnames()
+        assert _same(table.getcol("FLAG"), values["FLAG"]) and _same(table.getcol("I"), values["I"])
+        assert not any(key.startswith("Hypercolumn") and "DATA" in value["data"]
+                       for key, value in table.dat.private_keywords.items())
+    assert {p.name for p in path.iterdir()} < files
+    with Table(path, readonly=False) as table:                          # and the name can be used again
+        table.add_column_like("CORRECTED_DATA", "FLAG")
+
+
+def test_casa_opens_a_table_with_removed_columns(written):
+    casatools = pytest.importorskip("casatools")
+    path, values = written
+    with Table(path, readonly=False) as table:
+        table.remove_columns(["DATA"])
+    tb = casatools.table()
+    assert tb.open(str(path), nomodify=False)
+    assert "DATA" not in tb.colnames()
+    assert np.array_equal(tb.getcol("FLAG").T, values["FLAG"]) and np.array_equal(tb.getcol("I"), values["I"])
+    tb.close()
+
+
+def test_the_table_tool_edits_rows_of_small_tables_natively(tmp_path, monkeypatch):
+    """Rows added, removed and copied, strings and arrays of another shape: what the calibration tables need,
+    with the subtables left alone and without CASA."""
+    from vlbipy.casacore_format import compat
+
+    def no_casa(self, reason=""):
+        raise AssertionError(f"went to casatools for {reason}")
+    monkeypatch.setattr(compat.table, "_promote_to_casatools", no_casa)
+    columns = [scalar_column("ANTENNA1", "int"), scalar_column("NAME", "string"), array_column("GAIN", "complex")]
+    gain = np.arange(24, dtype=np.complex64).reshape(4, 3, 2)
+    for name in ("a.tab", "b.tab"):
+        create_table(tmp_path / name, columns, 4, {"ANTENNA1": np.arange(4, dtype=np.int32),
+                                                   "NAME": ["w", "x", "y", "a long station name"], "GAIN": gain},
+                     keywords={"ANTENNA": TableRef("././ANTENNA")}, info=("Calibration", "G Jones"))
+        create_table(tmp_path / name / "ANTENNA", [scalar_column("NAME", "string")], 1, {"NAME": ["EF"]})
+    tb = compat.table()
+    tb.open(str(tmp_path / "a.tab"), nomodify=False)
+    tb.removerows([1, 3])
+    assert tb.nrows() == 2 and list(tb.getcol("NAME")) == ["w", "y"]
+    assert np.array_equal(tb.getcol("GAIN").T, gain[[0, 2]])
+    tb.putcol("NAME", np.array(["EFFELSBERG", "y"]))
+    tb.copyrows(str(tmp_path / "b.tab"))
+    tb.addrows(1)
+    assert tb.nrows() == 3 and list(tb.getcol("NAME")) == ["EFFELSBERG", "y", ""]
+    tb.close()
+    with Table(tmp_path / "b.tab") as table:
+        assert table.getcol("NAME") == ["w", "x", "y", "a long station name", "EFFELSBERG", "y"]
+        assert np.array_equal(table.getcol("GAIN"), gain[[0, 1, 2, 3, 0, 2]])
+        assert table.info()["subType"] == "G Jones"
+        with Table(table.subtable("ANTENNA")) as antennas:
+            assert antennas.getcol("NAME") == ["EF"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.tab", "b.tab"]
+
+
+def test_a_write_the_native_engine_cannot_do_goes_to_casacore(tmp_path, monkeypatch):
+    """FLAG_ROW of a measurement set CASA wrote is in an IncrementalStMan."""
+    casatools = pytest.importorskip("casatools")
+    from vlbipy.solvers import msio
+    monkeypatch.setenv(msio.ENGINE_ENV, "native")
+    monkeypatch.setattr(msio, "compiled_engine", lambda: "casatools")
+    tb = casatools.table()
+    described = {name: {"valueType": kind, "dataManagerType": manager, "dataManagerGroup": manager, "option": 0,
+                        "maxlen": 0, "comment": "", "keywords": {}}
+                 for name, kind, manager in (("FLAG_ROW", "boolean", "IncrementalStMan"),
+                                             ("SCAN", "int", "StandardStMan"))}
+    tb.create(str(tmp_path / "t.tab"), described, nrow=6)
+    tb.putcol("FLAG_ROW", np.zeros(6, dtype=bool))
+    tb.putcol("SCAN", np.arange(6))
+    tb.close()
+    with msio.open_table(tmp_path / "t.tab", readonly=False) as table:
+        table.putcol("SCAN", np.arange(6, dtype=np.int32) + 10)          # native
+        table.putcol("FLAG_ROW", np.ones(3, dtype=bool), 3)
+        table.putcol("SCAN", np.full(1, 99, dtype=np.int32), 0)
+    with msio.open_table(tmp_path / "t.tab") as table:
+        assert table.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
+        assert table.getcol("SCAN").tolist() == [99, 11, 12, 13, 14, 15]

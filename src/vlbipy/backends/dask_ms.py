@@ -3,8 +3,8 @@
 The measurement set stays the single source of truth, written by the native
 FITS-IDI import (:func:`vlbipy.solvers.idi_import.import_fitsidi` — CASA's
 ``importfitsidi`` + ``partition`` without CASA; a file the native importer does
-not cover still goes through the CASA tasks). CASA still flags and exports the
-measurement set; what changes is every step that used to dominate the run time:
+not cover still goes through the CASA tasks), and flagged, calibrated and exported
+natively. What changes most is every step that used to dominate the run time:
 
 * fringe fitting (single-band delay, multi-band delay, the per-scan SNR survey),
 * bandpass and gain solves,
@@ -26,15 +26,14 @@ subtables). The store is optional (``[import].zarr_store`` or ``vlbipy export``)
 and read-only as far as the pipeline is concerned; it is enough on its own to
 rebuild the metadata after the measurement set has been deleted.
 
-Two conversion paths produce identical stores:
-
-* **casacore path** — dask-ms's native reader (``xds_from_ms``), used when
-  python-casacore works on this machine;
-* **casatools path** — a chunked reader built on ``casatools.table``, used where
-  python-casacore is broken (it segfaults on some macOS builds, so health is
-  probed in a subprocess) or not installed.
+Every table (measurement set, calibration tables) is read and written by :mod:`vlbipy.casacore_format`, with no
+casacore library in the process: creating the backend makes ``native`` the default table engine
+(:func:`vlbipy.solvers.msio.set_default_engine`). CASA is not imported at all unless a step has no native version
+(``listobs``, ``rflag``, an import the native importer does not cover, ...): casatasks and casatools are then loaded
+at that moment, with a line in the log, and only then does a CASA log file appear.
 
 """
+import importlib.util
 import shutil
 import threading
 import time
@@ -43,13 +42,15 @@ from typing import Optional
 
 import numpy as np
 
+from ..casacore_format.compat import LazyModule, NativeTools
 from ..errors import BackendError
 from ..logging_utils import get_logger, warnings
 from ..models import Antenna, FreqSetup, ObsMetadata, Scan, Stokes
-from ..solvers.msio import table_engine
+from ..solvers.msio import set_default_engine, table_engine
 from ..tools import space_available_gb
+from .base import Backend
 from .casa import (CASA_LOCK, IMPORT_FLAG_VERSION, is_complete_table, CasaBackend, CasaCalibrationOps, CasaDataOps,
-                   CasaExportOps, CasaFlagOps)
+                   CasaExportOps, CasaFlagOps, SerialTasks)
 
 logger = get_logger()
 
@@ -85,11 +86,6 @@ _VALUETYPE_DTYPES = {"complex": np.complex64, "dcomplex": np.complex128, "float"
                      "short": np.int16, "boolean": np.bool_}
 
 
-def _casacore_is_healthy() -> bool:
-    """Return True if python-casacore imports cleanly on this machine (see :func:`vlbipy.solvers.msio.table_engine`)."""
-    return table_engine() == "casacore"
-
-
 def _column_dims(name: str, ndim: int) -> tuple[str, ...]:
     """Return the dimension names for a column: standard names for known columns,
     per-column names otherwise (avoids same-rank shape conflicts within a Dataset)."""
@@ -118,99 +114,66 @@ def _zero_pad_cells(cells: list, dtype) -> np.ndarray:
     return out
 
 
-def _casatools_read(ms: str, taql: str, column: str, startrow: int, nrow: int,
-                    dtype=None) -> np.ndarray:
-    """Read ``nrow`` rows of one column via casatools, returned row-major.
-
-    casatools returns Fortran order (``(..., nrows)``); ``.T`` yields ``(nrows, ...)``.
-    ``dtype`` restores the on-disk type (casatools upcasts to double precision).
-    """
-    import casatools
-    table = casatools.table()
-    table.open(ms)
-    try:
-        selection = table.query(taql) if taql else table
-        try:
-            values = np.asarray(selection.getcol(column, startrow, nrow)).T
-            return values.astype(dtype, copy=False) if dtype is not None else values
-        finally:
-            if taql:
-                selection.close()
-    finally:
-        table.close()
+def _read_rows(path: str, column: str, rows: np.ndarray) -> np.ndarray:
+    """The cells of ``column`` at the (sorted) row indices ``rows`` of a table, row-major and in the on-disk type."""
+    from ..casacore_format.table import Table
+    first, last = int(rows[0]), int(rows[-1]) + 1
+    with Table(path) as table:
+        if last - first <= 4 * rows.size:                    # consecutive or nearly: one read
+            values = np.asarray(table.getcol(column, first, last - first))
+            return values if last - first == rows.size else values[rows - first]
+        spans = np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
+        return np.concatenate([np.asarray(table.getcol(column, int(span[0]), span.size)) for span in spans])
 
 
-def _casatools_table_to_dataset(path: str, taql: str = "", chunk_rows: int = _DEFAULT_CHUNK_ROWS,
-                                attrs: Optional[dict] = None, skip: set = frozenset(),
-                                lazy: bool = True):
-    """Build a dask-ms Dataset for one (sub)table / TAQL selection via casatools.
+def _table_to_dataset(path: str, rows: Optional[np.ndarray] = None, chunk_rows: int = _DEFAULT_CHUNK_ROWS,
+                      attrs: Optional[dict] = None, skip: set = frozenset(), lazy: bool = True):
+    """Build a dask-ms Dataset of the rows ``rows`` (None: all) of one (sub)table, read natively.
 
     With ``lazy=True`` (main table) columns become delayed chunked reads. With
     ``lazy=False`` (subtables, which are small) columns are read fully up front,
     so any read failure surfaces here instead of inside a later dask compute.
 
-    Columns are skipped when the single-row probe fails (undefined cells, e.g.
-    HISTORY.APP_PARAMS; debug log). Columns whose probe passes but whose full
-    read fails have variable row shapes (e.g. GAIN_CURVE.GAIN, whose shape
-    follows NUM_POLY): those are read row by row and zero-padded to the maximum
-    shape so no data is lost. Returns None for empty selections.
+    Columns whose first cell is undefined (e.g. HISTORY.APP_PARAMS) are skipped
+    (debug log). Columns with variable row shapes (e.g. GAIN_CURVE.GAIN, whose shape
+    follows NUM_POLY) are zero-padded to the maximum shape so no data is lost.
+    Returns None for an empty selection.
     """
-    import casatools
     import dask
     import dask.array as da
     from daskms import Dataset
 
+    from ..casacore_format.table import Table
+
     table_name = Path(path).name
-    table = casatools.table()
-    table.open(path)
-    try:
-        selection = table.query(taql) if taql else table
-        try:
-            nrows = selection.nrows()
-            if nrows == 0:
-                return None
-            probes = {}
-            dtypes = {}
-            eager = {}
-            for name in selection.colnames():
-                if name in skip:
-                    continue
-                # Reads that are known to fail are not attempted: casatools prints every exception it
-                # raises as a SEVERE line on the terminal, even when the caller expects and handles it.
-                if not selection.iscelldefined(name, 0):
-                    logger.debug("skipping column {} of {}: its first cell is undefined", name, table_name)
-                    continue
+    probes, eager = {}, {}
+    with Table(path) as table:
+        rows = np.arange(table.nrows()) if rows is None else np.asarray(rows)
+        if rows.size == 0:
+            return None
+        for name in table.colnames():
+            if name in skip:
+                continue
+            first = table.getcol(name, int(rows[0]), 1)
+            if not len(first) or first[0] is None:
+                logger.debug("skipping column {} of {}: its first cell is undefined", name, table_name)
+                continue
+            if lazy:
+                probes[name] = np.asarray(first)
+                continue
+            values = table.getcol(name)
+            if isinstance(values, list) and not isinstance(values[0], str):
+                cells = [None if cell is None else np.asarray(cell) for cell in values]
+                if cells[0].dtype == object:                                        # strings
+                    cells = [None if cell is None else cell.astype(str) for cell in cells]
                 try:
-                    probes[name] = np.asarray(selection.getcol(name, 0, 1)).T
-                    value_type = str(selection.getcoldesc(name).get("valueType", "")).lower()
-                    dtypes[name] = _VALUETYPE_DTYPES.get(value_type, probes[name].dtype)
-                except RuntimeError as exc:
-                    logger.debug("skipping column {} of {}: {}", name, table_name, exc)
+                    values = _zero_pad_cells(cells, np.result_type(*{c.dtype for c in cells if c is not None}))
+                except ValueError:
+                    logger.debug("skipping column {} of {}: no readable cells", name, table_name)
                     continue
-                if not lazy:
-                    if not selection.isvarcol(name):
-                        eager[name] = np.asarray(selection.getcol(name)).T.astype(dtypes[name], copy=False)
-                        continue
-                    # A variable-shape column (GAIN_CURVE.GAIN follows NUM_POLY): cell by cell, zero-padded to the
-                    # largest shape when the rows differ.
-                    cells = [np.asarray(selection.getcell(name, row)).T if selection.iscelldefined(name, row)
-                             else None for row in range(nrows)]
-                    shapes = {cell.shape for cell in cells if cell is not None}
-                    if len(shapes) == 1 and all(cell is not None for cell in cells):
-                        eager[name] = np.stack(cells).astype(dtypes[name], copy=False)
-                        continue
-                    try:
-                        eager[name] = _zero_pad_cells(cells, dtypes[name])
-                    except ValueError:
-                        logger.debug("skipping column {} of {}: no readable cells", name, table_name)
-                        continue
-                    logger.debug("{}: column {} has variable row shapes; zero-padded to {}",
-                                 table_name, name, eager[name].shape[1:])
-        finally:
-            if taql:
-                selection.close()
-    finally:
-        table.close()
+                logger.debug("{}: column {} has variable row shapes; zero-padded to {}", table_name, name,
+                             values.shape[1:])
+            eager[name] = np.asarray(values)[rows]
 
     data_vars = {}
     if not lazy:
@@ -218,22 +181,26 @@ def _casatools_table_to_dataset(path: str, taql: str = "", chunk_rows: int = _DE
             data_vars[name] = (_column_dims(name, values.ndim), da.from_array(values, chunks=values.shape))
         return Dataset(data_vars, attrs=attrs or {}) if data_vars else None
 
-    row_chunk = min(chunk_rows, nrows)
-    row_chunks = [row_chunk] * (nrows // row_chunk)
-    if nrows % row_chunk:
-        row_chunks.append(nrows % row_chunk)
-
+    pieces = [rows[start:start + chunk_rows] for start in range(0, rows.size, chunk_rows)]
     for name, probe in probes.items():
-        cell_shape = probe.shape[1:]
-        dtype = dtypes[name]
-        blocks = []
-        start = 0
-        for n in row_chunks:
-            delayed_read = dask.delayed(_casatools_read)(path, taql, name, start, n, dtype)
-            blocks.append(da.from_delayed(delayed_read, shape=(n,) + cell_shape, dtype=dtype))
-            start += n
-        data_vars[name] = (_column_dims(name, 1 + len(cell_shape)), da.concatenate(blocks, axis=0))
+        blocks = [da.from_delayed(dask.delayed(_read_rows)(path, name, piece),
+                                  shape=(piece.size,) + probe.shape[1:], dtype=probe.dtype) for piece in pieces]
+        data_vars[name] = (_column_dims(name, probe.ndim), da.concatenate(blocks, axis=0))
     return Dataset(data_vars, attrs=attrs or {})
+
+
+def _main_datasets(ms: Path, chunk_rows: int = _DEFAULT_CHUNK_ROWS) -> list:
+    """The main table as lazy dask-ms datasets, one per (FIELD_ID, DATA_DESC_ID) as ``xds_from_ms`` gives them."""
+    from ..casacore_format.table import Table
+    with Table(ms) as table:
+        fields, ddids = (np.asarray(table.getcol(name)) for name in ("FIELD_ID", "DATA_DESC_ID"))
+    pairs = sorted(set(zip(fields.tolist(), ddids.tolist())))
+    logger.info("  {} partitions (FIELD_ID x DATA_DESC_ID), {} rows", len(pairs), len(fields))
+    datasets = [_table_to_dataset(str(ms), np.flatnonzero((fields == field_id) & (ddids == ddid)), chunk_rows,
+                                  attrs={"FIELD_ID": int(field_id), "DATA_DESC_ID": int(ddid)},
+                                  skip=_SKIP_MAIN_COLUMNS)
+                for field_id, ddid in pairs]
+    return [dataset for dataset in datasets if dataset is not None]
 
 
 def _list_subtables(ms: Path) -> list[str]:
@@ -264,47 +231,18 @@ def ms_to_daskms(ms, store, chunk_rows: int = _DEFAULT_CHUNK_ROWS) -> Path:
     ms, store = Path(ms), Path(store)
     if not ms.is_dir():
         raise BackendError(f"measurement set not found: {ms}")
-    use_casacore = _casacore_is_healthy()
-    logger.info("converting {} -> dask-ms store {} (reader: {})", ms.name, store.name,
-                "casacore" if use_casacore else "casatools")
-
-    if use_casacore:
-        import daskms
-        main_datasets = daskms.xds_from_ms(str(ms), chunks={"row": chunk_rows})
-        dask.compute(xds_to_zarr(main_datasets, str(store)))
-        # Subtables are converted and computed one by one so a bad table (e.g. a
-        # variable-shape column) skips just that table, with its partial dir removed.
-        for name in _list_subtables(ms):
-            try:
-                sub = daskms.xds_from_table(f"{ms}::{name}")
-                dask.compute(xds_to_zarr(sub, f"{store}::{name}"))
-            except Exception as exc:  # noqa: BLE001 - optional subtables must not abort conversion
-                warnings.warn(f"could not convert subtable {name}: {exc}")
-                shutil.rmtree(store / name, ignore_errors=True)  # drop any partial write
-    else:
-        keys = _casatools_read(str(ms), "", "FIELD_ID", 0, -1), _casatools_read(str(ms), "", "DATA_DESC_ID", 0, -1)
-        pairs = sorted(set(zip(keys[0].tolist(), keys[1].tolist())))
-        logger.info("  {} partitions (FIELD_ID x DATA_DESC_ID), {} rows", len(pairs), len(keys[0]))
-        main_datasets = []
-        for field_id, ddid in pairs:
-            taql = f"FIELD_ID=={field_id} && DATA_DESC_ID=={ddid}"
-            dataset = _casatools_table_to_dataset(str(ms), taql, chunk_rows,
-                                                  attrs={"FIELD_ID": int(field_id), "DATA_DESC_ID": int(ddid)},
-                                                  skip=_SKIP_MAIN_COLUMNS)
-            if dataset is not None:
-                main_datasets.append(dataset)
-        # casatools table tools are not thread-safe: compute serially.
-        dask.compute(xds_to_zarr(main_datasets, str(store)), scheduler="synchronous")
-        # Subtables are read eagerly (they are small), so read failures surface here
-        # per table instead of aborting the whole conversion.
-        for name in _list_subtables(ms):
-            try:
-                sub = _casatools_table_to_dataset(str(ms / name), lazy=False)
-                if sub is not None:
-                    dask.compute(xds_to_zarr([sub], f"{store}::{name}"), scheduler="synchronous")
-            except Exception as exc:  # noqa: BLE001 - optional subtables must not abort conversion
-                warnings.warn(f"could not convert subtable {name}: {exc}")
-                shutil.rmtree(store / name, ignore_errors=True)  # drop any partial write
+    logger.info("converting {} -> dask-ms store {}", ms.name, store.name)
+    dask.compute(xds_to_zarr(_main_datasets(ms, chunk_rows), str(store)))
+    # Subtables are converted one by one (they are small and read up front), so a bad table skips just that
+    # table, with its partial directory removed, instead of aborting the whole conversion.
+    for name in _list_subtables(ms):
+        try:
+            sub = _table_to_dataset(str(ms / name), lazy=False)
+            if sub is not None:
+                dask.compute(xds_to_zarr([sub], f"{store}::{name}"))
+        except Exception as exc:  # noqa: BLE001 - optional subtables must not abort conversion
+            warnings.warn(f"could not convert subtable {name}: {exc}")
+            shutil.rmtree(store / name, ignore_errors=True)  # drop any partial write
 
     logger.info("dask-ms store written: {}", store)
     return store
@@ -761,11 +699,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         if not ms.is_dir():
             raise BackendError(f"data not found for {project_code}: neither a dask-ms store nor a measurement "
                                "set exists (run import_data first)")
-        if table_engine() != "casacore":
-            raise BackendError("lazy access to a measurement set needs a working python-casacore; "
-                               f"export a store instead: vlbipy export -p {project_code} --format dask-ms")
-        import daskms
-        return daskms.xds_from_ms(str(ms), chunks={"row": _DEFAULT_CHUNK_ROWS})
+        return _main_datasets(Path(ms))
 
     # -- metadata --
     def get_metadata(self, project_code: str, source_names: list[str], observatory: str) -> ObsMetadata:
@@ -773,6 +707,26 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         if self._has_ms(project_code):
             return super().get_metadata(project_code, source_names, observatory)
         return self._metadata_from_store(project_code)
+
+    def _ms_summary(self, ms: Path) -> dict:
+        """What CASA's msmetadata reports, read natively (:func:`vlbipy.solvers.ms_metadata.ms_summary`)."""
+        from ..solvers.ms_metadata import ms_summary
+        return ms_summary(ms)
+
+    def get_subband_participation(self, project_code: str, antenna_names: list[str]) -> dict[str, tuple[int, ...]]:
+        """``{antenna: (subbands with observable data, ...)}`` as :meth:`CasaDataOps.get_subband_participation`
+        defines them, from the native flag counts (:func:`vlbipy.solvers.flagdata.count_flags`)."""
+        from ..solvers.flagdata import count_flags
+        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=False)
+        valid = counts["observable"] > counts["flagged"]                        # (antenna1, antenna2, ddid)
+        recorded = valid.any(axis=1) | valid.any(axis=0)                        # (antenna, ddid)
+        logger.info("subband participation of {} antennas counted in {:.1f}s", len(antenna_names), counts["seconds"])
+        result = {name: tuple(int(ddid) for ddid in np.flatnonzero(recorded[index])) if index < len(recorded) else ()
+                  for index, name in enumerate(antenna_names)}
+        for name, ddids in result.items():
+            if not ddids:
+                logger.warning("antenna {} has no observable data in any subband", name)
+        return result
 
     def _metadata_from_store(self, project_code: str) -> ObsMetadata:
         """Read the full observation metadata from the zarr store (no measurement set needed)."""
@@ -946,6 +900,23 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
         # Its SNR column tells "no data" (0) from "below minsnr"; the lower-SNR retry relies on that.
         self._fringefit_native = False
         self._fringefit_native = self._run_fast("fringefit", fringefit, params, super()._run_fringefit_task)
+
+    def _usable_rows(self, project_code: str, scan_number: int, ref: int,
+                     others: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        """Time and unflagged fraction of a scan's rows on the baselines to ``ref``, read natively."""
+        from ..solvers.msio import read_layout, read_runs, run_specs, select_runs, split_rows
+        engine = table_engine()
+        layout = read_layout(self.backend.ms_path(project_code), engine=engine)
+        times, good = [np.zeros(0)], [np.zeros(0)]
+        for specs in split_rows(run_specs(layout, select_runs(layout, scans={scan_number})), _DEFAULT_CHUNK_ROWS):
+            block = read_runs(specs, ["TIME", "FLAG", "FLAG_ROW", "ANTENNA1", "ANTENNA2"], engine=engine)
+            ant1, ant2 = np.asarray(block["ANTENNA1"]), np.asarray(block["ANTENNA2"])
+            keep = ((ant1 == ref) & np.isin(ant2, others)) | ((ant2 == ref) & np.isin(ant1, others))
+            unflagged = 1.0 - np.asarray(block["FLAG"], dtype=bool)[keep].mean(axis=(1, 2))
+            unflagged[np.asarray(block["FLAG_ROW"], dtype=bool)[keep]] = 0.0
+            times.append(np.asarray(block["TIME"], dtype=float)[keep])
+            good.append(unflagged)
+        return np.concatenate(times), np.concatenate(good)
 
     def _run_gencal_task(self, params: dict) -> None:
         """``gencal(caltype='tsys')`` with :func:`vlbipy.solvers.apriori.tsys` (22 min -> 26 s on
@@ -1609,15 +1580,22 @@ class DaskMsBackend(CasaBackend):
     export_ops = DaskMsExportOps
 
     def __init__(self, work_dir: str = ".") -> None:
-        from ..tools import ensure_casa_data_dir
-        ensure_casa_data_dir()                     # daskms imports python-casacore, which expects it
-        try:
-            import daskms  # noqa: F401
-        except ImportError as exc:
+        if importlib.util.find_spec("daskms") is None:
             raise BackendError("the dask-ms backend requires dask-ms: "
-                               "pip install vlbipy[daskms]") from exc
-        super().__init__(work_dir)
-        self.tasks = NativeFlagTasks(self.tasks)
+                               "pip install vlbipy[daskms]")
+        # CASA is loaded only if a step needs one of its tasks or tools (CasaBackend.__init__ would load it now).
+        self._casa_log_redirected = False
+        self.tasks = NativeFlagTasks(SerialTasks(LazyModule("casatasks", on_import=self._casa_loaded)))
+        self.tools = NativeTools(LazyModule("casatools", on_import=self._casa_loaded))
+        self._ms_overrides: dict[str, Path] = {}
+        set_default_engine("native")               # every table read and written natively, here and in the workers
+        Backend.__init__(self, work_dir)
+
+    def _casa_loaded(self, _module) -> None:
+        """Send the log of a CASA that a step just loaded to the project's log directory."""
+        if not self._casa_log_redirected:
+            self._casa_log_redirected = True
+            self.redirect_casa_log()
 
     def store_path(self, project_code: str) -> Path:
         """Return the zarr-store path for a project (work_dir/<code>.zarr)."""

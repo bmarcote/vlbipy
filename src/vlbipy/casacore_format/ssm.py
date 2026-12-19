@@ -25,7 +25,7 @@ from typing import Optional
 
 import numpy as np
 
-from .aipsio import SCALAR_DTYPES, TP_BOOL, TP_INT, TP_STRING, TP_UINT, AipsReader, AipsWriter
+from .aipsio import SCALAR_DTYPES, TP_BOOL, TP_STRING, TP_UINT, AipsReader, AipsWriter
 from .arrayfile import ArrayFile, ArrayFileWriter
 from .tabledat import OPTION_DIRECT, OPTION_FIXED_SHAPE, ColumnDesc, DataManagerEntry, UnsupportedTable
 

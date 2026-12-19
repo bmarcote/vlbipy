@@ -29,7 +29,7 @@ from loguru import logger
 
 # The thresholds shared with the general comments are defined once, in vlbipy.comments.
 from .comments import (FRINGE_DETECTION_SNR, GAIN_BAD_DEVIATION, GAIN_DECIMALS, GAIN_WARN_DEVIATION,
-                       NO_DATA_FLAGGED_FRACTION, build_comments, format_flux, group_comments, load_run_warnings)
+                       NO_DATA_FLAGGED_FRACTION, build_comments, group_comments, load_run_warnings)
 from .diagnostics import sexagesimal
 
 #: (file stem, tab title) in display order. ``index`` is the overview.
@@ -801,11 +801,11 @@ def _amplitude_table_factors(path) -> dict[str, dict[tuple[int, int], float]]:
     cannot be read.
     """
     try:
-        from casacore.tables import table
-        with table(str(path), ack=False) as main:
+        from .solvers.msio import open_table
+        with open_table(path) as main:
             cparam, flag = main.getcol("CPARAM"), main.getcol("FLAG")
             antenna, spw = main.getcol("ANTENNA1"), main.getcol("SPECTRAL_WINDOW_ID")
-        with table(str(Path(path) / "ANTENNA"), ack=False) as subtable:
+        with open_table(Path(path) / "ANTENNA") as subtable:
             names = [str(n) for n in subtable.getcol("NAME")]
     except Exception as exc:  # noqa: BLE001 - the total just goes without this factor
         logger.debug("dashboard: could not read {} ({})", path, exc)

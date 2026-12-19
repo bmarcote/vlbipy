@@ -30,7 +30,8 @@ no loop over antennas or subbands. Its rows are indexed once (`_lookup`), and a 
 solutions around every grid point (`_brackets`). Every grid value depends only on its own subband, antenna,
 time and channel, so a row is corrected the same way whichever block it is evaluated in.
 
-casatools is imported lazily; getcol returns Fortran order so array columns are transposed (see caltable.py).
+Tables are read with the selected table engine (:func:`vlbipy.solvers.msio.table_tool`), whose getcol returns
+Fortran order as casatools does, so array columns are transposed.
 """
 from __future__ import annotations
 
@@ -270,12 +271,12 @@ def load_caltable(path) -> CalTableData:
 
 
 def _read_caltable(path: Path) -> CalTableData:
-    """Read a calibration table from disk (see :func:`load_caltable`)."""
-    import casatools
+    """Read a calibration table from disk with the selected table engine (see :func:`load_caltable`)."""
+    from .msio import table_tool
 
     t_start = _time.perf_counter()
     path = Path(path).absolute()
-    tb = casatools.table()
+    tb = table_tool()
     tb.open(str(path))
     keywords = tb.getkeywords()
     kind = str(keywords.get("VisCal", tb.info().get("subType", "")))
@@ -288,7 +289,7 @@ def _read_caltable(path: Path) -> CalTableData:
                                                                "ANTENNA1", "ANTENNA2", "SCAN_NUMBER")}
     if nrow == 0:
         raise ValueError(f"calibration table {path} has no rows")
-    # casatools returns Fortran order (npar, nchan_t, nrow); transpose to (nrow, nchan_t, npar).
+    # The table tool returns Fortran order (npar, nchan_t, nrow); transpose to (nrow, nchan_t, npar).
     param = _row_major_column(tb.getcol(param_col), nrow, param_col, path)
     flag = _row_major_column(tb.getcol("FLAG"), nrow, "FLAG", path)
     snr = _row_major_column(tb.getcol("SNR"), nrow, "SNR", path)

@@ -8,7 +8,6 @@ or ``module:qualname`` references. See :mod:`vlbipy.registry` for details.
 """
 from __future__ import annotations
 
-from ..errors import BackendError
 from ..registry import get_backend, list_backends, register_backend  # noqa: F401
 from .base import Backend
 from .dummy import DummyBackend

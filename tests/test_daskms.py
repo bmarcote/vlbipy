@@ -333,3 +333,77 @@ def test_casa_tasks_never_run_in_two_threads_at_once():
     assert tasks.casalog == "log"                                       # not a task: passed through
     with CASA_LOCK:
         assert tasks.clearcal(vis="nested.ms") == "nested.ms"           # re-entrant in one thread
+
+
+def test_native_tables_are_the_default_only_under_the_dask_ms_backend(tmp_path, monkeypatch):
+    pytest.importorskip("casatasks")
+    from vlbipy.backends.casa import CasaBackend
+    from vlbipy.solvers import msio
+    monkeypatch.delenv(msio.ENGINE_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert msio.table_engine() == msio.compiled_engine()             # no backend: casacore / casatools
+    DaskMsBackend(str(tmp_path))
+    assert msio.table_engine() == "native"
+    CasaBackend(str(tmp_path))
+    assert msio.table_engine() == msio.compiled_engine()
+    monkeypatch.setenv(msio.ENGINE_ENV, "native")                     # the explicit choice wins
+    assert msio.table_engine() == "native"
+
+
+_WITHOUT_CASA = """
+import sys
+class Blocked:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("casatools", "casatasks", "casacore"):
+            raise ImportError(f"{name} is blocked")
+sys.meta_path.insert(0, Blocked())
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from pathlib import Path
+import numpy as np
+from test_emerlin_solve import NANT, make_ms
+from vlbipy.backends.dask_ms import DaskMsBackend
+from vlbipy.errors import BackendError
+from vlbipy.solvers.apply import load_caltable
+from vlbipy.solvers.reset import remove_columns
+work = Path(sys.argv[3])
+ms = make_ms(work / "sim.ms")
+backend = DaskMsBackend(str(work))
+backend.register_ms("sim", ms)
+names = [f"A{i}" for i in range(NANT)]
+meta = backend.data.get_metadata("sim", [], "EVN")
+assert list(meta.antennas) == names and len(meta.scans) == 1
+assert backend.data.get_subband_participation("sim", names) == {name: (0,) for name in names}
+times, good = backend.calibrate._usable_rows("sim", 1, 0, [1, 2])
+assert times.size and np.all(good == 1.0)
+assert np.all(np.diff(np.unique(times)) > 0) and times.size == 2 * np.unique(times).size
+(main,) = backend.data.datasets("sim")
+assert main.DATA.data.compute().shape[0] == main.sizes["row"]
+from vlbipy.casacore_format.table import Table
+with Table(ms, readonly=False) as table:
+    table.add_column_like("CORRECTED_DATA", "DATA")
+assert remove_columns(ms, ["CORRECTED_DATA"]) == ["CORRECTED_DATA"]
+try:
+    backend.tasks.listobs(vis=str(ms))                       # no native version: asks for CASA, and says so
+except BackendError as exc:
+    assert "casatasks" in str(exc)
+else:
+    raise AssertionError("listobs ran without CASA")
+assert not {"casatools", "casatasks", "casacore"} & set(sys.modules)
+"""
+
+
+def test_the_backend_works_with_no_casa_installed(tmp_path):
+    """Metadata, subband participation, the solve window's rows, lazy data and a reset, with casatools, casatasks
+    and casacore impossible to import."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import vlbipy
+    script = tmp_path / "without_casa.py"
+    script.write_text(_WITHOUT_CASA)
+    run = subprocess.run([sys.executable, str(script), str(Path(vlbipy.__file__).parents[1]),
+                          str(Path(__file__).parent), str(tmp_path)], cwd=tmp_path, capture_output=True, text=True,
+                         timeout=300)
+    assert run.returncode == 0, run.stderr[-3000:]
+    assert not list(tmp_path.rglob("casa-*.log"))

@@ -17,6 +17,7 @@ from ..casacore_format.table import Table
 from ..casacore_format.tabledat import parse_concat_dat, table_kind
 from ..casacore_format.writer import array_column, create_table, scalar_column
 from ..logging_utils import get_logger
+from .msio import open_table
 
 logger = get_logger()
 
@@ -113,7 +114,7 @@ def restore_version(vis, versionname: str, merge: str = "replace") -> None:
     with Table(source) as saved:
         row = 0
         for part in _parts(vis):
-            with Table(part, readonly=False) as table:
+            with open_table(part, readonly=False, engine="native") as table:
                 nrow = table.nrows()
                 for start in range(0, nrow, 100_000):
                     count = min(100_000, nrow - start)
