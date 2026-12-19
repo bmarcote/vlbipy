@@ -5,8 +5,7 @@ import numpy as np
 import pytest
 from test_phaseref import CHAN_FREQ, T0, three_field_ms  # noqa: F401 - three_field_ms is a fixture
 
-from vlbipy import VLBIObs, load_config, tools
-from vlbipy.observation import Observation
+from vlbipy import VLBIObs, tools
 from vlbipy.observatories import get_observatory_handler
 
 

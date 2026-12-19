@@ -661,8 +661,9 @@ def _observable_cache(path: str, handle, nrows: int, chunk_rows: int) -> dict:
 
 
 def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows: int = FLAG_ROWS,
-                   reference: str = "", offset: int = 0) -> dict:
-    """Worker job: flagged and observable cross-correlation cells of one part per (antenna1, antenna2, ddid).
+                   reference: str = "", offset: int = 0, scan: Optional[int] = None) -> dict:
+    """Worker job: flagged and observable cross-correlation cells of one part per (antenna1, antenna2, ddid),
+    of the rows of ``scan`` only when given.
 
     With ``reference`` (a flag version table of the whole measurement set, whose rows ``offset`` on are this
     part's), the cells flagged there are taken out of both counts and counted as ``apriori`` instead.
@@ -685,11 +686,16 @@ def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows:
         weight = np.ones(nrows, dtype=bool)              # rows whose every cell is observable
         weight[cache["zero_rows"]] = False
         weight[cache["partial_rows"]] = False
-        weight &= ant1 != ant2
+        counted = ant1 != ant2
+        if scan is not None:
+            counted &= np.asarray(handle.getcol("SCAN_NUMBER")) == scan
+        weight &= counted
         partial_of = {int(r): i for i, r in enumerate(cache["partial_rows"])}
         key = (np.clip(ant1, 0, nant - 1) * nant + np.clip(ant2, 0, nant - 1)) * nddid + np.clip(ddid, 0, nddid - 1)
         for start in range(0, nrows, chunk_rows):
             stop = min(nrows, start + chunk_rows)
+            if not counted[start:stop].any():
+                continue
             flag = np.asarray(handle.getcol("FLAG", start, stop - start), dtype=bool)
             ncell = flag[0].size
             full = weight[start:stop]
@@ -707,7 +713,7 @@ def count_part_job(*, path: str, engine: str, nant: int, nddid: int, chunk_rows:
             flagged += np.bincount(keys, weights=per_row[full], minlength=size).astype(np.int64)
             partial = cache["partial_rows"]
             for row in partial[np.searchsorted(partial, start):np.searchsorted(partial, stop)]:
-                if ant1[row] == ant2[row]:
+                if not counted[row]:
                     continue
                 cells = cache["partial_mask"][partial_of[int(row)]]
                 if excluded is not None:
@@ -729,13 +735,13 @@ def apriori_reference(ms) -> Optional[Path]:
     return table if (table / "table.dat").is_file() else None
 
 
-def count_flags(ms, *, workers: Optional[int] = None, exclude_apriori: bool = True) -> dict:
+def count_flags(ms, *, workers: Optional[int] = None, exclude_apriori: bool = True, scan: Optional[int] = None) -> dict:
     """Flagged and observable cross-correlation cells per (antenna1, antenna2, data description).
 
     Observable cells are the recorded (not exactly zero) cross-correlations. With ``exclude_apriori`` and an
     a-priori flag version (:func:`apriori_reference`), the cells flagged a priori (off source, slewing, known
     station problems, correlator flags) are not observable either: they are counted apart, as ``apriori``, so
-    the fractions describe what the reduction flagged.
+    the fractions describe what the reduction flagged. ``scan`` counts the rows of that scan only.
 
     Returns
     -------
@@ -768,7 +774,7 @@ def count_flags(ms, *, workers: Optional[int] = None, exclude_apriori: bool = Tr
                 reference = None
         finally:
             ref_handle.close()
-    jobs = [{"path": p, "engine": engine, "nant": nant, "nddid": nddid,
+    jobs = [{"path": p, "engine": engine, "nant": nant, "nddid": nddid, "scan": scan,
              "reference": str(reference) if reference is not None else "",
              "offset": offsets.get(str(Path(p).resolve()), 0)} for p in ms_parts(ms)]
     results = run_jobs("vlbipy.solvers.flagdata:count_part_job", jobs, workers)

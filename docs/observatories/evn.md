@@ -38,7 +38,7 @@ EVN data is correlated at the **Joint Institute for VLBI ERIC (JIVE)** in Dwinge
 EVN data products are distributed through the **JIVE archive** at [http://archive.jive.nl/](http://archive.jive.nl/). For each experiment, the archive provides:
 
 - **FITS-IDI files**: The correlated visibility data, typically split into multiple files numbered `<project>_1_1.IDI1`, `<project>_1_1.IDI2`, etc.
-- **ANTAB file** (`<project>.antab`): Contains system temperature (Tsys) measurements and gain curve polynomials for each antenna. This must be appended to the FITS-IDI headers before import.
+- **ANTAB file** (`<project>.antab`): Contains system temperature (Tsys) measurements and gain curve polynomials for each antenna. The `dask-ms` backend loads it into the measurement set after the import; the CASA backend needs it in the FITS-IDI files before.
 - **Flag file** (`<project>.uvflg`): A-priori flags in AIPS UVFLG format, marking known bad data (antenna slewing, known RFI, equipment failures).
 
 Protected experiments (those with proprietary periods) require username/password authentication: give `--username`/`--password` to any `vlbipy` subcommand (`run` downloads the data when it is not on disk), or set `[import] username` and `password` in the configuration.
@@ -48,7 +48,7 @@ Protected experiments (those with proprietary periods) require username/password
 The `EvnHandler` class in vlbipy handles all EVN-specific steps:
 
 1. **Download**: Automatically fetches FITS-IDI, ANTAB, and uvflg files from the JIVE archive given a project code and observing date.
-2. **ANTAB append**: Injects Tsys and gain curve tables into the FITS-IDI file headers using the `antab_editor` tool (or falls back to manual instructions).
+2. **ANTAB**: with the `dask-ms` backend the Tsys and gain curves are written into the `SYSCAL` and `GAIN_CURVE` tables of the imported measurement set, in place, and the FITS-IDI files are never modified. With the CASA backend they are appended to the first FITS-IDI file. `FT` multiplies the Tsys in both.
 3. **Flag conversion**: Converts AIPS-format `.uvflg` flags to CASA `flagdata` commands when using the CASA backend.
 
 ### Reference antenna priority

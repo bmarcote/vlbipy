@@ -8,7 +8,6 @@ See :mod:`vlbipy.registry` for details.
 """
 from __future__ import annotations
 
-from ..errors import ConfigError
 from ..registry import (  # noqa: F401
     get_observatory_handler,
     list_observatories,

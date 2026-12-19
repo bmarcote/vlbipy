@@ -140,12 +140,12 @@ def apriori_sefds(obs) -> dict[str, float]:
         return {}
     dpfu = read_gain_curve_dpfu(tables["gc"])
     try:
-        from casacore.tables import table
-        with table(str(tables["tsys"]), ack=False) as tb:
+        from .solvers.msio import open_table
+        with open_table(tables["tsys"]) as tb:
             values, antennas, flags = tb.getcol("FPARAM"), tb.getcol("ANTENNA1"), tb.getcol("FLAG")
-        with table(str(Path(tables["tsys"]) / "ANTENNA"), ack=False) as tb:
+        with open_table(Path(tables["tsys"]) / "ANTENNA") as tb:
             names = list(tb.getcol("NAME"))
-    except Exception:  # noqa: BLE001 - no casacore or no table: nothing to compare
+    except Exception:  # noqa: BLE001 - no table, or not readable: nothing to compare
         return {}
     out = {}
     for index, name in enumerate(names):

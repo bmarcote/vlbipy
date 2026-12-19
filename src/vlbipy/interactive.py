@@ -25,11 +25,11 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
 from .logging_utils import get_logger
+from .solvers.msio import table_tool
 
 logger = get_logger()
 
@@ -70,8 +70,7 @@ def read_caltable(path: str) -> dict:
     ``values`` (npar, nchan, nrow) real-valued, ``kind`` (``"fringe"``, ``"gain"``,
     ``"bandpass"``, ``"tsys"``, ``"gc"``), ``antenna_names`` and ``labels`` per parameter.
     """
-    from casatools import table
-    tb = table()
+    tb = table_tool()
     tb.open(str(path))
     try:
         cols = tb.colnames()
@@ -113,11 +112,10 @@ def read_caltable(path: str) -> dict:
 
 def flag_caltable_rows(path: str, rows, params=None) -> int:
     """Set ``FLAG`` for the given table rows (all parameters/channels, or only ``params``); returns count."""
-    from casatools import table
     rows = sorted({int(r) for r in rows})
     if not rows:
         return 0
-    tb = table()
+    tb = table_tool()
     tb.open(str(path), nomodify=False)
     try:
         flag = np.asarray(tb.getcol("FLAG"), dtype=bool)
@@ -137,8 +135,7 @@ def flag_caltable_rows(path: str, rows, params=None) -> int:
 
 def unflag_caltable_rows(path: str, rows, snapshot: np.ndarray) -> None:
     """Restore the ``FLAG`` column of ``rows`` from ``snapshot`` (an earlier full FLAG array)."""
-    from casatools import table
-    tb = table()
+    tb = table_tool()
     tb.open(str(path), nomodify=False)
     try:
         flag = np.asarray(tb.getcol("FLAG"), dtype=bool)
@@ -236,51 +233,43 @@ def read_visibilities(ms_path: str, *, field: str, refant: str, column: str = "c
 
     Returns arrays ``time``, ``baseline`` (names ``REF-ANT``), ``spw``, ``amp``, ``phase`` (deg), ``flag``.
     """
-    from casatools import ms as ms_tool_cls, table
-    tb = table()
-    tb.open(str(Path(ms_path) / "ANTENNA"))
-    try:
-        names = [str(n) for n in tb.getcol("NAME")]
-    finally:
-        tb.close()
+    from .solvers.applycal import read_view_runs
+    from .solvers.corrected import view as corrected_view
+    from .solvers.msio import read_layout, read_setup, run_specs, select_runs, split_rows, table_engine
+    engine = table_engine()
+    setup, layout = read_setup(ms_path, engine=engine), read_layout(ms_path, engine=engine)
+    names, data_column = setup["antenna_names"], "CORRECTED_DATA" if column == "corrected" else "DATA"
     ref_id = names.index(refant)
-    ms_tool = ms_tool_cls()
-    ms_tool.open(str(ms_path))
+    wanted = {name.strip() for name in field.split(",") if name.strip()}
+    field_ids = {k for k, name in enumerate(setup["field_names"]) if not wanted or name in wanted or str(k) in wanted}
+    view = corrected_view(ms_path, data_column, field_ids, setup=setup, columns=layout["columns"])
+    nchan, ncorr = setup["chan_freq"].shape[1], setup["ncorr"]
+    margin = int(round(nchan * (1 - channel_fraction) / 2))
+    sel = slice(margin, max(margin + 1, nchan - margin))
+    pols = [0, ncorr - 1] if ncorr > 1 else [0]
     out = {k: [] for k in ("time", "baseline", "spw", "amp", "phase", "flag")}
-    try:
-        tb.open(str(Path(ms_path) / "DATA_DESCRIPTION"))
-        n_dd = tb.nrows()
-        tb.close()
-        col = "corrected_data" if column == "corrected" else "data"
-        for dd in range(n_dd):
-            ms_tool.selectinit(datadescid=dd)
-            try:
-                ms_tool.msselect({"field": field, "baseline": f"{refant}&*"})
-            except RuntimeError:
-                ms_tool.reset()
+    for ddid in range(len(setup["ddid_to_spw"])):
+        specs = run_specs(layout, select_runs(layout, fields=field_ids, ddids={ddid}))
+        for chunk in split_rows(specs, 50_000):
+            block = read_view_runs(chunk, [data_column, "FLAG", "ANTENNA1", "ANTENNA2", "TIME"], engine=engine,
+                                   view=view)
+            if not block:
                 continue
-            rec = ms_tool.getdata([col, "flag", "antenna1", "antenna2", "time"])
-            ms_tool.reset()
-            vis = rec.get(col)
-            if vis is None or not vis.size:
+            ant1, ant2 = np.asarray(block["ANTENNA1"]), np.asarray(block["ANTENNA2"])
+            keep = ((ant1 == ref_id) | (ant2 == ref_id)) & (ant1 != ant2)
+            if not keep.any():
                 continue
-            flag = np.asarray(rec["flag"], dtype=bool)
-            nchan = vis.shape[1]
-            margin = int(round(nchan * (1 - channel_fraction) / 2))
-            sel = slice(margin, max(margin + 1, nchan - margin))
-            pols = [0, vis.shape[0] - 1] if vis.shape[0] > 1 else [0]
-            with np.errstate(invalid="ignore"):
-                masked = np.where(flag, np.nan, vis)[pols][:, sel, :]
-                mean = np.nanmean(masked.reshape(-1, masked.shape[-1]), axis=0)
-            other = np.where(rec["antenna1"] == ref_id, rec["antenna2"], rec["antenna1"])
-            out["time"].append(np.asarray(rec["time"], dtype=float))
+            vis = np.asarray(block[data_column])[keep][:, sel][:, :, pols]                   # (nrow, nchan, npol)
+            good = ~np.asarray(block["FLAG"], dtype=bool)[keep][:, sel][:, :, pols] & np.isfinite(vis)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                mean = np.where(good, vis, 0).sum(axis=(1, 2), dtype=np.complex128) / good.sum(axis=(1, 2))
+            other = np.where(ant1 == ref_id, ant2, ant1)[keep]
+            out["time"].append(np.asarray(block["TIME"], dtype=float)[keep])
             out["baseline"].append(np.array([f"{refant}-{names[int(a)]}" for a in other]))
-            out["spw"].append(np.full(mean.size, dd))
+            out["spw"].append(np.full(mean.size, ddid))
             out["amp"].append(np.abs(mean))
             out["phase"].append(np.degrees(np.angle(mean)))
             out["flag"].append(~np.isfinite(mean))
-    finally:
-        ms_tool.close()
     return {k: (np.concatenate(v) if v else np.array([])) for k, v in out.items()}
 
 
@@ -347,8 +336,11 @@ def run_flag_commands(ms_path: str, commands: list[str], *, flag_backup: bool = 
     """Apply ``flagdata(mode='list')`` commands to ``ms_path``."""
     if not commands:
         return
-    from casatasks import flagdata
-    flagdata(vis=str(ms_path), mode="list", inpfile=list(commands), flagbackup=bool(flag_backup))
+    from .backends.casa import SerialTasks
+    from .backends.dask_ms import NativeFlagTasks
+    from .casacore_format.compat import LazyModule
+    tasks = NativeFlagTasks(SerialTasks(LazyModule("casatasks")))        # native; CASA for a command it does not cover
+    tasks.flagdata(vis=str(ms_path), mode="list", inpfile=list(commands), flagbackup=bool(flag_backup))
     logger.info("flagdata: {} command(s) applied to {}", len(commands), Path(ms_path).name)
 
 
@@ -358,8 +350,7 @@ def run_flag_commands(ms_path: str, commands: list[str], *, flag_backup: bool = 
 
 def snapshot_flags(ms_path: str) -> str:
     """Save the FLAG/FLAG_ROW columns of a split MS next to it (``<ms>.flags0.npz``) as the reference state."""
-    from casatools import table
-    tb = table()
+    tb = table_tool()
     tb.open(str(ms_path))
     try:
         flag = np.asarray(tb.getcol("FLAG"), dtype=bool)
@@ -373,8 +364,7 @@ def snapshot_flags(ms_path: str) -> str:
 
 def read_flags(ms_path: str) -> tuple:
     """``(FLAG, FLAG_ROW)`` of a split MS, as :func:`snapshot_flags` keeps them."""
-    from casatools import table
-    tb = table()
+    tb = table_tool()
     tb.open(str(ms_path))
     try:
         return np.asarray(tb.getcol("FLAG"), dtype=bool), np.asarray(tb.getcol("FLAG_ROW"), dtype=bool)
@@ -409,8 +399,7 @@ def flag_commands_from_split(split_ms: str, *, field: str) -> list[str]:
     are turned into (baseline, spw, timerange) commands. A missing snapshot
     means every flagged row is exported.
     """
-    from casatools import table
-    tb = table()
+    tb = table_tool()
     tb.open(str(split_ms))
     try:
         flag = np.asarray(tb.getcol("FLAG"), dtype=bool)

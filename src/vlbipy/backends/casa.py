@@ -869,7 +869,7 @@ class CasaDataOps(DataOps):
         return metadata
 
     def _read_metadata(self, project_code: str, source_names: list[str], observatory: str) -> ObsMetadata:
-        """Read the full observation metadata from the measurement set (one msmd session).
+        """Read the full observation metadata from the measurement set (:meth:`_ms_summary` and ANTENNA).
 
         Reads antennas (position, diameter, mount, scan count), scans (source,
         participating antennas, subbands, integration time), the frequency setup
@@ -877,66 +877,50 @@ class CasaDataOps(DataOps):
         resolution) is derived from this by :class:`~vlbipy.models.ObsMetadata`.
         """
         ms = self.backend.ms_path(project_code)
-        msmd = self.backend.tools.msmetadata()
-        if not msmd.open(str(ms)):
-            raise BackendError(f"could not open MS {ms}")
-        try:
-            antenna_names = list(msmd.antennanames())
-            telescope = msmd.observatorynames()[0] if msmd.observatorynames() else ""
-            # DiFX labels every array it correlates "VLBA", so an LBA dataset saying so is expected.
-            expected = {observatory.upper()} | _TELESCOPE_ALIASES.get(observatory.upper(), set())
-            if telescope and observatory and telescope.upper() not in expected:
-                logger.warning("observatory mismatch: config says {} but the MS says {}",
-                               observatory, telescope)
+        summary = self._ms_summary(ms)
+        antenna_names = summary["antenna_names"]
+        telescope = summary["telescopes"][0] if summary["telescopes"] else ""
+        # DiFX labels every array it correlates "VLBA", so an LBA dataset saying so is expected.
+        expected = {observatory.upper()} | _TELESCOPE_ALIASES.get(observatory.upper(), set())
+        if telescope and observatory and telescope.upper() not in expected:
+            logger.warning("observatory mismatch: config says {} but the MS says {}",
+                           observatory, telescope)
 
-            field_names = list(msmd.fieldnames())
-            source_coords: dict[str, tuple[float, float]] = {}
-            for i, name in enumerate(field_names):
-                center = msmd.phasecenter(i)
-                to_deg = (180.0 / math.pi) if center["m0"].get("unit", "rad") == "rad" else 1.0
-                ra_deg = float(center["m0"]["value"]) * to_deg
-                dec_deg = float(center["m1"]["value"]) * to_deg
-                source_coords[name] = (ra_deg % 360.0, dec_deg)
+        field_names = summary["field_names"]
+        source_coords: dict[str, tuple[float, float]] = {}
+        for name, (ra, dec) in zip(field_names, summary["phase_dirs"]):
+            source_coords[name] = (float(ra) * (180.0 / math.pi) % 360.0, float(dec) * (180.0 / math.pi))
 
-            timerange = msmd.timerangeforobs(0)
-            t_start = float(timerange["begin"]["m0"]["value"]) * 86400.0
-            t_end = float(timerange["end"]["m0"]["value"]) * 86400.0
-            obs_date = (dt.datetime(1858, 11, 17) + dt.timedelta(seconds=t_start)).date()
+        t_start, t_end = summary["time_range"]
+        obs_date = (dt.datetime(1858, 11, 17) + dt.timedelta(seconds=t_start)).date()
 
-            n_spw = int(msmd.nspw())
-            mean_freq = (msmd.meanfreq(0) + msmd.meanfreq(n_spw - 1)) / 2.0
-            bandwidths = msmd.bandwidths()
-            freq = FreqSetup(ref_freq=float(mean_freq),
-                             total_bandwidth=float(sum(bandwidths)) if hasattr(bandwidths, "__len__")
-                             else float(bandwidths) * n_spw,
-                             n_subbands=n_spw, n_channels=int(msmd.nchan(0)),
-                             channel_width=float(abs(msmd.chanwidths(0)[0])),
-                             polarizations=[Stokes(int(c)) for c in msmd.corrtypesforpol(0)
-                                            if 0 <= int(c) <= 12],
-                             channel_freqs=[[float(f) for f in msmd.chanfreqs(s)]
-                                            for s in range(n_spw)])
+        chan_freq = summary["chan_freq"]
+        n_spw = len(chan_freq)
+        freq = FreqSetup(ref_freq=float((np.mean(chan_freq[0]) + np.mean(chan_freq[-1])) / 2.0),
+                         total_bandwidth=float(np.sum(summary["bandwidths"])),
+                         n_subbands=n_spw, n_channels=len(chan_freq[0]),
+                         channel_width=float(abs(summary["chan_width"][0][0])),
+                         polarizations=[Stokes(int(c)) for c in summary["corr_types"] if 0 <= int(c) <= 12],
+                         channel_freqs=[[float(f) for f in freqs] for freqs in chan_freq])
 
-            scans: list[Scan] = []
-            observed: set[str] = set()
-            observed_fields: set[int] = set()
-            scan_counts: dict[str, int] = {}
-            for scan_number in msmd.scannumbers():
-                scan_fields = msmd.fieldsforscan(scan_number)
-                observed_fields.update(int(f) for f in scan_fields)
-                source = field_names[int(scan_fields[0])] if len(scan_fields) else ""
-                times = msmd.timesforscan(scan_number)
-                ants = [antenna_names[a] for a in msmd.antennasforscan(scan_number)]
-                observed.update(ants)
-                for ant in ants:
-                    scan_counts[ant] = scan_counts.get(ant, 0) + 1
-                scans.append(Scan(scan_number=int(scan_number), source=source,
-                                  time_start=float(times.min()) if len(times) else 0.0,
-                                  time_end=float(times.max()) if len(times) else 0.0,
-                                  antennas=ants,
-                                  integration_time=self._exposure_time(msmd, scan_number),
-                                  subbands=tuple(int(s) for s in msmd.spwsforscan(scan_number))))
-        finally:
-            msmd.close()
+        scans: list[Scan] = []
+        observed: set[str] = set()
+        observed_fields: set[int] = set()
+        scan_counts: dict[str, int] = {}
+        for scan_number in sorted(summary["scans"]):
+            entry = summary["scans"][scan_number]
+            scan_fields, times = entry["fields"], entry["times"]
+            observed_fields.update(int(f) for f in scan_fields)
+            ants = [antenna_names[a] for a in entry["antennas"]]
+            observed.update(ants)
+            for ant in ants:
+                scan_counts[ant] = scan_counts.get(ant, 0) + 1
+            scans.append(Scan(scan_number=int(scan_number),
+                              source=field_names[int(scan_fields[0])] if len(scan_fields) else "",
+                              time_start=float(times.min()) if len(times) else 0.0,
+                              time_end=float(times.max()) if len(times) else 0.0,
+                              antennas=ants, integration_time=float(entry["exposure"]),
+                              subbands=tuple(int(s) for s in entry["spws"])))
 
         # The FIELD table lists every scheduled source; keep only those with actual data.
         source_ids = {field_names[i]: i for i in sorted(observed_fields) if i < len(field_names)}
@@ -959,6 +943,41 @@ class CasaDataOps(DataOps):
                     meta.max_baseline / 1e3, meta.resolution_mas,
                     meta.min_baseline / 1e3, meta.largest_angular_scale_mas)
         return meta
+
+    def _ms_summary(self, ms: Path) -> dict:
+        """The quantities :meth:`_read_metadata` needs, in the layout of
+        :func:`vlbipy.solvers.ms_metadata.ms_summary`, from one msmd session (engine hook: the dask-ms backend
+        reads them natively)."""
+        msmd = self.backend.tools.msmetadata()
+        if not msmd.open(str(ms)):
+            raise BackendError(f"could not open MS {ms}")
+        try:
+            field_names = [str(name) for name in msmd.fieldnames()]
+            phase_dirs = []
+            for index in range(len(field_names)):
+                center = msmd.phasecenter(index)
+                to_rad = 1.0 if center["m0"].get("unit", "rad") == "rad" else math.pi / 180.0
+                phase_dirs.append((float(center["m0"]["value"]) * to_rad, float(center["m1"]["value"]) * to_rad))
+            timerange = msmd.timerangeforobs(0)
+            spws = range(int(msmd.nspw()))
+            bandwidths = msmd.bandwidths()
+            scans = {int(number): {"fields": np.asarray(msmd.fieldsforscan(number), dtype=int),
+                                   "times": np.asarray(msmd.timesforscan(number), dtype=float),
+                                   "antennas": np.asarray(msmd.antennasforscan(number), dtype=int),
+                                   "spws": np.asarray(msmd.spwsforscan(number), dtype=int),
+                                   "exposure": self._exposure_time(msmd, number)}
+                     for number in msmd.scannumbers()}
+            return {"antenna_names": [str(name) for name in msmd.antennanames()],
+                    "telescopes": [str(name) for name in msmd.observatorynames()],
+                    "field_names": field_names, "phase_dirs": np.asarray(phase_dirs, dtype=float).reshape(-1, 2),
+                    "time_range": tuple(float(timerange[end]["m0"]["value"]) * 86400.0 for end in ("begin", "end")),
+                    "chan_freq": [np.asarray(msmd.chanfreqs(spw), dtype=float) for spw in spws],
+                    "chan_width": [np.asarray(msmd.chanwidths(spw), dtype=float) for spw in spws],
+                    "bandwidths": (np.asarray(bandwidths, dtype=float) if hasattr(bandwidths, "__len__")
+                                   else np.full(len(spws), float(bandwidths))),
+                    "corr_types": [int(code) for code in msmd.corrtypesforpol(0)], "scans": scans}
+        finally:
+            msmd.close()
 
     def _exposure_time(self, msmd, scan_number: int) -> float:
         """Return the correlator integration time of a scan in seconds (0.0 if unavailable)."""
@@ -3213,6 +3232,29 @@ class CasaCalibrationOps(CalibrationOps):
 
         return f"{stamp(start)}~{stamp(end)}"
 
+    def _usable_rows(self, project_code: str, scan_number: int, ref: int,
+                     others: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        """Time [MJD s] and unflagged fraction of the rows of a scan on the baselines between antenna ``ref`` and
+        ``others`` (antenna ids). Engine hook: the dask-ms backend reads them natively."""
+        listed = ",".join(str(i) for i in others)
+        query = (f"SCAN_NUMBER=={scan_number} && ANTENNA1!=ANTENNA2 && "
+                 f"((ANTENNA1=={ref} && ANTENNA2 IN [{listed}]) || (ANTENNA2=={ref} && ANTENNA1 IN [{listed}]))")
+        table = self.backend.tools.table()
+        if not table.open(str(self.backend.ms_path(project_code))):
+            raise BackendError(f"{project_code}: could not open the measurement set to place the solve window")
+        try:
+            selected = table.query(query, columns="TIME, FLAG_ROW, ntrue(FLAG)/nelements(FLAG) AS FLAGGED")
+            try:
+                if selected.nrows() == 0:
+                    return np.zeros(0), np.zeros(0)
+                good = 1.0 - np.asarray(selected.getcol("FLAGGED"), dtype=float)
+                good[np.asarray(selected.getcol("FLAG_ROW"), dtype=bool)] = 0.0
+                return np.asarray(selected.getcol("TIME"), dtype=float), good
+            finally:
+                selected.close()
+        finally:
+            table.close()
+
     def _stage_window(self, project_code: str, meta: ObsMetadata, scan_number: int, refant: str,
                       antennas: list[str], max_window_sec: float) -> str:
         """CASA ``timerange`` of the ``max_window_sec`` of a scan with most unflagged data on the refant baselines.
@@ -3233,24 +3275,9 @@ class CasaCalibrationOps(CalibrationOps):
         others = sorted({names.index(a) for a in antennas if a in names} - {ref})
         if not others:
             return central
-        listed = ",".join(str(i) for i in others)
-        query = (f"SCAN_NUMBER=={int(scan_number)} && ANTENNA1!=ANTENNA2 && "
-                 f"((ANTENNA1=={ref} && ANTENNA2 IN [{listed}]) || (ANTENNA2=={ref} && ANTENNA1 IN [{listed}]))")
-        table = self.backend.tools.table()
-        if not table.open(str(self.backend.ms_path(project_code))):
-            raise BackendError(f"{project_code}: could not open the measurement set to place the solve window")
-        try:
-            selected = table.query(query, columns="TIME, FLAG_ROW, ntrue(FLAG)/nelements(FLAG) AS FLAGGED")
-            try:
-                if selected.nrows() == 0:
-                    return central
-                times = np.asarray(selected.getcol("TIME"), dtype=float)
-                good = 1.0 - np.asarray(selected.getcol("FLAGGED"), dtype=float)
-                good[np.asarray(selected.getcol("FLAG_ROW"), dtype=bool)] = 0.0
-            finally:
-                selected.close()
-        finally:
-            table.close()
+        times, good = self._usable_rows(project_code, int(scan_number), ref, others)
+        if not times.size:
+            return central
         epochs, inverse = np.unique(times, return_inverse=True)
         weight = np.bincount(inverse, weights=good)
         if weight.sum() <= 0:
@@ -4898,9 +4925,10 @@ class CasaCalibrationOps(CalibrationOps):
 
         Amplitude calibration silently produces garbage when SYSCAL is empty, so
         this refuses to continue instead. The MS is already built by this point,
-        so a missing Tsys cannot be patched in place: the ``.antab`` has to be
+        so a backend that cannot load an ``.antab`` into it needs the file
         appended to the FITS-IDI files and the data re-imported. This reports
-        exactly that, naming the ``.antab`` when one is on disk.
+        exactly that, naming the ``.antab`` when one is on disk; a backend that
+        can (``data.load_antab``) loads it here.
 
         Parameters
         ----------
@@ -4910,6 +4938,16 @@ class CasaCalibrationOps(CalibrationOps):
             Path to the ``.antab`` file, when the caller located one.
         """
         report = self.backend.data.check_apriori_data(project_code)
+        in_place = self.backend.supports("data", "load_antab")
+        if in_place and antab and not (report["has_tsys"] and report["has_gc"]):
+            self.backend.data.load_antab(project_code, antab, replace=False)
+            report = self.backend.data.check_apriori_data(project_code)
+        if in_place and not (report["has_tsys"] and report["has_gc"]):
+            missing = " or ".join(what for what, found in (("system temperatures", report["has_tsys"]),
+                                                           ("gain curves", report["has_gc"])) if not found)
+            raise BackendError(f"{project_code}: the measurement set has no valid {missing}, so amplitudes cannot be "
+                               f"calibrated. Put {project_code}.antab next to the data (EVN: from the archive) and "
+                               "run again: it is loaded into the measurement set, no new import is needed.")
         if not report["has_tsys"]:
             hint = (f"append it with casavlbitools and re-import: the file {antab} is on disk"
                     if antab else
@@ -6141,7 +6179,7 @@ class CasaFlagOps(FlagOps):
             range), ``n_channels``, ``per_antenna`` (``{name: (left, right)}``)
             and the three profiles.
         """
-        from ..statistics import find_flat_range, mad_sigma
+        from ..statistics import mad_sigma
 
         handle = self.backend.tools.table()
         if not handle.open(str(table.path)):
@@ -7386,9 +7424,11 @@ class CasaBackend(Backend):
         except ImportError as exc:
             raise BackendError("the CASA backend requires casatools/casatasks: "
                                "pip install vlbipy[casa]") from exc
+        from ..solvers.msio import set_default_engine
         self.tasks = SerialTasks(casatasks)
         self.tools = casatools
         self._ms_overrides: dict[str, Path] = {}
+        set_default_engine(None)                   # tables through casacore / casatools
         super().__init__(work_dir)
         self.redirect_casa_log()
 

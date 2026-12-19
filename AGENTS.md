@@ -66,6 +66,12 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - EVN FITS-IDI carry Tsys/GC tables since January 2023, but the appending had issues: `EVNObservatory.prepare_for_import`
   replaces them with the archive `.antab` (fetched from `pipe/` when missing); `[import].use_embedded_tsys = true`
   keeps them. The flag-only call after the import (`_ensure_flag_file`) passes `tsys=False` and never rewrites them.
+- dask-ms (2026-12-19): the FITS-IDI files are not modified. `handler.antab_to_load` says which `.antab` to use and
+  `solvers/antab.load_antab` writes SYSCAL and GAIN_CURVE of the (Multi-)MS in place, after the import or, when they
+  are missing, at the a-priori step. `FT` multiplies Tsys (checked against the raw text on three experiments).
+- CASA backend, not fixed: `append_tsys` replaces the table of the first file only. An experiment correlated in
+  several jobs (ES116A, `_1_1` to `_4_1`) has embedded tables in the first file of each, without `FT`, and
+  importfitsidi concatenates them: four contradictory Tsys per time, off by `1/FT` (UR 5.5) in three of them.
 
 ## Gain curves longer than 8 coefficients (2026-12-04)
 
@@ -411,3 +417,21 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   MS finds 0-0.03%. Floors matter: phases of calibrated data still wander 10-20 deg; a 3-deg tolerance flagged 34%.
 - Raw/target phases are never tested: antenna-coherent phase wander is atmosphere, not a defect, and the antenna
   statistic is built to find antenna-coherent departures.
+
+## No CASA in a dask-ms run (2026-12-19)
+
+- `DaskMsBackend.__init__` imports no CASA: `tasks` is `NativeFlagTasks(SerialTasks(LazyModule("casatasks")))`, `tools` is
+  `compat.NativeTools`, and it calls `set_default_engine("native")` (workers inherit it). This wiring existed (408f6e8,
+  348749f) and was lost in 922b145 ("dummy to drop"). `tests/test_daskms.py::test_the_backend_works_with_no_casa_installed`
+  runs the backend with casatools / casatasks / casacore blocked: keep it passing.
+- New code reads tables with `msio.open_table` (row-major) or `msio.table_tool()` (casatools-like), never
+  `import casatools` / `casacore.tables`. Metadata: hook `_ms_summary`; rows of the solve window: hook `_usable_rows`.
+- Small tables (calibration tables) are edited natively by rewriting them (`writer.edit_table`; `compat.table`
+  addrows / removerows / copyrows / putcol of strings); tiled columns are removed by `Table.remove_columns`.
+- Writes the native engine cannot do (IncrementalStMan FLAG_ROW of a CASA-written MS) switch that table to casacore
+  (`msio._WritableNativeTable`). `LazyModule` logs "... loaded" when a step does need CASA.
+- difmapy does `import casatools` inside `load_ms` and `save_caltable`. `backends/difmap.py` wraps those two with
+  `compat.with_native_tables`, so they get the native table tool under the native engine. `obs.save_flags()` and
+  `obs.save()` (notebooks) are not wrapped and still need casatools.
+- Reading scattered rows: `Table.getrows` (reads across small gaps; run by run was 30 times slower on a split whose
+  subbands are interleaved).

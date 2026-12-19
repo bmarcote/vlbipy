@@ -9,9 +9,8 @@ import numpy as np
 import pytest
 
 from vlbipy.casacore_format.aipsio import TableRef
-from vlbipy.casacore_format.writer import array_column, create_table, scalar_column
+from vlbipy.casacore_format.writer import array_column, columns_from_desc, create_table, scalar_column
 from vlbipy.models import CalTable
-from vlbipy.solvers.caltable import _columns
 from vlbipy.solvers.gaincurve import SUBTABLE_DESCS
 
 NANT, NCHAN, NCORR, NTIME, DT = 4, 32, 4, 120, 2.0
@@ -46,7 +45,8 @@ def make_ms(path: Path, *, seed: int = 3) -> Path:
         ("TIME", "double"), ("TIME_CENTROID", "double"), ("INTERVAL", "double"), ("EXPOSURE", "double"),
         ("ANTENNA1", "int"), ("ANTENNA2", "int"), ("FIELD_ID", "int"), ("SCAN_NUMBER", "int"),
         ("DATA_DESC_ID", "int"), ("OBSERVATION_ID", "int"), ("ARRAY_ID", "int"), ("FLAG_ROW", "boolean"))]
-    main += [array_column("SIGMA", "float", shape=(NCORR,)), array_column("WEIGHT", "float", shape=(NCORR,))]
+    main += [array_column("SIGMA", "float", shape=(NCORR,)), array_column("WEIGHT", "float", shape=(NCORR,)),
+             array_column("UVW", "double", shape=(3,))]
     cube = (NCHAN, NCORR)
     main += [array_column(name, kind, shape=cube) for name, kind in (("DATA", "complex"), ("FLAG", "boolean"))]
     zeros = np.zeros(nrow, np.int32)
@@ -54,25 +54,26 @@ def make_ms(path: Path, *, seed: int = 3) -> Path:
               "ANTENNA1": ant1.astype(np.int32), "ANTENNA2": ant2.astype(np.int32), "FIELD_ID": zeros,
               "SCAN_NUMBER": zeros + 1, "DATA_DESC_ID": zeros, "OBSERVATION_ID": zeros, "ARRAY_ID": zeros,
               "FLAG_ROW": np.zeros(nrow, bool), "SIGMA": np.ones((nrow, NCORR), np.float32),
-              "WEIGHT": np.ones((nrow, NCORR), np.float32), "DATA": data, "FLAG": np.zeros(data.shape, bool)}
+              "WEIGHT": np.ones((nrow, NCORR), np.float32), "UVW": np.zeros((nrow, 3)),
+              "DATA": data, "FLAG": np.zeros(data.shape, bool)}
     names = ("ANTENNA", "FIELD", "OBSERVATION", "SPECTRAL_WINDOW", "DATA_DESCRIPTION", "POLARIZATION")
     create_table(path, main, nrow, values, keywords={name: TableRef(f"././{name}") for name in names},
                  tiled={name: cube for name in ("DATA", "FLAG")})
     antennas = [f"A{i}" for i in range(NANT)]
-    create_table(path / "ANTENNA", _columns(SUBTABLE_DESCS["ANTENNA"]), NANT, {
+    create_table(path / "ANTENNA", columns_from_desc(SUBTABLE_DESCS["ANTENNA"]), NANT, {
         "OFFSET": np.zeros((NANT, 3)), "POSITION": np.ones((NANT, 3)), "TYPE": ["GROUND-BASED"] * NANT,
         "DISH_DIAMETER": np.full(NANT, 25.0), "FLAG_ROW": np.zeros(NANT, bool), "MOUNT": ["ALT-AZ"] * NANT,
         "NAME": antennas, "STATION": antennas})
-    create_table(path / "FIELD", _columns(SUBTABLE_DESCS["FIELD"]), 1, {
+    create_table(path / "FIELD", columns_from_desc(SUBTABLE_DESCS["FIELD"]), 1, {
         "DELAY_DIR": [np.zeros((1, 2))], "PHASE_DIR": [np.zeros((1, 2))], "REFERENCE_DIR": [np.zeros((1, 2))],
         "CODE": [""], "FLAG_ROW": np.zeros(1, bool), "NAME": ["CAL"], "NUM_POLY": np.zeros(1, np.int32),
         "SOURCE_ID": np.zeros(1, np.int32), "TIME": np.array([T0])})
-    create_table(path / "OBSERVATION", _columns(SUBTABLE_DESCS["OBSERVATION"]), 1, {
+    create_table(path / "OBSERVATION", columns_from_desc(SUBTABLE_DESCS["OBSERVATION"]), 1, {
         "TIME_RANGE": np.array([[T0, T0 + NTIME * DT]]), "LOG": [np.array([""], dtype=object)],
         "SCHEDULE": [np.array([""], dtype=object)], "FLAG_ROW": np.zeros(1, bool), "OBSERVER": ["me"],
         "PROJECT": ["SIM"], "RELEASE_DATE": np.zeros(1), "SCHEDULE_TYPE": [""], "TELESCOPE_NAME": ["EVN"]})
     width = np.full((1, NCHAN), 1e6)
-    create_table(path / "SPECTRAL_WINDOW", _columns(SUBTABLE_DESCS["SPECTRAL_WINDOW"]), 1, {
+    create_table(path / "SPECTRAL_WINDOW", columns_from_desc(SUBTABLE_DESCS["SPECTRAL_WINDOW"]), 1, {
         "MEAS_FREQ_REF": np.full(1, 5, np.int32), "CHAN_FREQ": CHAN_FREQ[None, :], "REF_FREQUENCY": CHAN_FREQ[:1],
         "CHAN_WIDTH": width, "EFFECTIVE_BW": width, "RESOLUTION": width, "FLAG_ROW": np.zeros(1, bool),
         "FREQ_GROUP": np.zeros(1, np.int32), "FREQ_GROUP_NAME": [""], "IF_CONV_CHAIN": np.zeros(1, np.int32),

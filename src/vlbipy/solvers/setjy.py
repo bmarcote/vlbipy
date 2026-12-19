@@ -58,20 +58,17 @@ def casa_image_components(image) -> tuple:
     ``l``, ``m`` are the offsets from the reference pixel along the image's own increments (RA decreasing with x),
     so ``l`` grows to the east. The frequency is the spectral reference value (None without a spectral axis).
     """
-    from casacore.images import image as casa_image
+    from ..casacore_format.table import Table
 
-    handle = casa_image(str(image))
-    data = np.asarray(handle.getdata(), dtype=np.float64)
-    coords = handle.coordinates()
-    direction = coords.get_coordinate("direction")
-    (ref_y, ref_x), (inc_y, inc_x) = direction.get_referencepixel(), direction.get_increment()
-    units = [str(u) for u in direction.get_unit()]
-    if any(u != "rad" for u in units):
-        raise ValueError(f"{image}: direction axes in {units}, expected radians")
-    try:
-        freq = float(np.ravel(coords.get_coordinate("spectral").get_referencevalue())[0])
-    except Exception:  # noqa: BLE001 - an image without a spectral axis
-        freq = None
+    with Table(image) as table:                                          # a paged image: one cell of column "map"
+        data = np.asarray(table.getcell("map", 0), dtype=np.float64)
+        coords = table.getkeywords()["coords"]
+    direction = next(value for key, value in coords.items() if key.startswith("direction"))
+    (ref_x, ref_y), (inc_x, inc_y) = direction["crpix"], direction["cdelt"]
+    if any(unit != "rad" for unit in direction["units"]):
+        raise ValueError(f"{image}: direction axes in {list(direction['units'])}, expected radians")
+    spectral = next((value for key, value in coords.items() if key.startswith("spectral")), None)
+    freq = float(spectral["wcs"]["crval"]) if spectral and "wcs" in spectral else None
     plane = data.reshape(-1, data.shape[-2], data.shape[-1])[0]          # (y, x) of the first plane
     iy, ix = np.nonzero(plane)
     if not iy.size:

@@ -5,17 +5,21 @@ Same conventions as casatools: arrays come back with their axes reversed (``(nco
 as ``"Table: <absolute path>"``, ``open`` returning True. Values given to ``putcol``/``putcell`` are in the same
 reversed order.
 
-Calls this module does not implement natively (TaQL queries, adding or removing rows, copies, ...) are handed to
-a real ``casatools.table`` opened on the same table at that moment: the native handle is closed first and every
-later call goes to casatools, so mixing the two can never show different contents.
+Rows are added, removed and copied, and cells that cannot be overwritten in place (strings, arrays of another
+shape) are changed, by writing a small table again (:func:`vlbipy.casacore_format.writer.edit_table`). Calls this
+module does not implement natively (TaQL beyond integer comparisons, rows of tables with tiled columns, ...) are handed
+to a real ``casatools.table`` opened on the same table at that moment: the native handle is closed first and every
+later call goes to casatools, so mixing the two can never show different contents. That needs CASA and is logged.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
+from .aipsio import TableRef
 from .table import Table
 from .tabledat import UnsupportedTable
 
@@ -45,6 +49,37 @@ def _scalar(value):
     if isinstance(value, np.generic):
         value = value.item()
     return value
+
+
+#: One comparison of a selection :meth:`table.query` evaluates itself: ``COLUMN == 3``, ``ANTENNA1 != ANTENNA2``.
+_COMPARISON = re.compile(r"\s*([A-Z_][A-Z0-9_]*)\s*(==|!=)\s*([A-Z_][A-Z0-9_]*|-?\d+)\s*")
+
+
+class _Selection:
+    """Rows of a table, as ``casatools.table.query`` returns them (reading only)."""
+
+    def __init__(self, path: Path, rows: np.ndarray) -> None:
+        self._table, self._rows = Table(path), rows
+
+    def nrows(self) -> int:
+        return int(self._rows.size)
+
+    def rownumbers(self) -> np.ndarray:
+        return self._rows.copy()
+
+    def colnames(self) -> list:
+        return self._table.colnames()
+
+    def getcol(self, columnname: str):
+        return _reverse(_promote(self._table.getrows(columnname, self._rows)))
+
+    def rows_first(self, columnname: str) -> np.ndarray:
+        """The column as stored, ``(nrow, nchan, ncorr)`` and in its own type: no copy into casatools' order."""
+        return self._table.getrows(columnname, self._rows)
+
+    def close(self) -> bool:
+        self._table.close()
+        return True
 
 
 class table:  # noqa: N801 - mirrors casatools.table
@@ -103,8 +138,12 @@ class table:  # noqa: N801 - mirrors casatools.table
     def name(self) -> str:
         return str(self._path.absolute()) if self._path is not None else ""
 
-    def _promote_to_casatools(self):
+    def _promote_to_casatools(self, reason: str = ""):
         """Hand this table over to a real casatools table tool from now on."""
+        from ..logging_utils import get_logger
+        from ..tools import ensure_casa_data_dir
+        get_logger().debug("table {}: {} is not native; using casatools", self._path, reason or "the table")
+        ensure_casa_data_dir()
         import casatools
         if self._table is not None:
             self._table.close()
@@ -116,7 +155,7 @@ class table:  # noqa: N801 - mirrors casatools.table
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
-        casa = self._casa or self._promote_to_casatools()
+        casa = self._casa or self._promote_to_casatools(name)
         return getattr(casa, name)
 
     # -- description --
@@ -204,7 +243,7 @@ class table:  # noqa: N801 - mirrors casatools.table
         if self._casa is not None:
             return self._casa.putcol(columnname, value, startrow, nrow, rowincr)
         if rowincr != 1:
-            return self._promote_to_casatools().putcol(columnname, value, startrow, nrow, rowincr)
+            return self._promote_to_casatools("putcol(rowincr)").putcol(columnname, value, startrow, nrow, rowincr)
         column = self._table.coldesc(columnname)
         array = np.asarray(value)
         array = np.transpose(array) if array.ndim > 1 else array
@@ -214,7 +253,174 @@ class table:  # noqa: N801 - mirrors casatools.table
         try:
             self._table.putcol(columnname, array, int(startrow))
         except UnsupportedTable:
-            return self._promote_to_casatools().putcol(columnname, value, startrow, nrow, rowincr)
+            def replace_cells(values, total):
+                cells = list(values[columnname])
+                cells[int(startrow):int(startrow) + len(array)] = list(array)
+                return dict(values, **{columnname: cells}), total
+            if self._edit(replace_cells):
+                return True
+            return self._promote_to_casatools("putcol").putcol(columnname, value, startrow, nrow, rowincr)
+        return True
+
+    def _edit(self, transform) -> bool:
+        """Change the rows of this table with ``transform(values, nrow) -> (values, nrow)`` by writing it again
+        (:func:`vlbipy.casacore_format.writer.edit_table`); False when the table is not one to write again."""
+        from .writer import edit_table
+        if self._nomodify:
+            raise RuntimeError(f"Table {self._path} was opened read-only")
+        self._table.close()
+        try:
+            edit_table(self._path, transform)
+            return True
+        except UnsupportedTable:
+            return False
+        finally:
+            self._table = Table(self._path, readonly=False)
+
+    def query(self, query: str = "", *args, **kwargs):
+        """The rows fulfilling ``query``: integer comparisons joined by ``&&`` are evaluated here, any other TaQL
+        by casatools."""
+        terms = [_COMPARISON.fullmatch(term) for term in query.split("&&")]
+        if self._casa is not None or args or kwargs or not all(terms):
+            return (self._casa or self._promote_to_casatools("query")).query(query, *args, **kwargs)
+        keep = np.ones(self._table.nrows(), dtype=bool)
+        for term in terms:
+            left, operator, right = term.groups()
+            a = np.asarray(self._table.getcol(left))
+            b = int(right) if right.lstrip("-").isdigit() else np.asarray(self._table.getcol(right))
+            keep &= (a == b) if operator == "==" else (a != b)
+        self._table.flush()
+        return _Selection(self._path, np.flatnonzero(keep))
+
+    def getrows(self, columnname: str, rows) -> np.ndarray:
+        """The cells at the sorted row numbers ``rows``, rows first (not in casatools)."""
+        if self._casa is None:
+            try:
+                return self._table.getrows(columnname, rows)
+            except UnsupportedTable:
+                self._promote_to_casatools("getcol")
+        return np.stack([_reverse(np.asarray(self._casa.getcell(columnname, int(row)))) for row in rows])
+
+    def putrows(self, columnname: str, rows, values) -> bool:
+        """Overwrite the cells at the sorted row numbers ``rows`` with ``values``, rows first (not in casatools)."""
+        if self._casa is None:
+            try:
+                self._table.putrows(columnname, rows, values)
+                return True
+            except UnsupportedTable:
+                self._promote_to_casatools("putcol")
+        for group in np.split(np.arange(len(rows)), np.flatnonzero(np.diff(rows) != 1) + 1):
+            if group.size:
+                self._casa.putcol(columnname, _reverse(np.asarray(values)[group]), int(rows[group[0]]), group.size)
+        return True
+
+    def new_like(self, dest: str, nrow: int, values: dict, cells: dict, drop=()) -> bool:
+        """Write at ``dest`` a measurement set like the open one with ``nrow`` new rows
+        (:func:`~vlbipy.casacore_format.writer.create_ms_like`; values rows first; not in casatools)."""
+        from .writer import create_ms_like
+        self.flush()
+        create_ms_like(self._path, dest, nrow, values, cells, drop=drop)
+        return True
+
+    def addcols(self, desc: dict, *args, **kwargs) -> bool:
+        """Add columns; natively one described like a column the table has (CORRECTED_DATA like DATA), zero-filled."""
+        if self._casa is None and not args and not kwargs:
+            like = {name: next((other for other in self._table.colnames() if self._table.coldesc(other).is_array
+                                and all(self._table.getcoldesc(other).get(key) == value[key]
+                                        for key in ("valueType", "dataManagerType", "ndim") if key in value)), None)
+                    for name, value in desc.items()}
+            if all(like.values()):
+                for name, template in like.items():
+                    self._table.add_column_like(name, template)
+                return True
+        return (self._casa or self._promote_to_casatools("addcols")).addcols(desc, *args, **kwargs)
+
+    def create(self, tablename: str, tabledesc: dict, **other) -> bool:
+        """Create an empty table (no rows) from casacore's dict description of its columns, open for writing."""
+        if other:                                                         # storage managers, tiling, ...: CASA
+            import casatools
+            self.close()
+            self._path, self._nomodify, self._casa = Path(str(tablename)), False, casatools.table()
+            return self._casa.create(str(tablename), tabledesc, **other)
+        from .writer import columns_from_desc, create_table
+        self.close()
+        create_table(tablename, columns_from_desc(tabledesc), 0, {}, manager_name="MSMTAB")
+        return self.open(str(tablename), nomodify=False)
+
+    def putkeyword(self, keyword: str, value, makesubrecord: bool = False) -> bool:
+        if self._casa is not None:
+            return self._casa.putkeyword(keyword, value, makesubrecord)
+        self._table.put_keywords({keyword: value})
+        return True
+
+    def putcolkeyword(self, columnname: str, keyword: str, value) -> bool:
+        if self._casa is not None:
+            return self._casa.putcolkeyword(columnname, keyword, value)
+        self._table.put_keywords({keyword: value}, column=columnname)
+        return True
+
+    def putinfo(self, value: dict) -> bool:
+        if self._casa is not None:
+            return self._casa.putinfo(value)
+        from .writer import write_table_info
+        write_table_info(self._path, value.get("type", ""), value.get("subType", ""), value.get("readme", ""))
+        return True
+
+    def copy(self, newtablename: str, deep: bool = False, valuecopy: bool = False, **other) -> "table":
+        """A copy of this table at ``newtablename``, opened (with its values, for a table without subtables; other
+        copies go to casatools)."""
+        if self._casa is not None or other or any(isinstance(v, TableRef) for v in self._table.dat.keywords.values()):
+            casa = self._casa or self._promote_to_casatools("copy")
+            return casa.copy(newtablename, deep=deep, valuecopy=valuecopy, **other)
+        from .writer import copy_table
+        self._table.flush()
+        copy_table(self._path, newtablename)
+        copied = table()
+        copied.open(str(newtablename))
+        return copied
+
+    def addrows(self, nrow: int = 1) -> bool:
+        """Append ``nrow`` rows of default values (zeros, empty strings, undefined variable-shape cells)."""
+        if self._casa is not None:
+            return self._casa.addrows(nrow)
+        from .writer import _default_values, join_rows
+        described = {name: self._table.coldesc(name) for name in self._table.colnames()}
+
+        def append(values, total):
+            return ({name: join_rows(values[name], _default_values(column, int(nrow)))
+                     for name, column in described.items()}, total + int(nrow))
+        return self._edit(append) or self._promote_to_casatools("addrows").addrows(nrow)
+
+    def removerows(self, rownrs) -> bool:
+        """Remove the rows ``rownrs``."""
+        if self._casa is not None:
+            return self._casa.removerows(rownrs)
+        from .writer import select_rows
+        dropped = {int(row) for row in rownrs}
+
+        def keep_others(values, total):
+            rows = [row for row in range(total) if row not in dropped]
+            return select_rows(values, rows), len(rows)
+        return self._edit(keep_others) or self._promote_to_casatools("removerows").removerows(rownrs)
+
+    def copyrows(self, outtable: str, startrowin: int = 0, startrowout: int = -1, nrow: int = -1) -> bool:
+        """Append every row of this table to the table ``outtable`` (other uses of casatools' ``copyrows``, which
+        overwrites rows or copies part of them, go to casatools)."""
+        if self._casa is not None or (startrowin, startrowout, nrow) != (0, -1, -1):
+            casa = self._casa or self._promote_to_casatools("copyrows")
+            return casa.copyrows(outtable, startrowin, startrowout, nrow)
+        from .writer import edit_table, join_rows, read_table_values
+        self._table.flush()
+        _, mine, count, _, _ = read_table_values(self._path)
+
+        def append(values, total):
+            if set(values) != set(mine):
+                raise UnsupportedTable("the two tables have different columns")
+            return {name: join_rows(values[name], mine[name]) for name in values}, total + count
+        try:
+            edit_table(outtable, append)
+        except UnsupportedTable:
+            return self._promote_to_casatools("copyrows").copyrows(outtable, startrowin, startrowout, nrow)
         return True
 
     def putcell(self, columnname: str, rownr, thevalue) -> bool:
@@ -239,7 +445,7 @@ def _keyword(value):
 
 
 class LazyModule:
-    """A module imported on first attribute access (``on_import(module)`` is then called once)."""
+    """A CASA module imported on first attribute access (``on_import(module)`` is then called once)."""
 
     def __init__(self, name: str, on_import=None) -> None:
         self._name = name
@@ -249,7 +455,17 @@ class LazyModule:
     def _load(self):
         if self._module is None:
             import importlib
-            self._module = importlib.import_module(self._name)
+
+            from ..errors import BackendError
+            from ..logging_utils import get_logger
+            from ..tools import ensure_casa_data_dir
+            ensure_casa_data_dir()                     # casatools does not import without it
+            try:
+                self._module = importlib.import_module(self._name)
+            except ImportError as exc:
+                raise BackendError(f"this step has no native version and needs {self._name}: "
+                                   "pip install vlbipy[casa]") from exc
+            get_logger().info("{} loaded: a step without a native version needs CASA", self._name)
             if self._on_import is not None:
                 self._on_import(self._module)
         return self._module
@@ -265,6 +481,8 @@ class NativeTools:
     ``image``, ...) is casatools', imported the first time one is asked for."""
 
     table = table
+    #: Tables may be read from several threads at once (each with its own ``table()``); casatools' may not.
+    parallel_reads = True
 
     def __init__(self, casatools=None) -> None:
         self._casatools = casatools if casatools is not None else LazyModule("casatools")
@@ -273,3 +491,34 @@ class NativeTools:
         if name.startswith("__"):
             raise AttributeError(name)
         return getattr(self._casatools, name)
+
+
+def with_native_tables(function):
+    """``function`` of another package, with the ``import casatools`` inside it answered by :class:`NativeTools` when
+    the native table engine is selected (difmapy's readers and writers import casatools where they use it).
+
+    The function runs with builtins of its own, so nothing other code sees changes: not ``sys.modules``, not the
+    package's module.
+    """
+    import builtins
+    import functools
+    import types
+
+    from ..solvers.msio import table_engine
+    tools = NativeTools()
+
+    def importer(name, *args, **kwargs):
+        return tools if name == "casatools" else builtins.__import__(name, *args, **kwargs)
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        if table_engine() != "native":
+            return function(*args, **kwargs)
+        scope = dict(function.__globals__, __builtins__=dict(vars(builtins), __import__=importer))
+        native = types.FunctionType(function.__code__, scope, function.__name__, function.__defaults__,
+                                    function.__closure__)
+        native.__kwdefaults__ = function.__kwdefaults__
+        return native(*args, **kwargs)
+
+    wrapper.native_tables = True
+    return wrapper

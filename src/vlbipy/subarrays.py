@@ -124,11 +124,11 @@ def flag_cross_subarrays(ms_path, group_sets: list[list[list[str]]], *, label: s
     """Flag the rows of a (split) measurement set on baselines between sub-arrays; returns how many."""
     if not group_sets:
         return 0
-    from casacore.tables import table
-    with table(str(Path(ms_path) / "ANTENNA"), ack=False) as antennas:
+    from .solvers.msio import open_table
+    with open_table(Path(ms_path) / "ANTENNA") as antennas:
         names = [str(n) for n in antennas.getcol("NAME")]
     flagged = 0
-    with table(str(ms_path), readonly=False, ack=False) as data:
+    with open_table(ms_path, readonly=False) as data:
         if data.nrows() == 0:
             return 0
         rows = cross_mask(data.getcol("ANTENNA1"), data.getcol("ANTENNA2"), names, group_sets)

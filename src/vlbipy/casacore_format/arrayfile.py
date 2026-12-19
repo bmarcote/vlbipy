@@ -17,7 +17,7 @@ from .aipsio import SCALAR_DTYPES, TP_BOOL, TP_STRING
 
 
 class ArrayFile:
-    """Reader/appender of an indirect-array file.
+    """Reads and, opened ``writable``, changes the arrays of an indirect-array file (written by :meth:`flush`).
 
     Parameters
     ----------
@@ -25,14 +25,19 @@ class ArrayFile:
         The ``table.f<seqnr>i`` file.
     big_endian : bool
         The table's byte order.
+    writable : bool
+        Allow :meth:`write`.
     """
 
-    def __init__(self, path, big_endian: bool) -> None:
+    def __init__(self, path, big_endian: bool, writable: bool = False) -> None:
         self.path = Path(path)
         self.big_endian = big_endian
         self.prefix = ">" if big_endian else "<"
         self.data = self.path.read_bytes() if self.path.is_file() else b""
+        if writable:
+            self.data = bytearray(self.data or ArrayFileWriter(big_endian).getvalue())
         self.version = struct.unpack_from(self.prefix + "I", self.data, 0)[0] if len(self.data) >= 4 else 1
+        self._changed: Optional[tuple[int, int]] = None       # first and last + 1 byte to write to disk
 
     def shape(self, offset: int) -> tuple:
         """The shape of the array at ``offset`` in casacore (Fortran) axis order."""
@@ -62,6 +67,52 @@ class ArrayFile:
         dtype = np.dtype(SCALAR_DTYPES[dtype_code]).newbyteorder(self.prefix)
         values = np.frombuffer(self.data, dtype=dtype, count=count, offset=position)
         return values.astype(dtype.newbyteorder("=")).reshape(c_shape)
+
+    def write(self, offset: int, dtype_code: int, values: np.ndarray) -> int:
+        """Store the numeric or bool array ``values`` (C order) of the cell whose array is at ``offset`` (0: none
+        yet); returns where it is now. An array of the same shape that no other cell shares is overwritten;
+        otherwise the new one goes at the end of the file."""
+        fortran = tuple(values.shape[::-1])
+        if dtype_code == TP_BOOL:
+            encoded = np.packbits(values.reshape(-1).astype(bool), bitorder="little").tobytes()
+        else:
+            encoded = values.astype(np.dtype(SCALAR_DTYPES[dtype_code]).newbyteorder(self.prefix)).tobytes()
+        if offset:
+            shared = struct.unpack_from(self.prefix + "I", self.data, offset)[0] if self.version > 0 else 1
+            if shared <= 1 and tuple(self.shape(offset)) == fortran:
+                start = offset + (4 if self.version > 0 else 0) + 4 + 4 * len(fortran)
+                self.data[start:start + len(encoded)] = encoded
+                self._mark(start, start + len(encoded))
+                return offset
+            if shared > 1:
+                struct.pack_into(self.prefix + "I", self.data, offset, shared - 1)
+                self._mark(offset, offset + 4)
+        end = len(self.data)
+        self.data += b"\0" * (-end % 8)
+        offset = len(self.data)
+        self.data += struct.pack(self.prefix + ("II" if self.version > 0 else "I"),
+                                 *((1, len(fortran)) if self.version > 0 else (len(fortran),)))
+        self.data += struct.pack(self.prefix + "i" * len(fortran), *fortran) + encoded
+        struct.pack_into(self.prefix + "q", self.data, 4, len(self.data))
+        self._mark(4, 12)
+        self._mark(end, len(self.data))
+        return offset
+
+    def _mark(self, start: int, stop: int) -> None:
+        low, high = self._changed or (start, stop)
+        self._changed = (min(low, start), max(high, stop))
+
+    def flush(self) -> None:
+        """Write the changed part of the file."""
+        if self._changed is None:
+            return
+        start, stop = self._changed
+        with open(self.path, "r+b" if self.path.is_file() else "wb") as out:
+            if not out.seek(0, 2):                                        # a new file: all of it
+                start, stop = 0, len(self.data)
+            out.seek(start)
+            out.write(memoryview(self.data)[start:stop])
+        self._changed = None
 
 
 class ArrayFileWriter:

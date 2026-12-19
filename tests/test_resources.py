@@ -188,7 +188,6 @@ def test_pool_size_overrides(fake_host, monkeypatch):
 
 
 def test_plot_workers_setting(monkeypatch):
-    import vlbipy.plot_jobs as plot_jobs
     monkeypatch.setattr(resources, "usable_cpus", lambda: 12)
     monkeypatch.setattr(resources, "storage_kind", lambda path: "nvme")
     assert plot_workers("auto") == 6 and plot_workers(0) == 6 and plot_workers(None) == 6   # half of the CPUs

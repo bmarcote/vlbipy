@@ -5,6 +5,8 @@ tables are cross-checked against them (they are the reference implementation of 
 """
 from __future__ import annotations
 
+import shutil
+
 import numpy as np
 import pytest
 
@@ -15,7 +17,7 @@ except ImportError:
 
 from vlbipy.casacore_format.aipsio import AipsReader, AipsWriter, TableRef
 from vlbipy.casacore_format.table import Table
-from vlbipy.casacore_format.tabledat import read_table_dat, serialize_table_dat
+from vlbipy.casacore_format.tabledat import UnsupportedTable, read_table_dat, serialize_table_dat
 from vlbipy.casacore_format.writer import array_column, copy_table, create_table, rewrite_table, scalar_column
 
 NROW = 300
@@ -220,6 +222,66 @@ def test_casatools_compatible_tool(written):
         native.close()
 
 
+def test_selections_and_rows_like_casatools(written):
+    """``query`` with integer comparisons, and reads of scattered rows."""
+    casatools = pytest.importorskip("casatools")
+    from vlbipy.casacore_format.compat import table as native_tool
+    path, values = written
+    chosen = int(values["I"][5])
+    reference, native = casatools.table(), native_tool()
+    reference.open(str(path))
+    native.open(str(path))
+    try:
+        for query in (f"I=={chosen}", f"I!={chosen} && I!=0", "I==1000"):
+            a, b = reference.query(query), native.query(query)
+            assert a.nrows() == b.nrows() and np.array_equal(a.rownumbers(), b.rownumbers()), query
+            for name in ("D", "DATA", "FA") if a.nrows() else ():
+                assert np.array_equal(a.getcol(name), b.getcol(name)), (query, name)
+            a.close()
+            b.close()
+    finally:
+        reference.close()
+        native.close()
+    with Table(path) as table:
+        for rows in ([3], [0, 1, 2], [0, 90, 91, 299], list(range(1, NROW, 8))):
+            np.testing.assert_array_equal(table.getrows("DATA", rows), values["DATA"][rows])
+
+
+def test_tables_created_through_the_tool_open_in_casatools(tmp_path):
+    from vlbipy.casacore_format.compat import table as native_tool
+    scalar = {"dataManagerType": "StandardStMan", "dataManagerGroup": "MSMTAB", "option": 5, "maxlen": 0,
+              "comment": ""}
+    desc = {"TIME": {"valueType": "double", **scalar}, "ANTENNA1": {"valueType": "int", **scalar},
+            "CPARAM": {"valueType": "complex", **scalar, "option": 0, "ndim": -1}}
+    gains = (np.arange(8) + 1j).reshape(2, 1, 4).astype(np.complex64)
+
+    def write(tool, name):
+        tool.create(str(tmp_path / name), desc)
+        tool.addrows(4)
+        tool.putcol("TIME", np.arange(4.0))
+        tool.putcol("CPARAM", gains)
+        tool.putkeyword("ParType", "Complex")
+        tool.putcolkeyword("TIME", "QuantumUnits", ["s"])
+        tool.putcolkeyword("TIME", "MEASINFO", {"Ref": "UTC", "type": "epoch"})
+        tool.putinfo({"type": "Calibration", "subType": "G Jones", "readme": ""})
+        tool.close()
+
+    def read(tool, name):
+        tool.open(str(tmp_path / name))
+        found = (tool.nrows(), tool.getcol("TIME").tolist(), tool.getcol("ANTENNA1").tolist(),
+                 tool.getcol("CPARAM").tolist(), tool.getkeywords(), tool.getcolkeyword("TIME", "MEASINFO"),
+                 list(tool.getcolkeyword("TIME", "QuantumUnits")), tool.info())
+        tool.close()
+        return found
+
+    write(native_tool(), "native.G")
+    found = read(native_tool(), "native.G")
+    assert found[0] == 4 and np.array_equal(found[3], gains) and found[4] == {"ParType": "Complex"}
+    casatools = pytest.importorskip("casatools")
+    write(casatools.table(), "casa.G")
+    assert read(casatools.table(), "native.G") == read(casatools.table(), "casa.G") == found
+
+
 def test_flag_versions_save_restore_delete(written, tmp_path):
     from vlbipy.solvers import flagmanager
     vis = tmp_path / "vis.ms"
@@ -337,3 +399,178 @@ def test_release_maps_between_block_writes_keeps_the_table_identical(tmp_path):
     assert files and files == sorted(p.name for p in paths[1].glob("table.f*_TSM*"))
     for name in files:
         assert (paths[0] / name).read_bytes() == (paths[1] / name).read_bytes()
+
+
+def test_columns_are_removed_with_their_files(written):
+    path, values = written
+    with Table(path, readonly=False) as table:
+        table.add_column_like("CORRECTED_DATA", "DATA")
+    files = {p.name for p in path.iterdir()}
+    with Table(path, readonly=False) as table:
+        with pytest.raises(UnsupportedTable):
+            table.remove_columns(["CORRECTED_DATA", "I"])              # I shares its storage manager
+        assert "CORRECTED_DATA" in table.colnames() and "I" in table.colnames()
+        table.remove_columns(["CORRECTED_DATA", "DATA"])
+    with Table(path) as table:
+        assert "DATA" not in table.colnames() and "CORRECTED_DATA" not in table.colnames()
+        assert _same(table.getcol("FLAG"), values["FLAG"]) and _same(table.getcol("I"), values["I"])
+        assert not any(key.startswith("Hypercolumn") and "DATA" in value["data"]
+                       for key, value in table.dat.private_keywords.items())
+    assert {p.name for p in path.iterdir()} < files
+    with Table(path, readonly=False) as table:                          # and the name can be used again
+        table.add_column_like("CORRECTED_DATA", "FLAG")
+
+
+def test_casa_opens_a_table_with_removed_columns(written):
+    casatools = pytest.importorskip("casatools")
+    path, values = written
+    with Table(path, readonly=False) as table:
+        table.remove_columns(["DATA"])
+    tb = casatools.table()
+    assert tb.open(str(path), nomodify=False)
+    assert "DATA" not in tb.colnames()
+    assert np.array_equal(tb.getcol("FLAG").T, values["FLAG"]) and np.array_equal(tb.getcol("I"), values["I"])
+    tb.close()
+
+
+def test_the_table_tool_edits_rows_of_small_tables_natively(tmp_path, monkeypatch):
+    """Rows added, removed and copied, strings and arrays of another shape: what the calibration tables need,
+    with the subtables left alone and without CASA."""
+    from vlbipy.casacore_format import compat
+
+    def no_casa(self, reason=""):
+        raise AssertionError(f"went to casatools for {reason}")
+    monkeypatch.setattr(compat.table, "_promote_to_casatools", no_casa)
+    columns = [scalar_column("ANTENNA1", "int"), scalar_column("NAME", "string"), array_column("GAIN", "complex")]
+    gain = np.arange(24, dtype=np.complex64).reshape(4, 3, 2)
+    for name in ("a.tab", "b.tab"):
+        create_table(tmp_path / name, columns, 4, {"ANTENNA1": np.arange(4, dtype=np.int32),
+                                                   "NAME": ["w", "x", "y", "a long station name"], "GAIN": gain},
+                     keywords={"ANTENNA": TableRef("././ANTENNA")}, info=("Calibration", "G Jones"))
+        create_table(tmp_path / name / "ANTENNA", [scalar_column("NAME", "string")], 1, {"NAME": ["EF"]})
+    tb = compat.table()
+    tb.open(str(tmp_path / "a.tab"), nomodify=False)
+    tb.removerows([1, 3])
+    assert tb.nrows() == 2 and list(tb.getcol("NAME")) == ["w", "y"]
+    assert np.array_equal(tb.getcol("GAIN").T, gain[[0, 2]])
+    tb.putcol("NAME", np.array(["EFFELSBERG", "y"]))
+    antennas = compat.table()
+    antennas.open(str(tmp_path / "a.tab" / "ANTENNA"), nomodify=False)
+    copied = antennas.copy(str(tmp_path / "ANTENNA.copy"), deep=True, valuecopy=True)
+    assert list(copied.getcol("NAME")) == ["EF"]
+    copied.close()
+    antennas.close()
+    shutil.rmtree(tmp_path / "ANTENNA.copy")
+    tb.copyrows(str(tmp_path / "b.tab"))
+    tb.addrows(1)
+    assert tb.nrows() == 3 and list(tb.getcol("NAME")) == ["EFFELSBERG", "y", ""]
+    tb.close()
+    with Table(tmp_path / "b.tab") as table:
+        assert table.getcol("NAME") == ["w", "x", "y", "a long station name", "EFFELSBERG", "y"]
+        assert np.array_equal(table.getcol("GAIN"), gain[[0, 1, 2, 3, 0, 2]])
+        assert table.info()["subType"] == "G Jones"
+        with Table(table.subtable("ANTENNA")) as antennas:
+            assert antennas.getcol("NAME") == ["EF"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.tab", "b.tab"]
+
+
+def test_a_column_in_an_incremental_manager_is_written_natively(tmp_path, monkeypatch):
+    """FLAG_ROW of a measurement set CASA wrote: its storage manager becomes a StandardStMan at the first write."""
+    casatools = pytest.importorskip("casatools")
+    from vlbipy.solvers import msio
+    monkeypatch.setenv(msio.ENGINE_ENV, "native")
+    monkeypatch.setattr(msio, "_compiled_table", None)                    # the casacore library is not called
+    tb = casatools.table()
+    described = {name: {"valueType": kind, "dataManagerType": manager, "dataManagerGroup": manager, "option": 0,
+                        "maxlen": 0, "comment": "", "keywords": {}}
+                 for name, kind, manager in (("FLAG_ROW", "boolean", "IncrementalStMan"),
+                                             ("TIME", "double", "IncrementalStMan"),
+                                             ("STATE", "string", "IncrementalStMan"),
+                                             ("SCAN", "int", "StandardStMan"))}
+    tb.create(str(tmp_path / "t.tab"), described, nrow=6)
+    tb.putcol("FLAG_ROW", np.zeros(6, dtype=bool))
+    tb.putcol("SCAN", np.arange(6))
+    tb.putcol("TIME", np.repeat([5.0, 7.0], 3))
+    tb.putcol("STATE", np.array(["on"] * 4 + ["a longer state"] * 2))
+    tb.close()
+    with msio.open_table(tmp_path / "t.tab", readonly=False) as table:
+        table.putcol("SCAN", np.arange(6, dtype=np.int32) + 10)          # native
+        table.putcol("FLAG_ROW", np.ones(3, dtype=bool), 3)
+        table.putcol("SCAN", np.full(1, 99, dtype=np.int32), 0)
+    with msio.open_table(tmp_path / "t.tab") as table:
+        assert table.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
+        assert table.getcol("SCAN").tolist() == [99, 11, 12, 13, 14, 15]
+    assert tb.open(str(tmp_path / "t.tab"), nomodify=False)               # and casacore reads and writes the result
+    assert tb.getcol("FLAG_ROW").tolist() == [False] * 3 + [True] * 3
+    assert tb.getcol("TIME").tolist() == [5.0] * 3 + [7.0] * 3
+    assert list(tb.getcol("STATE")) == ["on"] * 4 + ["a longer state"] * 2
+    tb.addrows(1)
+    tb.putcell("TIME", 6, 9.0)
+    tb.close()
+    with Table(tmp_path / "t.tab") as table:
+        assert table.getcol("TIME").tolist() == [5.0] * 3 + [7.0] * 3 + [9.0]
+
+
+def test_scattered_rows_of_a_multi_ms_are_written_in_one_call(tmp_path):
+    """putrows: rows of both parts, between others that keep their values; a column added to every part."""
+    from vlbipy.casacore_format.tabledat import write_concat_dat
+    ms = tmp_path / "x.mms"
+    (ms / "SUBMSS").mkdir(parents=True)
+    for k in range(2):
+        create_table(ms / "SUBMSS" / f"{k}.ms", [array_column("DATA", "complex", ndim=2), scalar_column("ROW", "int")],
+                     200, {"ROW": np.arange(200, dtype=np.int32) + 200 * k}, tiled={"DATA": (3, 2)})
+    write_concat_dat(ms, 400, ["SUBMSS/0.ms", "SUBMSS/1.ms"])
+    rows = np.r_[np.arange(5, 260, 4), 390]
+    values = (np.arange(rows.size * 6).reshape(rows.size, 3, 2) + 1j).astype(np.complex64)
+    with Table(ms, readonly=False) as table:
+        table.add_column_like("CORRECTED_DATA", "DATA")
+        table.putrows("CORRECTED_DATA", rows, values)
+        table.putrows("ROW", rows, -rows.astype(np.int32))
+    expected = np.zeros((400, 3, 2), np.complex64)
+    expected[rows] = values
+    with Table(ms) as table:
+        assert np.array_equal(table.getcol("CORRECTED_DATA"), expected)
+        assert np.array_equal(table.getrows("CORRECTED_DATA", rows), values)
+        assert not np.any(table.getcol("DATA"))
+        assert np.array_equal(table.getcol("ROW"), np.where(np.isin(np.arange(400), rows), -1, 1) * np.arange(400))
+
+
+@pytest.mark.parametrize("maker", ["native", "casa"])
+def test_arrays_outside_the_buckets_are_written_in_place(tmp_path, maker):
+    """FPARAM, SNR and FLAG of a calibration table: rewritten by the AI Tsys repair, the flaggers, ..."""
+    casatools = pytest.importorskip("casatools")
+    rng = np.random.default_rng(2)
+    nrow, path = 300, tmp_path / "t.tab"
+    fparam, flag = rng.random((nrow, 4, 2)).astype(np.float32), rng.random((nrow, 4, 2)) > 0.5
+    create_table(path, [array_column("FPARAM", "float"), array_column("FLAG", "boolean"),
+                        array_column("NEW", "complex"), scalar_column("ROW", "int")], nrow,
+                 {"FPARAM": fparam, "FLAG": flag, "NEW": [None] * nrow, "ROW": np.arange(nrow, dtype=np.int32)})
+    tb = casatools.table()
+    if maker == "casa":                                              # the same table in casacore's own layout
+        tb.open(str(path))
+        tb.copy(str(tmp_path / "casa.tab"), deep=True, valuecopy=True).close()
+        tb.close()
+        path = tmp_path / "casa.tab"
+    new = np.arange(7 * 6, dtype=np.float32).reshape(7, 3, 2).astype(np.complex64)
+    size = (path / "table.f0i").stat().st_size
+    with Table(path, readonly=False) as table:
+        table.putcol("FPARAM", fparam[50:250] * 2, 50)
+        table.putcol("FLAG", ~flag[:10], 0)
+        assert np.array_equal(table.getcol("FPARAM", 50, 200), fparam[50:250] * 2)          # before the flush
+    assert (path / "table.f0i").stat().st_size == size                                      # overwritten, not added
+    with Table(path, readonly=False) as table:
+        table.putcol("NEW", new, 290)                                                       # undefined until now
+        table.putcol("FLAG", np.ones((2, 1, 1), dtype=bool), 100)                           # another shape
+    fparam[50:250] *= 2
+    flag[:10] = ~flag[:10]
+    assert tb.open(str(path), nomodify=False)
+    assert np.array_equal(tb.getcol("FPARAM").T, fparam)
+    assert all(np.array_equal(tb.getcell("FLAG", row).T, flag[row]) for row in (0, 9, 10, 99, 102, 299))
+    assert tb.getcell("FLAG", 101).shape == (1, 1) and tb.getcell("FLAG", 101).all()
+    assert np.array_equal(tb.getcell("NEW", 296).T, new[6]) and not tb.iscelldefined("NEW", 297)
+    tb.putcell("NEW", 298, new[0].T)                                                        # casacore appends after it
+    tb.close()
+    with Table(path) as table:
+        assert np.array_equal(table.getcell("NEW", 298), new[0]) and np.array_equal(table.getcell("NEW", 290), new[0])
+        assert np.array_equal(table.getcol("FPARAM"), fparam)
+        assert np.array_equal(table.getcol("ROW"), np.arange(nrow))

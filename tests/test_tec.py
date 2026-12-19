@@ -16,10 +16,9 @@ import pytest
 from vlbipy import ionex
 from vlbipy.casacore_format.aipsio import TableRef
 from vlbipy.casacore_format.table import Table
-from vlbipy.casacore_format.writer import create_table, scalar_column
+from vlbipy.casacore_format.writer import columns_from_desc, create_table, scalar_column
 from vlbipy.solvers import tec
 from vlbipy.solvers.apply import antenna_gains, load_caltable
-from vlbipy.solvers.caltable import _columns
 from vlbipy.solvers.fringe import k_disp
 from vlbipy.solvers.gaincurve import SUBTABLE_DESCS
 
@@ -98,21 +97,21 @@ def make_ms(path: Path) -> Path:
     names = ("ANTENNA", "FIELD", "OBSERVATION", "SPECTRAL_WINDOW", "DATA_DESCRIPTION", "POLARIZATION")
     create_table(path, main, nrow, values, keywords={name: TableRef(f"././{name}") for name in names})
     antennas = ["EF", "WB", "HH"]
-    create_table(path / "ANTENNA", _columns(SUBTABLE_DESCS["ANTENNA"]), 3, {
+    create_table(path / "ANTENNA", columns_from_desc(SUBTABLE_DESCS["ANTENNA"]), 3, {
         "OFFSET": np.zeros((3, 3)), "POSITION": ANTENNA_XYZ, "TYPE": ["GROUND-BASED"] * 3,
         "DISH_DIAMETER": np.full(3, 25.0), "FLAG_ROW": np.zeros(3, bool), "MOUNT": ["ALT-AZ"] * 3,
         "NAME": antennas, "STATION": antennas})
     directions = [d.reshape(1, 2) for d in FIELD_RADEC]
-    create_table(path / "FIELD", _columns(SUBTABLE_DESCS["FIELD"]), 2, {
+    create_table(path / "FIELD", columns_from_desc(SUBTABLE_DESCS["FIELD"]), 2, {
         "DELAY_DIR": directions, "PHASE_DIR": directions, "REFERENCE_DIR": directions, "CODE": ["", ""],
         "FLAG_ROW": np.zeros(2, bool), "NAME": ["3C345", "J1848+3219"], "NUM_POLY": np.zeros(2, np.int32),
         "SOURCE_ID": np.arange(2, dtype=np.int32), "TIME": np.full(2, T0)})
-    create_table(path / "OBSERVATION", _columns(SUBTABLE_DESCS["OBSERVATION"]), 1, {
+    create_table(path / "OBSERVATION", columns_from_desc(SUBTABLE_DESCS["OBSERVATION"]), 1, {
         "TIME_RANGE": np.array([[T0, T0 + 420.0]]), "LOG": [np.array([""], dtype=object)],
         "SCHEDULE": [np.array([""], dtype=object)], "FLAG_ROW": np.zeros(1, bool), "OBSERVER": ["me"],
         "PROJECT": ["SIM"], "RELEASE_DATE": np.zeros(1), "SCHEDULE_TYPE": [""], "TELESCOPE_NAME": ["EVN"]})
     width = np.full(CHAN_FREQ.shape, 0.5e6)
-    create_table(path / "SPECTRAL_WINDOW", _columns(SUBTABLE_DESCS["SPECTRAL_WINDOW"]), 2, {
+    create_table(path / "SPECTRAL_WINDOW", columns_from_desc(SUBTABLE_DESCS["SPECTRAL_WINDOW"]), 2, {
         "MEAS_FREQ_REF": np.full(2, 5, np.int32), "CHAN_FREQ": CHAN_FREQ, "REF_FREQUENCY": CHAN_FREQ[:, 0],
         "CHAN_WIDTH": width, "EFFECTIVE_BW": width, "RESOLUTION": width, "FLAG_ROW": np.zeros(2, bool),
         "FREQ_GROUP": np.zeros(2, np.int32), "FREQ_GROUP_NAME": ["", ""], "IF_CONV_CHAIN": np.arange(2, dtype=np.int32),

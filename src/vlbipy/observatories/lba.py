@@ -44,6 +44,7 @@ class LBAObservatory(ObservatoryHandler):
     auto_download = False
     needs_eop = True
     needs_accor = True
+    fills_tsys_bands = True
     #: A-priori flag records longer than this many hours are not applied (0 = apply all). The
     #: station flag files mark slews; a record of hours is an interval the station log never
     #: closed (V589A: one "Mixed" record flags ATCA, the best antenna, for 12 of 13 hours).
@@ -86,18 +87,35 @@ class LBAObservatory(ObservatoryHandler):
         return None
 
     def prepare_for_import(self, files: list[str], directory: str, *, project_code: str = "",
-                           replace_tsys: bool = False, **kwargs) -> list[str]:
+                           replace_tsys: bool = False, tsys: bool = True, **kwargs) -> list[str]:
         """Append Tsys/gain curves from the ``.antab`` and convert the ``.uvflg`` to a CASA ``.flag`` file.
 
         Both are skipped when already done (the FITS-IDI carries a Tsys table /
-        the ``.flag`` file exists). The FITS-IDI file is modified in place.
+        the ``.flag`` file exists). The FITS-IDI file is modified in place, unless ``tsys=False`` (the flags
+        only; see :meth:`antab_to_load`).
         """
         if not files:
             return list(files)
         project_code = project_code or Path(files[0]).name.split(".")[0]
-        self._append_antab(files, directory, project_code, replace_tsys)
+        if tsys:
+            self._append_antab(files, directory, project_code, replace_tsys)
         self._convert_flags(files, directory, project_code)
         return list(files)
+
+    def antab_to_load(self, files: list[str], directory: str, *, project_code: str = "",
+                      replace_tsys: bool = False, **kwargs) -> Optional[dict]:
+        """The ``.antab`` of the experiment: it fills what the FITS-IDI file lacks (all of it with
+        ``replace_tsys``), and the subbands a station gives no Tsys for take the level of its others."""
+        if not files:
+            return None
+        project_code = project_code or Path(files[0]).name.split(".")[0]
+        antab = self.get_antab_file(project_code, directory)
+        if not antab:
+            if not fitsidi.has_tsys(files[0]):
+                warnings.anomaly(f"{project_code}: no .antab file found and the FITS-IDI file carries no "
+                                 "Tsys table — amplitude calibration will fail")
+            return None
+        return {"antab": antab, "replace": replace_tsys, "fill_bands": self.fills_tsys_bands}
 
     def _append_antab(self, files: list[str], directory: str, project_code: str, replace: bool) -> None:
         """Write the SYSTEM_TEMPERATURE and GAIN_CURVE tables of the ``.antab`` into the FITS-IDI file."""

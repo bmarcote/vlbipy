@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from vlbipy.backends import DummyBackend, get_backend
-from vlbipy.backends.base import Backend, CalibrationOps, DataOps
+from vlbipy.backends.base import Backend, DataOps
 from vlbipy.errors import BackendError
 from vlbipy.models import CalTable, ObsMetadata, ScanSNRSurvey
 from vlbipy.results import Image, SelfcalResult

@@ -130,7 +130,7 @@ Source names must exactly match those in the data file. Both the new-style keys 
 | --- | --- | --- | --- |
 | `scan_gap` | int | `15` | Time gap in seconds that defines a new scan boundary during import |
 | `files` | string or list[str] | *(unset)* | Explicit FITS-IDI file(s) or a glob pattern; skips the search on disk and the download |
-| `replace_tsys` | bool | `false` | Overwrite the Tsys/GC tables already present in the FITS-IDI files with the ANTAB ones (acts only when the data are imported) |
+| `replace_tsys` | bool | `false` | Use the Tsys and gain curves of the `.antab` even when the data carry some already (acts in the import step). The `dask-ms` backend loads them into the measurement set, the CASA backend into the FITS-IDI files |
 | `use_embedded_tsys` | bool | `false` | EVN: keep the Tsys/GC tables embedded in the FITS-IDI files (since January 2023) instead of replacing them with the archive `.antab`, fetched when missing (the embedded tables had appending issues) |
 
 ### `[flagging]`

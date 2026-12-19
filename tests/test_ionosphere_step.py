@@ -4,10 +4,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 
 from vlbipy import VLBIObs
-from vlbipy.models import CalTable
 
 
 def _observation(network: str, monkeypatch, *, freq_ghz: float, cfg: dict | None = None):

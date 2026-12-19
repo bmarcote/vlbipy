@@ -82,6 +82,34 @@ def _prepare(column: ColumnDesc, values, nrow: int):
     return values
 
 
+def columns_from_desc(desc: dict) -> list:
+    """casacore dict column descriptions -> :class:`~.tabledat.ColumnDesc` list (same order)."""
+    columns = []
+    for name, item in desc.items():
+        is_array = "ndim" in item
+        shape = item.get("shape")
+        columns.append(ColumnDesc(name=name, dtype=VALUE_TYPES[item["valueType"]], is_array=is_array,
+                                  comment=item.get("comment", ""), option=int(item.get("option", 0)),
+                                  ndim=int(item.get("ndim", 0)),
+                                  shape=tuple(int(n) for n in shape) if shape is not None else None,
+                                  maxlen=int(item.get("maxlen", 0)),
+                                  keywords=_keyword_values(item.get("keywords", {}))))
+    return columns
+
+
+def _keyword_values(keywords: dict) -> dict:
+    """Keyword values in the types the native writer stores (numpy string arrays -> lists of str)."""
+    out = {}
+    for key, value in keywords.items():
+        if isinstance(value, dict):
+            out[key] = _keyword_values(value)
+        elif isinstance(value, np.ndarray) and value.dtype.kind in "US":
+            out[key] = [str(v) for v in value]
+        else:
+            out[key] = value
+    return out
+
+
 def write_table_info(path, table_type: str = "", sub_type: str = "", readme: str = "") -> None:
     """``table.info``: ``Type = ...`` and ``SubType = ...`` lines, an empty line, then the readme."""
     (Path(path) / "table.info").write_text(f"Type = {table_type}\nSubType = {sub_type}\n\n{readme}")
@@ -257,3 +285,110 @@ def select_rows(values: dict, rows) -> dict:
         else:
             out[name] = [column[r] for r in rows]
     return out
+
+
+def create_like(source, dest, nrow: int, values: dict) -> Path:
+    """Write at ``dest`` a table with the columns, keywords, ``table.info`` and subtables of the (small) table
+    ``source`` and ``nrow`` rows of ``values`` (``{column: values}`` as :func:`create_table` takes them)."""
+    import copy
+
+    from .table import Table
+    with Table(source) as table:
+        columns = [copy.deepcopy(column) for column in table.dat.columns]
+        keywords, info = dict(table.dat.keywords), table.info()
+        subtables = {name: table.subtable(name) for name, value in keywords.items() if isinstance(value, TableRef)}
+    group = next((column.dm_group for column in columns if column.dm_group), "SSM")
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+    keywords.update({name: TableRef(f"././{name}") for name in subtables})
+    dest = create_table(dest, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                        readme=info["readme"], manager_name=group)
+    for name, path in subtables.items():
+        copy_table(path, dest / name)
+    return dest
+
+
+def create_ms_like(source, dest, nrow: int, values: dict, cells: dict, *, drop=()) -> Path:
+    """Write at ``dest`` a measurement set with the columns and subtables of ``source`` and ``nrow`` new rows.
+
+    Parameters
+    ----------
+    values : dict
+        ``{column: values}`` of the small columns, as :func:`create_table` takes them.
+    cells : dict
+        ``{column: cell shape (C order), or one per row}`` of the bulk columns: tiled, and zero until written with
+        ``Table.putcol`` or ``Table.putrows``. One that ``source`` lacks is described like its ``DATA``.
+    drop : iterable of str
+        Columns of ``source`` to leave out.
+    """
+    import copy
+
+    from .table import Table
+    with Table(source) as table:
+        columns = [copy.deepcopy(column) for column in table.dat.columns if column.name not in set(drop)]
+        keywords, info = dict(table.dat.keywords), table.info()
+        subtables = {name: table.subtable(name) for name, value in keywords.items() if isinstance(value, TableRef)}
+    for name in set(cells) - {column.name for column in columns}:
+        column = copy.deepcopy(next(column for column in columns if column.name == "DATA"))
+        column.name = column.original_name = name
+        column.comment = f"The {name.lower().replace('_', ' ')} column"
+        columns.append(column)
+    tiled = dict(cells)
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+        if column.name in cells or column.name == "FLAG_CATEGORY":
+            column.shape, column.option = None, 0                  # the channels may differ from those of the source
+        if column.name == "FLAG_CATEGORY" and column.name not in cells:
+            tiled[column.name] = [None] * nrow                     # undefined cells, as everywhere
+    present = {name: Path(path).resolve() for name, path in subtables.items() if Path(path).is_dir()}
+    keywords = {name: value for name, value in keywords.items() if name not in subtables}
+    keywords.update({name: TableRef(f"././{name}") for name in present})
+    dest = create_table(dest, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                        readme=info["readme"], tiled=tiled)
+    for name, path in present.items():
+        shutil.copytree(path, dest / name)
+    return dest
+
+
+def join_rows(first, second):
+    """The values of one column (as :func:`read_table_values` returns them) of two sets of rows, one after the other."""
+    if first is None or second is None:
+        return second if first is None else first
+    if (isinstance(first, np.ndarray) and isinstance(second, np.ndarray) and first.shape[1:] == second.shape[1:]):
+        return np.concatenate([first, second])
+    return list(first) + list(second)
+
+
+def edit_table(path, transform) -> None:
+    """Rewrite the rows of the small table at ``path`` in place: ``transform(values, nrow) -> (values, nrow)``.
+
+    Like :func:`rewrite_table`, but only the files of the table itself are replaced, so its subtables stay where
+    they are (a calibration table: ANTENNA, FIELD, SPECTRAL_WINDOW, ...). The new files are written to a directory
+    beside the table first. A table with tiled columns (visibilities) raises
+    :class:`~.tabledat.UnsupportedTable`: those are too large to be read whole.
+    """
+    from .tabledat import UnsupportedTable, read_table_dat
+    from .tsm import TILED_TYPES
+    path = Path(path)
+    tiled = [manager.type_name for manager in read_table_dat(path).managers if manager.type_name in TILED_TYPES]
+    if tiled:
+        raise UnsupportedTable(f"{path}: tiled columns are not rewritten")
+    columns, values, nrow, keywords, info = read_table_values(path)
+    for column in columns:
+        if values[column.name] is None:
+            values[column.name] = _default_values(column, nrow)
+    group = next((column.dm_group for column in columns if column.dm_group), "SSM")
+    values, nrow = transform(values, nrow)
+    for column in columns:
+        column.shape_col_def, column.shape_col = False, ()
+    fresh = path.with_name(f".{path.name}.edit")
+    try:
+        create_table(fresh, columns, nrow, values, keywords=keywords, info=(info["type"], info["subType"]),
+                     readme=info["readme"], manager_name=group)
+        for old in path.glob("table.*"):
+            if old.is_file():
+                old.unlink()
+        for new in fresh.iterdir():
+            new.replace(path / new.name)
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
