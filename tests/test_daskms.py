@@ -376,6 +376,9 @@ assert backend.data.get_subband_participation("sim", names) == {name: (0,) for n
 times, good = backend.calibrate._usable_rows("sim", 1, 0, [1, 2])
 assert times.size and np.all(good == 1.0)
 assert np.all(np.diff(np.unique(times)) > 0) and times.size == 2 * np.unique(times).size
+whole = backend.flag.summary("sim", exclude_apriori=False)
+assert backend.flag.summary("sim", where="SCAN_NUMBER == 1", exclude_apriori=False) == whole and whole["observable"]
+assert backend.flag.summary("sim", where="SCAN_NUMBER == 2", exclude_apriori=False)["observable"] == 0
 (main,) = backend.data.datasets("sim")
 assert main.DATA.data.compute().shape[0] == main.sizes["row"]
 from vlbipy.casacore_format.table import Table

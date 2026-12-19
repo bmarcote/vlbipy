@@ -34,6 +34,7 @@ at that moment, with a line in the log, and only then does a CASA log file appea
 
 """
 import importlib.util
+import re
 import shutil
 import threading
 import time
@@ -1371,18 +1372,20 @@ class DaskMsFlagOps(CasaFlagOps):
         return report
 
     def flagged_fraction(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> float:
-        if where:
+        scan = _scan_of(where)
+        if where and scan is None:
             return super().flagged_fraction(project_code, where=where, exclude_apriori=exclude_apriori)
         from ..solvers.flagdata import count_flags
-        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori)
+        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori, scan=scan)
         observable = int(counts["observable"].sum())
         return int(counts["flagged"].sum()) / observable if observable else 0.0
 
     def summary(self, project_code: str, *, where: str = "", exclude_apriori: bool = True) -> dict:
-        if where:
+        scan = _scan_of(where)
+        if where and scan is None:
             return super().summary(project_code, where=where, exclude_apriori=exclude_apriori)
         from ..solvers.flagdata import count_flags
-        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori)
+        counts = count_flags(self.backend.ms_path(project_code), exclude_apriori=exclude_apriori, scan=scan)
         flagged, observable, apriori = counts["flagged"], counts["observable"], counts["apriori"]
         names = counts["antenna_names"]
 
@@ -1410,6 +1413,12 @@ class DaskMsFlagOps(CasaFlagOps):
         report["excluding_dead"] = entry(per_flag[keep].sum(), per_obs[keep].sum(), per_apriori[keep].sum())
         report["excluding_dead"]["excluded_antennas"] = [names[i] for i in dead]
         return report
+
+
+def _scan_of(where: str) -> Optional[int]:
+    """The scan a flag-count selection ``SCAN_NUMBER == n`` asks for; None for any other (TaQL, so CASA) selection."""
+    match = re.fullmatch(r"\s*SCAN_NUMBER\s*={1,2}\s*(\d+)\s*", where or "")
+    return int(match.group(1)) if match else None
 
 
 def _timebin_seconds(timebin) -> Optional[float]:
