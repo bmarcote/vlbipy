@@ -137,8 +137,53 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   ME x1.06 against 1.7-1.8 on 3C454.3 and the J1832 image fell from peak/rms 568 to 217 (HH flagged at imaging: 219).
   Every weak pair now goes to the relay, adopted ones too, and a relayed cell replaces a direct one where the relay
   fringe is `RELAY_REPLACE_SNR_RATIO` (5) times stronger (`compose(replace_ratio=)`).
+- Whether the relay is tried must not hang on one noise peak: peaks of the two hands, all at SNR 4.4-6.0, once "solved"
+  HH on 14 of 27 scans (13 the run before; the limit is `retry_below` = half), the relay was skipped and the target kept
+  4 % of HH instead of 64 %. What tipped it was one more Tsys row (JB, 0.3 % in a gain). An antenna whose delays jump by
+  more than `max_delay_step` is now treated as not detected, however many scans pass the SNR limit.
 - Diagnose a relay by applying the chain up to the fringe tables to the X-R baseline (`solvers.apply.apply_tables`
   with the frozen tables of `.vlbipy_corrected/record.json`): it must stay coherent.
+
+## Judging calibrator models by model division (2026-12-18)
+
+`modeldiv.py` (metrics), `modelstudy.py` (candidates, cross-validation, synthetic truth); `python -m vlbipy.modelstudy
+SPLIT.ms --out DIR`. Tested on ES116A (1013+2449, 4C39.25), ES123A (3C286, 3C454.3, J1832-2039): real splits plus 25
+synthetic cases per seed (each split's coverage, weights and noise with a known structure: its own CLEAN or Gaussian
+model, gains, random or static non-closing errors), where the damage a model does is known (`induced_errors`: the
+amplitude, flux-scale and phase errors a self-cal against it hands on).
+
+- Self-cal of V against M and point-source self-cal of R = V/M (weights w|M|^2) are the same solve: same gains, same
+  chi-squared. "How point-like V/M is after self-cal", read as a chi-squared, is `model_misfit` again. What division
+  adds: closure phases/amplitudes of R (gain-free), the residual Gaussian in |R| fitted with per-scan antenna gains,
+  and the dirty image of R after self-cal.
+- Choosing among candidates (point, 1 Gaussian, up to 5 Gaussians, phase-only hybrid CLEAN, the last two refined by
+  division) does not beat always taking the Gaussians (the pipeline's choice) reliably. Over 100 synthetic cases
+  (four noise/gain seeds; damage = induced amplitude rms + flux-scale error, 9.6% on average for the Gaussians, 7.6%
+  for the best candidate): picking by the largest off-peak residual of the V/M image (beam scaled to the peak removed)
+  9.2%, better in 47 cases and worse in 35 (sign test p = 0.2), per-seed means -1.5 to +0.9 points; by self-cal
+  misfit, in-sample or held-out closure-amplitude chi-squared within +-0.3 points of the Gaussians. Every metric ranks
+  the candidates with a median Spearman of only 0.62-0.66 against the damage; the off-peak residual has the smallest
+  regret (mean 1.7%, worst 8.7%). The first two seeds (50 cases) had looked better (27 vs 12): check rankings like
+  these on more than one noise realisation.
+- Held-out scans (cross-validated closure amplitudes) guard against overfitting with many scans, but with 2-3 scans
+  (leave one out) they prefer a point source: 4C39.25 (3 scans) would get a point that hands on 30% amplitude errors.
+- Real data carry 2-5% non-closing amplitude errors on some baselines (ES116A: UR -5..+5%, short e-MERLIN ones -1..-2%;
+  ME 0.3-0.5%). Closure chi-squared of the best model stays 5-25 at calibrator SNR, and the residual Gaussian reads
+  -0.6 mas on 1013+2449 for every model (CLEAN too; -0.07 on synthetic data of the same structure). A model cannot be
+  certified by an absolute point-likeness; only candidates ranked against each other.
+- Correcting a model by the residual Gaussian (convolve, `refine_by_division`, kept only when the closure amplitudes
+  improve) makes things worse more often than better: 20 better / 38 worse of 100 for the Gaussians, 21 / 41 for
+  CLEAN. Its one clear real success: 3C454.3's 2-component fit 2.3 mas too compact (closure-amplitude chi-squared
+  577 -> 61, held out 704 -> 243) - amplitude self-cal against a too compact model makes the data agree with it;
+  closures do not.
+- Failures the gain-free tests catch: 4C39.25's 5-Gaussian fit put 0.21 Jy at 86 mas (3 scans): its closure phases fit
+  worse than a point (chi-squared 170 vs 23). 3C286 at 18 cm: phase-only hybrid mapping CLEANs 10.6 of ~12.8 Jy; the
+  missing flux goes into the gains (synthetic: flux scale x1.14-1.20).
+- Per-sample amplitudes cut at an SNR read noise as structure (Rice bias + selection: -0.6 mas); `residual_size` fits
+  debiased powers per window. Synthetic data need realistic residual phases (~30 deg per scan): uniform random phases
+  left the first map incoherent and self-cal settled 180 mas off. Align models before comparing them to a truth
+  (several cross-correlation peaks: sparse coverage has sidelobes within a few per cent).
+- Weak sources (~10-20 mJy, J1029B) give no closure statistics: the tests need SNR >~ 3-5 per scan on most baselines.
 
 ## Calibration lessons (EB104G, 2026-10-30)
 
