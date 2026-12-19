@@ -385,6 +385,18 @@ from vlbipy.casacore_format.table import Table
 split = backend.export.ms("sim", "CAL", datacolumn="data", chanbin=4, timebin="4s")
 with Table(split) as table:
     assert table.nrows() and table.getcol("DATA").shape[1] == 8
+try:
+    import difmapy                                           # optional: self-calibration and imaging
+except ImportError:
+    difmapy = None
+if difmapy is not None:
+    from vlbipy.backends.difmap import load
+    with Table(split, readonly=False) as table:              # the simulated baselines have no length
+        table.putcol("UVW", np.random.default_rng(1).normal(0, 1e6, (table.nrows(), 3)))
+    obs = load(str(split), average_channels=True)
+    info = obs.savecaltable("selfcal.G", outformat="CASA", ms=str(ms), quiet=False, verbose=False)
+    gains = load_caltable(str(work / "selfcal.G"))
+    assert info["nrows"] == len(gains.time) and len(obs.antennas) == NANT
 with Table(ms, readonly=False) as table:
     table.add_column_like("CORRECTED_DATA", "DATA")
 assert remove_columns(ms, ["CORRECTED_DATA"]) == ["CORRECTED_DATA"]

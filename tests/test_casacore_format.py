@@ -222,6 +222,66 @@ def test_casatools_compatible_tool(written):
         native.close()
 
 
+def test_selections_and_rows_like_casatools(written):
+    """``query`` with integer comparisons, and reads of scattered rows."""
+    casatools = pytest.importorskip("casatools")
+    from vlbipy.casacore_format.compat import table as native_tool
+    path, values = written
+    chosen = int(values["I"][5])
+    reference, native = casatools.table(), native_tool()
+    reference.open(str(path))
+    native.open(str(path))
+    try:
+        for query in (f"I=={chosen}", f"I!={chosen} && I!=0", "I==1000"):
+            a, b = reference.query(query), native.query(query)
+            assert a.nrows() == b.nrows() and np.array_equal(a.rownumbers(), b.rownumbers()), query
+            for name in ("D", "DATA", "FA") if a.nrows() else ():
+                assert np.array_equal(a.getcol(name), b.getcol(name)), (query, name)
+            a.close()
+            b.close()
+    finally:
+        reference.close()
+        native.close()
+    with Table(path) as table:
+        for rows in ([3], [0, 1, 2], [0, 90, 91, 299], list(range(1, NROW, 8))):
+            np.testing.assert_array_equal(table.getrows("DATA", rows), values["DATA"][rows])
+
+
+def test_tables_created_through_the_tool_open_in_casatools(tmp_path):
+    from vlbipy.casacore_format.compat import table as native_tool
+    scalar = {"dataManagerType": "StandardStMan", "dataManagerGroup": "MSMTAB", "option": 5, "maxlen": 0,
+              "comment": ""}
+    desc = {"TIME": {"valueType": "double", **scalar}, "ANTENNA1": {"valueType": "int", **scalar},
+            "CPARAM": {"valueType": "complex", **scalar, "option": 0, "ndim": -1}}
+    gains = (np.arange(8) + 1j).reshape(2, 1, 4).astype(np.complex64)
+
+    def write(tool, name):
+        tool.create(str(tmp_path / name), desc)
+        tool.addrows(4)
+        tool.putcol("TIME", np.arange(4.0))
+        tool.putcol("CPARAM", gains)
+        tool.putkeyword("ParType", "Complex")
+        tool.putcolkeyword("TIME", "QuantumUnits", ["s"])
+        tool.putcolkeyword("TIME", "MEASINFO", {"Ref": "UTC", "type": "epoch"})
+        tool.putinfo({"type": "Calibration", "subType": "G Jones", "readme": ""})
+        tool.close()
+
+    def read(tool, name):
+        tool.open(str(tmp_path / name))
+        found = (tool.nrows(), tool.getcol("TIME").tolist(), tool.getcol("ANTENNA1").tolist(),
+                 tool.getcol("CPARAM").tolist(), tool.getkeywords(), tool.getcolkeyword("TIME", "MEASINFO"),
+                 list(tool.getcolkeyword("TIME", "QuantumUnits")), tool.info())
+        tool.close()
+        return found
+
+    write(native_tool(), "native.G")
+    found = read(native_tool(), "native.G")
+    assert found[0] == 4 and np.array_equal(found[3], gains) and found[4] == {"ParType": "Complex"}
+    casatools = pytest.importorskip("casatools")
+    write(casatools.table(), "casa.G")
+    assert read(casatools.table(), "native.G") == read(casatools.table(), "casa.G") == found
+
+
 def test_flag_versions_save_restore_delete(written, tmp_path):
     from vlbipy.solvers import flagmanager
     vis = tmp_path / "vis.ms"

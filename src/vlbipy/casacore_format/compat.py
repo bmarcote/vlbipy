@@ -7,12 +7,13 @@ reversed order.
 
 Rows are added, removed and copied, and cells that cannot be overwritten in place (strings, arrays of another
 shape) are changed, by writing a small table again (:func:`vlbipy.casacore_format.writer.edit_table`). Calls this
-module does not implement natively (TaQL queries, creating tables, rows of tables with tiled columns, ...) are handed
+module does not implement natively (TaQL beyond integer comparisons, rows of tables with tiled columns, ...) are handed
 to a real ``casatools.table`` opened on the same table at that moment: the native handle is closed first and every
 later call goes to casatools, so mixing the two can never show different contents. That needs CASA and is logged.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -48,6 +49,33 @@ def _scalar(value):
     if isinstance(value, np.generic):
         value = value.item()
     return value
+
+
+#: One comparison of a selection :meth:`table.query` evaluates itself: ``COLUMN == 3``, ``ANTENNA1 != ANTENNA2``.
+_COMPARISON = re.compile(r"\s*([A-Z_][A-Z0-9_]*)\s*(==|!=)\s*([A-Z_][A-Z0-9_]*|-?\d+)\s*")
+
+
+class _Selection:
+    """Rows of a table, as ``casatools.table.query`` returns them (reading only)."""
+
+    def __init__(self, path: Path, rows: np.ndarray) -> None:
+        self._table, self._rows = Table(path), rows
+
+    def nrows(self) -> int:
+        return int(self._rows.size)
+
+    def rownumbers(self) -> np.ndarray:
+        return self._rows.copy()
+
+    def colnames(self) -> list:
+        return self._table.colnames()
+
+    def getcol(self, columnname: str):
+        return _reverse(_promote(self._table.getrows(columnname, self._rows)))
+
+    def close(self) -> bool:
+        self._table.close()
+        return True
 
 
 class table:  # noqa: N801 - mirrors casatools.table
@@ -245,6 +273,52 @@ class table:  # noqa: N801 - mirrors casatools.table
         finally:
             self._table = Table(self._path, readonly=False)
 
+    def query(self, query: str = "", *args, **kwargs):
+        """The rows fulfilling ``query``: integer comparisons joined by ``&&`` are evaluated here, any other TaQL
+        by casatools."""
+        terms = [_COMPARISON.fullmatch(term) for term in query.split("&&")]
+        if self._casa is not None or args or kwargs or not all(terms):
+            return (self._casa or self._promote_to_casatools("query")).query(query, *args, **kwargs)
+        keep = np.ones(self._table.nrows(), dtype=bool)
+        for term in terms:
+            left, operator, right = term.groups()
+            a = np.asarray(self._table.getcol(left))
+            b = int(right) if right.lstrip("-").isdigit() else np.asarray(self._table.getcol(right))
+            keep &= (a == b) if operator == "==" else (a != b)
+        self._table.flush()
+        return _Selection(self._path, np.flatnonzero(keep))
+
+    def create(self, tablename: str, tabledesc: dict, **other) -> bool:
+        """Create an empty table (no rows) from casacore's dict description of its columns, open for writing."""
+        if other:                                                         # storage managers, tiling, ...: CASA
+            import casatools
+            self.close()
+            self._path, self._nomodify, self._casa = Path(str(tablename)), False, casatools.table()
+            return self._casa.create(str(tablename), tabledesc, **other)
+        from .writer import columns_from_desc, create_table
+        self.close()
+        create_table(tablename, columns_from_desc(tabledesc), 0, {}, manager_name="MSMTAB")
+        return self.open(str(tablename), nomodify=False)
+
+    def putkeyword(self, keyword: str, value, makesubrecord: bool = False) -> bool:
+        if self._casa is not None:
+            return self._casa.putkeyword(keyword, value, makesubrecord)
+        self._table.put_keywords({keyword: value})
+        return True
+
+    def putcolkeyword(self, columnname: str, keyword: str, value) -> bool:
+        if self._casa is not None:
+            return self._casa.putcolkeyword(columnname, keyword, value)
+        self._table.put_keywords({keyword: value}, column=columnname)
+        return True
+
+    def putinfo(self, value: dict) -> bool:
+        if self._casa is not None:
+            return self._casa.putinfo(value)
+        from .writer import write_table_info
+        write_table_info(self._path, value.get("type", ""), value.get("subType", ""), value.get("readme", ""))
+        return True
+
     def copy(self, newtablename: str, deep: bool = False, valuecopy: bool = False, **other) -> "table":
         """A copy of this table at ``newtablename``, opened (with its values, for a table without subtables; other
         copies go to casatools)."""
@@ -368,3 +442,34 @@ class NativeTools:
         if name.startswith("__"):
             raise AttributeError(name)
         return getattr(self._casatools, name)
+
+
+def with_native_tables(function):
+    """``function`` of another package, with the ``import casatools`` inside it answered by :class:`NativeTools` when
+    the native table engine is selected (difmapy's readers and writers import casatools where they use it).
+
+    The function runs with builtins of its own, so nothing other code sees changes: not ``sys.modules``, not the
+    package's module.
+    """
+    import builtins
+    import functools
+    import types
+
+    from ..solvers.msio import table_engine
+    tools = NativeTools()
+
+    def importer(name, *args, **kwargs):
+        return tools if name == "casatools" else builtins.__import__(name, *args, **kwargs)
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        if table_engine() != "native":
+            return function(*args, **kwargs)
+        scope = dict(function.__globals__, __builtins__=dict(vars(builtins), __import__=importer))
+        native = types.FunctionType(function.__code__, scope, function.__name__, function.__defaults__,
+                                    function.__closure__)
+        native.__kwdefaults__ = function.__kwdefaults__
+        return native(*args, **kwargs)
+
+    wrapper.native_tables = True
+    return wrapper

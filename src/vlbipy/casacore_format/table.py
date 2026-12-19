@@ -8,9 +8,9 @@ concatenation of its parts.
 
 Writes are in place: cells that already exist can be overwritten (tiled columns through a memory map,
 fixed-size StandardStMan cells); :meth:`Table.add_column_like` adds a tiled column with the layout of
-another (CORRECTED_DATA like DATA) and :meth:`Table.remove_columns` takes such columns away. Anything else raises :class:`UnsupportedTable`, and the caller falls back to
-casacore. The table is not locked: the pipeline never has casacore and this module write the same table at the
-same time.
+another (CORRECTED_DATA like DATA) and :meth:`Table.remove_columns` takes such columns away. Anything else raises
+:class:`UnsupportedTable`, and the caller falls back to casacore. The table is not locked: the pipeline never has
+casacore and this module write the same table at the same time.
 """
 from __future__ import annotations
 
@@ -153,6 +153,24 @@ class Table:
             return self._concat_read(lambda part, s, n: part.getcol(name, s, n), start, nrow)
         column = self.dat.column(name)
         return self._manager(column.seqnr).read(column, start, nrow)
+
+    def getrows(self, name: str, rows) -> np.ndarray:
+        """The cells of an array or number column at the sorted row numbers ``rows``.
+
+        Rows near each other (those of one subband, between the others') are read together and picked; larger gaps
+        are skipped.
+        """
+        rows = np.asarray(rows, dtype=np.int64)
+        if not rows.size:
+            return np.asarray(self.getcol(name, 0, 0))
+        pieces = []
+        for run in np.split(rows, np.flatnonzero(np.diff(rows) > 64) + 1):
+            for block in np.split(run, np.searchsorted(run, np.arange(run[0] + 50_000, run[-1] + 1, 50_000))):
+                if block.size:
+                    first = int(block[0])
+                    cells = np.asarray(self.getcol(name, first, int(block[-1]) - first + 1))
+                    pieces.append(cells if len(cells) == block.size else cells[block - first])
+        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
 
     def getcolview(self, name: str, start: int = 0, nrow: int = -1):
         """Like :meth:`getcol` but, for tiled columns, a read-only view of the memory map where possible."""
@@ -325,6 +343,21 @@ class Table:
             for path in (self.path / f"table.f{seqnr}", self.path / f"table.f{seqnr}i",
                          *self.path.glob(f"table.f{seqnr}_TSM*")):
                 path.unlink(missing_ok=True)
+
+    def put_keywords(self, keywords: dict, column: str = "") -> None:
+        """Set keywords of the table, or of ``column``; ``"Table: <path>"`` values become subtable references."""
+        if self.readonly or self.parts:
+            raise PermissionError(f"{self.path} was opened read-only or is a concatenated table")
+        target = self.dat.column(column) if column else self.dat
+        for key, value in keywords.items():
+            if isinstance(value, str) and value.startswith("Table: "):
+                sub = Path(value[len("Table: "):]).absolute()
+                value = TableRef(f"././{sub.name}" if sub.parent == self.path.absolute() else str(sub))
+            elif isinstance(value, np.ndarray) and value.dtype.kind in "US" or isinstance(value, (list, tuple)):
+                value = [str(item) for item in value] if np.asarray(value).dtype.kind in "US" else np.asarray(value)
+            target.keywords[key] = value
+        target.keyword_fields = None                                     # described again from the values
+        write_table_dat(self.path, self.dat)
 
     def flush(self) -> None:
         """Write pending changes (memory maps, rewritten StandardStMan files)."""

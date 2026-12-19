@@ -1,7 +1,6 @@
 """The autocorrelation level correction and the Tsys levelling across subbands (``vlbipy.solvers.autolevel``)."""
 from __future__ import annotations
 
-from pathlib import Path
 
 import numpy as np
 import pytest

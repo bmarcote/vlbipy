@@ -424,3 +424,8 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   addrows / removerows / copyrows / putcol of strings); tiled columns are removed by `Table.remove_columns`.
 - Writes the native engine cannot do (IncrementalStMan FLAG_ROW of a CASA-written MS) switch that table to casacore
   (`msio._WritableNativeTable`). `LazyModule` logs "... loaded" when a step does need CASA.
+- difmapy does `import casatools` inside `load_ms` and `save_caltable`. `backends/difmap.py` wraps those two with
+  `compat.with_native_tables`, so they get the native table tool under the native engine. `obs.save_flags()` and
+  `obs.save()` (notebooks) are not wrapped and still need casatools.
+- Reading scattered rows: `Table.getrows` (reads across small gaps; run by run was 30 times slower on a split whose
+  subbands are interleaved).

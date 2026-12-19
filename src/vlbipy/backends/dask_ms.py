@@ -118,13 +118,8 @@ def _zero_pad_cells(cells: list, dtype) -> np.ndarray:
 def _read_rows(path: str, column: str, rows: np.ndarray) -> np.ndarray:
     """The cells of ``column`` at the (sorted) row indices ``rows`` of a table, row-major and in the on-disk type."""
     from ..casacore_format.table import Table
-    first, last = int(rows[0]), int(rows[-1]) + 1
     with Table(path) as table:
-        if last - first <= 4 * rows.size:                    # consecutive or nearly: one read
-            values = np.asarray(table.getcol(column, first, last - first))
-            return values if last - first == rows.size else values[rows - first]
-        spans = np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
-        return np.concatenate([np.asarray(table.getcol(column, int(span[0]), span.size)) for span in spans])
+        return table.getrows(column, rows)
 
 
 def _table_to_dataset(path: str, rows: Optional[np.ndarray] = None, chunk_rows: int = _DEFAULT_CHUNK_ROWS,

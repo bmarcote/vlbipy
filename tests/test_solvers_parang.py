@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from astropy import units as u
-from astropy.coordinates import EarthLocation
 from astropy.time import Time
 
 from vlbipy.solvers import parang

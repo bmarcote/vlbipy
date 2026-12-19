@@ -87,7 +87,21 @@ def _load_difmapy():
         where = ", ".join(str(p) for p in getattr(difmapy, "__path__", [])) or "an unknown location"
         raise BackendError(f"difmapy is not installed: 'import difmapy' found only the directory {where}, not the "
                            "package. Install it (pip install vlbipy[difmap], or 'pip install -e' on its checkout)")
+    _read_and_write_natively()
     return difmapy
+
+
+def _read_and_write_natively() -> None:
+    """Make difmapy load measurement sets and write gain tables through vlbipy's native table tool, under the native
+    table engine: the two functions vlbipy uses import casatools for its ``table`` only."""
+    import importlib
+
+    from ..casacore_format.compat import with_native_tables
+    for module_name, name in (("difmapy.io.ms", "load_ms"), ("difmapy.io.caltable", "save_caltable")):
+        module = importlib.import_module(module_name)
+        function = getattr(module, name)
+        if not hasattr(function, "native_tables"):
+            setattr(module, name, with_native_tables(function))
 
 
 def selfcal_ladder(scan_seconds: list[float], base: tuple = DEFAULT_SOLINTS) -> list[str]:

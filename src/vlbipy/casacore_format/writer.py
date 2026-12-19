@@ -82,6 +82,34 @@ def _prepare(column: ColumnDesc, values, nrow: int):
     return values
 
 
+def columns_from_desc(desc: dict) -> list:
+    """casacore dict column descriptions -> :class:`~.tabledat.ColumnDesc` list (same order)."""
+    columns = []
+    for name, item in desc.items():
+        is_array = "ndim" in item
+        shape = item.get("shape")
+        columns.append(ColumnDesc(name=name, dtype=VALUE_TYPES[item["valueType"]], is_array=is_array,
+                                  comment=item.get("comment", ""), option=int(item.get("option", 0)),
+                                  ndim=int(item.get("ndim", 0)),
+                                  shape=tuple(int(n) for n in shape) if shape is not None else None,
+                                  maxlen=int(item.get("maxlen", 0)),
+                                  keywords=_keyword_values(item.get("keywords", {}))))
+    return columns
+
+
+def _keyword_values(keywords: dict) -> dict:
+    """Keyword values in the types the native writer stores (numpy string arrays -> lists of str)."""
+    out = {}
+    for key, value in keywords.items():
+        if isinstance(value, dict):
+            out[key] = _keyword_values(value)
+        elif isinstance(value, np.ndarray) and value.dtype.kind in "US":
+            out[key] = [str(v) for v in value]
+        else:
+            out[key] = value
+    return out
+
+
 def write_table_info(path, table_type: str = "", sub_type: str = "", readme: str = "") -> None:
     """``table.info``: ``Type = ...`` and ``SubType = ...`` lines, an empty line, then the readme."""
     (Path(path) / "table.info").write_text(f"Type = {table_type}\nSubType = {sub_type}\n\n{readme}")
