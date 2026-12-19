@@ -177,8 +177,11 @@ fringefit(vis=msfile, caltable=f'caltables/{exp}.mbd', field=','.join(calibrator
 - **Smoothing:** don't use `smoothcal` on fringe-fit tables (it targets G/T tables, its rate smoothing is experimental
   and it unflags solutions). Smooth delays and rates yourself (per antenna, spw, pol **and field**, flagged solutions
   excluded, phases never smoothed) or with vlbipy, writing a new table.
-- Resolved phase calibrator (long baselines undetected): solve the short-baseline antennas in a separate `fringefit`
-  with one of them as `refant` and `antenna='A,B,C&'`, and flag the inter-sub-array baselines in the split data.
+- Resolved phase calibrator (long baselines undetected): first try a relay - a separate `fringefit` of the undetected
+  antenna with a solved, sensitive neighbour as `refant` and `antenna='X,R&'`, then add R's own solution to X's
+  (phase, delay, rate, dispersive; phase moved by R's rate for a time offset) in the main table (CASA does not chain
+  this: edit `FPARAM` with casatools). Otherwise solve the short-baseline antennas in a separate `fringefit` with one
+  of them as `refant` and `antenna='A,B,C&'`, and flag the inter-sub-array baselines in the split data.
 ```python
 for y in ('delay', 'rate', 'phase'):
     plotms(vis=f'caltables/{exp}.mbd', xaxis='time', yaxis=y, coloraxis='corr', iteraxis='antenna',

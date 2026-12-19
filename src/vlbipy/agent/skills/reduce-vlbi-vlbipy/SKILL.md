@@ -76,6 +76,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | `[import] replace_tsys` | use the ANTAB Tsys/GC even when the data carry some (dask-ms: loaded into the measurement set in place, the FITS-IDI files are not touched; CASA backend: written into the FITS-IDI) |
 | `[calibration] ionos`, `ionos_max_ghz` | dispersive delay in the fringe fit below 8 GHz (`--no-ionos` disables) |
 | `[calibration.mbd] minsnr`, `subarray_km` | fringe-fit threshold; sub-array re-solve for antennas a resolved calibrator leaves unsolved |
+| `[calibration.mbd]`, `[calibration.sbd]` `relay_km`, `relay_candidates` | an antenna left unsolved is solved against the nearest solved antennas within `relay_km` (up to `relay_candidates`), its solution composed onto the main reference (`vlbipy.relays.json` next to the table); 0 disables |
 | `[calibration.mbd_smooth] window` | delay/rate smoothing window per field (0 = apply unsmoothed) |
 | `[calibration.scalar_bandpass] level_hands` | level both hands together (corrects RCP/LCP ratios) |
 | `[calibration.emerlin] enabled`, `hold_reference` | e-MERLIN flux scale on 3C286 (amplitudes only; skipped with fewer than 3 e-MERLIN antennas with data on it); Jb is solved with the outstations unless `hold_reference` |

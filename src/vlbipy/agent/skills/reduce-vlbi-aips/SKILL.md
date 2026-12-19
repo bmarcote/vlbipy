@@ -270,9 +270,11 @@ sour 'TARGET', 'CHECK' ''
 interp 'ambg'                  (rate-aware phase connection)
 wait; go clcal
 ```
-`vlbafrgp` runs FRING + CLCAL for phase referencing in one go. Resolved phase calibrator (long baselines undetected): a
-separate FRING with `anten` = the short-baseline antennas and one of them as `refant`, and flag the inter-sub-array
-baselines in the split data.
+`vlbafrgp` runs FRING + CLCAL for phase referencing in one go. Resolved phase calibrator (long baselines undetected):
+first a FRING of the undetected antenna with a solved sensitive neighbour as `refant` (`anten` = the two), its
+solutions added to the neighbour's on the main reference (TACOP/SNCOR, or edit the SN table); otherwise a separate
+FRING with `anten` = the short-baseline antennas and one of them as `refant`, and flag the inter-sub-array baselines
+in the split data.
 
 ### 2.9 Bandpass **[S11]**
 After the instrumental delays and the global fringe fit (phases coherent):

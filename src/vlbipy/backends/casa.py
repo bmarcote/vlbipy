@@ -71,10 +71,25 @@ NATIVE_FRINGEFIT_KEYS = ("prior_scans", "prior_delay_window_ns", "prior_rate_win
 #: flagging those too left the bandpass and the second SBD with no data).
 RELIABLE_FRINGE_SNR = 20.0
 
+#: A relayed solution replaces an antenna's direct one where the relay fringe is at least this many times stronger.
+#: An antenna solved only marginally from the main reference on a calibrator the long baselines resolve has noise
+#: peaks for solutions, coherent enough to pass the delay-step test: in ES123A's model pass the fit against the
+#: source model "solved" HH from EF on 15 of 27 J1832-2039 scans at SNR >= 3 (delays to -27 ns, steps 3.2 ns), was
+#: adopted, and decorrelated the HH-ME baseline it was never tested on (vector/scalar 0.98 -> 0.08), while ME saw HH
+#: at SNR ~10,000 with 0.0 ns steps. A real direct detection is not this far below the relay.
+RELAY_REPLACE_SNR_RATIO = 5.0
+
 #: Lower-case fragments of the fringe-fit errors (native solver and CASA task) that mean the selection held no
 #: usable data: the solve is then retried on another scan instead of failing the step.
 EMPTY_SELECTION_PATTERNS = ("no solution interval had data", "no data for field", "selects zero rows",
                             "nullselection", "no unflagged data", "no data selected")
+
+
+def _no_data(exc: Exception) -> bool:
+    """A fringe-fit failure that only means the selection held no unflagged data (no table, or an empty
+    selection): a relay can find nothing there, which is not an error worth reporting as one."""
+    text = str(exc).lower()
+    return "produced no table" in text or any(pattern in text for pattern in EMPTY_SELECTION_PATTERNS)
 
 #: Parallel-hand polarization pairs, by correlation basis.
 _PARALLEL_HANDS = {Stokes.RR: "RR", Stokes.LL: "LL", Stokes.XX: "XX", Stokes.YY: "YY"}
@@ -3138,6 +3153,7 @@ class CasaCalibrationOps(CalibrationOps):
                             minsnr: float = 20.0, metadata: Optional[ObsMetadata] = None,
                             suffix: str = "sbd", stages: Optional[list] = None,
                             max_window_sec: float = 120.0, callib: bool = False,
+                            relay_km: float = 3000.0, relay_candidates: int = 3,
                             **kwargs) -> CalTable:
         """Single-band (instrumental) delay calibration: one time-constant solution per antenna.
 
@@ -3178,6 +3194,12 @@ class CasaCalibrationOps(CalibrationOps):
         callib : bool
             Use a CASA cal-library file for the on-the-fly priors instead of
             explicit parallel lists.
+        relay_km, relay_candidates
+            An antenna that observed the (first) solve scan but has no solution
+            in the end is solved on that scan against a nearby antenna that has
+            one (the ``relay_candidates`` nearest within ``relay_km``), and
+            re-based onto the main reference through it like a later stage
+            (:meth:`_relay_sbd`). 0 disables it.
 
         Returns
         -------
@@ -3200,8 +3222,85 @@ class CasaCalibrationOps(CalibrationOps):
         else:
             self._staged_sbd(project_code, meta, stages, base, table_path, gaintable,
                              max_window_sec, suffix, callib=callib)
+        first_scan = int(stages[0]["scan"]) if stages else (int(scans[0]) if scans and len(scans) == 1 else None)
+        if relay_km and relay_candidates and first_scan is not None:
+            self._relay_sbd(project_code, meta, base, table_path, gaintable, first_scan, max_window_sec, suffix,
+                            max_km=float(relay_km), candidates=int(relay_candidates), callib=callib,
+                            selected=list(stages[0]["antennas"]) if stages and stages[0].get("antennas") else None)
         return CalTable(cal_type=suffix, path=str(table_path), field=field, interp="nearest",
                         snr=self._median_table_snr(table_path))
+
+    def _relay_sbd(self, project_code: str, meta: ObsMetadata, base: dict, table_path: Path,
+                   gaintable: Optional[list], scan_number: int, max_window_sec: float, suffix: str, *,
+                   max_km: float, candidates: int, callib: bool = False,
+                   selected: Optional[list[str]] = None) -> list[str]:
+        """Solve the instrumental delay of antennas left without one through a nearby solved antenna.
+
+        The antennas that observed ``scan_number`` (the SBD scan, or the first stage's) but hold no unflagged
+        solution in ``table_path`` are fringe-fitted on that scan against each of the ``candidates`` nearest
+        antennas within ``max_km`` that have one, on the baselines among them only; the first relay that solves
+        an antenna in some subband is re-based onto the main reference with :meth:`_rebase_and_append` (the relay's
+        own solution is added, exactly as for a later stage of a staged SBD). ``selected``: the antennas the stage
+        solved for (the instrumental selection); the others have no usable data on the scan and are not tried
+        (RSM07: three e-MERLIN stations outside the selection took six solves that could only find no data).
+        Returns the antennas solved so.
+        """
+        from ..relays import relay_candidates
+        if not table_path.is_dir():
+            return []
+        scan = next((s for s in meta.scans if s.scan_number == int(scan_number)), None)
+        if scan is None:
+            return []
+        solved = self._solved_scans(table_path)
+        have = {name for name, scans in solved.items() if scans}
+        missing = sorted(a for a in scan.antennas if a not in have and (selected is None or a in selected))
+        if not missing or not have:
+            return []
+        antennas = meta.antennas.values() if isinstance(meta.antennas, dict) else meta.antennas
+        positions = {a.name: a.position for a in antennas}
+        field = self._field_of_scan(meta, scan_number) or base.get("field", "")
+        done: list[str] = []
+        for name in missing:
+            options = relay_candidates(name, set(), positions, {a: solved[a] for a in have if a in scan.antennas},
+                                       set(missing), max_km=max_km, keep_fraction=0.0, limit=candidates)
+            if not options:
+                logger.info("initial_calibration[{}]: {} has no solution and no solved antenna within {:g} km to "
+                            "relay it", suffix, name, max_km)
+                continue
+            for distance, relay in options:
+                target = table_path.with_name(f"{table_path.name}.relay_{name}")
+                params = dict(base, field=field, caltable=str(target), scan=str(scan_number), refant=relay,
+                              antenna=f"{name},{relay}&",
+                              timerange=self._stage_window(project_code, meta, scan_number, relay, [name],
+                                                           max_window_sec))
+                try:
+                    self._fringefit(project_code, params, gaintable, field=field, callib=callib)
+                    real, _ = self._referenced_solutions(target)
+                    if not real.get(name):
+                        logger.info("initial_calibration[{}]: {} not detected against {} ({:.0f} km) on scan {} "
+                                    "either", suffix, name, relay, distance, scan_number)
+                        continue
+                    added = self._rebase_and_append(table_path, target, meta, relay, [name])
+                except BackendError as exc:
+                    if _no_data(exc):
+                        logger.info("initial_calibration[{}]: {} has no unflagged data on scan {}: nothing to relay",
+                                    suffix, name, scan_number)
+                        break
+                    logger.info("initial_calibration[{}]: relay solve of {} through {} failed ({})", suffix, name,
+                                relay, exc)
+                    continue
+                finally:
+                    shutil.rmtree(target, ignore_errors=True)
+                if added:
+                    done.append(name)
+                    logger.info("initial_calibration[{}]: {} had no solution on scan {}; detected against {} "
+                                "({:.0f} km away): {} solution row(s) re-based through it onto the main reference",
+                                suffix, name, scan_number, relay, distance, added)
+                    warnings.warn(f"{project_code}: {name} has no instrumental delay against the reference on scan "
+                                  f"{scan_number}; solved through {relay} ({distance:.0f} km away)",
+                                  key=(project_code, "sbd-relay", suffix, name))
+                    break
+        return done
 
     def _field_of_scan(self, meta: ObsMetadata, scan_number: int) -> str:
         """Return the source observed in a scan ("" when the metadata does not list it)."""
@@ -3569,7 +3668,8 @@ class CasaCalibrationOps(CalibrationOps):
                   dispersive: bool = False, channel_fraction: float = 0.8,
                   retry_minsnr: float = 3.0, retry_below: float = 0.5, max_delay_step: float = 0.0,
                   prior_scans: int = 3, prior_delay_window_ns: float = 2.0, prior_rate_window: float = 1e-12,
-                  subarray_km: float = 300.0, metadata: Optional[ObsMetadata] = None, callib: bool = False,
+                  subarray_km: float = 300.0, relay_km: float = 3000.0, relay_candidates: int = 3,
+                  metadata: Optional[ObsMetadata] = None, callib: bool = False,
                   **kwargs) -> CalTable:
         """Global (multi-band delay) fringe fit on the calibrators.
 
@@ -3636,6 +3736,15 @@ class CasaCalibrationOps(CalibrationOps):
             calibrator resolved out on every longer baseline (scatter-broadened
             near the Galactic plane) still calibrates their mutual baselines
             (:mod:`vlbipy.subarrays`). 0 disables it.
+        relay_km, relay_candidates
+            An antenna still without solutions on a calibrator after the retry
+            is fringe-fitted against a nearby antenna that *is* solved there
+            (within ``relay_km``; the ``relay_candidates`` nearest are tried and
+            the one that solves it on most scans is kept), on their mutual
+            baselines; if detected on enough scans with consistent delays, the
+            relay's own solution is added to its solutions, which puts it on the
+            main reference (:mod:`vlbipy.relays`). Tried before the sub-arrays.
+            0 disables it.
         callib : bool
             Use a CASA cal-library file for the on-the-fly priors instead of
             explicit parallel lists.
@@ -3672,14 +3781,17 @@ class CasaCalibrationOps(CalibrationOps):
                     "(prior: {})", suffix, field, spw, solint, combine, minsnr, dispersive,
                     ", ".join(t.cal_type for t in gaintable or []) or "none")
         self._fringefit(project_code, params, gaintable, field=field, callib=callib)
+        from ..relays import write_relays
         from ..subarrays import write_subarrays
         write_subarrays(table_path, {})
+        write_relays(table_path, {})
         if retry_minsnr and float(retry_minsnr) < float(minsnr):
             bandwidth = float(getattr(meta.freq_setup, "total_bandwidth", 0.0) or 0.0)
             step = float(max_delay_step) or (1e9 / bandwidth if bandwidth > 0 else 0.0)
             self._retry_weak_antennas(project_code, params, gaintable, meta, field=field, callib=callib,
                                       minsnr=float(retry_minsnr), keep_fraction=float(retry_below),
-                                      max_delay_step=step, subarray_km=float(subarray_km or 0.0))
+                                      max_delay_step=step, subarray_km=float(subarray_km or 0.0),
+                                      relay_km=float(relay_km or 0.0), relay_candidates=int(relay_candidates or 0))
         spwmap = self._combined_spwmap(table_path, meta) if "spw" in combine else []
         return CalTable(cal_type=suffix, path=str(table_path), field=field, interp="linear",
                         spwmap=spwmap, snr=self._median_table_snr(table_path))
@@ -3687,7 +3799,8 @@ class CasaCalibrationOps(CalibrationOps):
     def _retry_weak_antennas(self, project_code: str, params: dict, gaintable: Optional[list],
                              meta: ObsMetadata, *, field: str, callib: bool, minsnr: float,
                              keep_fraction: float, max_delay_step: float = 0.0,
-                             subarray_km: float = 0.0) -> list[str]:
+                             subarray_km: float = 0.0, relay_km: float = 0.0,
+                             relay_candidates: int = 3) -> list[str]:
         """Re-solve antennas that lost most of their fringe solutions on a calibrator at a lower SNR threshold.
 
         A weak antenna on a weak phase calibrator has the data of every scan it
@@ -3707,6 +3820,12 @@ class CasaCalibrationOps(CalibrationOps):
         transfer random phases to the target), so ``applycal`` flags the data
         they would calibrate rather than calibrating them with noise.
 
+        An antenna solved on enough scans whose delays jump by more than
+        ``max_delay_step`` is treated like one solved on few: noise peaks over
+        the SNR limit in either hand had added up to 14 of 27 scans for an
+        antenna not detected at all (13 the run before), which hid it from the
+        re-solve and the relay.
+
         Every (antenna, calibrator source) pair is judged on its own, and only
         that source's solutions change. An antenna can be detected at SNR 300
         on the fringe finder and not at all on a phase calibrator that is
@@ -3717,7 +3836,13 @@ class CasaCalibrationOps(CalibrationOps):
         antennas. Fewer than three solutions on a source cannot show a delay
         step, which is no evidence of noise: they are kept.
 
-        The antennas still unsolved on a source are then grouped by distance
+        An antenna still unsolved on a source, or solved there only by the
+        lower-SNR re-solve, is then fringe-fitted against a nearby antenna the
+        main solve did detect (``relay_km``, :meth:`_solve_relays`); detected,
+        it takes that relay's solutions added to its own where it has none and
+        in place of direct ones the relay fringe beats
+        :data:`RELAY_REPLACE_SNR_RATIO` times, and stays on the main reference. The antennas still unsolved
+        after that are grouped by distance
         (``subarray_km``) and each group is fringe-fitted on its own baselines
         with a reference antenna among them (:meth:`_solve_subarrays`); the
         members it detects take those solutions, and the groups are recorded in
@@ -3738,13 +3863,30 @@ class CasaCalibrationOps(CalibrationOps):
         solved = self._solved_scans(table_path)
         weak = {pair: scans for pair, scans in observed.items()
                 if len(solved.get(pair[0], set()) & scans) < keep_fraction * len(scans)}
+        # Noise peaks pass the SNR limit on a few scans in each hand: their union can reach keep_fraction of the scans,
+        # and one scan more or less then decided whether the antenna was recovered. Delays that jump are noise as well.
+        jumping = {}
+        for source in sorted({source for _, source in observed}) if max_delay_step else ():
+            scans = set().union(*(got for (_, src), got in observed.items() if src == source))
+            series = self._delay_series(table_path, scans=scans)
+            for name in sorted({key[0] for key in series}):
+                step = self._median_delay_step({key: values for key, values in series.items() if key[0] == name})
+                if (name, source) in observed and (name, source) not in weak and np.isfinite(step) \
+                        and step > max_delay_step:
+                    jumping[name, source] = observed[name, source]
+                    logger.info("fringefit: on {}, {} is solved at SNR >= {:g} on {} of {} scans, but its delays jump "
+                                "by {:.0f} ns between them (a detection: < {:.2f} ns): treated as not detected", source,
+                                name, params["minsnr"], len(solved[name] & observed[name, source]),
+                                len(observed[name, source]), step, max_delay_step)
+        few = dict(weak)
+        weak.update(jumping)
         if not weak:
             return []
         weak_sources = sorted({source for _, source in weak})
-        for source in weak_sources:
+        for source in sorted({source for _, source in few}):
             logger.info("fringefit: on {}, solved at SNR >= {:g} on few of the scans observed: {}", source,
                         params["minsnr"], ", ".join(f"{name} {len(solved.get(name, set()) & scans)}/{len(scans)}"
-                                                    for (name, src), scans in sorted(weak.items()) if src == source))
+                                                    for (name, src), scans in sorted(few.items()) if src == source))
         unsolved = {name: scans - solved.get(name, set()) for (name, _), scans in weak.items()}
         # Where the first solve had no data for an antenna at all (SNR 0: nothing on its baselines to the
         # reference) a lower threshold finds nothing either: only scans it found a peak on are solved again.
@@ -3822,14 +3964,25 @@ class CasaCalibrationOps(CalibrationOps):
                     logger.info("fringefit: {} solution(s) of {} kept at SNR >= {:g} (real detections, e.g. on the "
                                 "fringe finders)", kept, ", ".join(sorted(lost)), RELIABLE_FRINGE_SNR)
             recovered: set[tuple[str, str]] = set()
+            if relay_km > 0 and relay_candidates > 0:
+                # The pairs just adopted from the lower-SNR re-solve go too: their solutions are the marginal
+                # ones a much stronger relay replaces (RELAY_REPLACE_SNR_RATIO).
+                pending: dict[str, set[str]] = {}
+                for name, source in weak:
+                    pending.setdefault(source, set()).add(name)
+                recovered |= self._solve_relays(project_code, params, gaintable, meta, pending, observed,
+                                                callib=callib, keep_fraction=keep_fraction,
+                                                max_delay_step=max_delay_step, max_km=relay_km,
+                                                candidates=relay_candidates, peaks=peaks,
+                                                replace_ratio=RELAY_REPLACE_SNR_RATIO)
             if subarray_km > 0:
                 unsolved = {}
                 for name, source in weak:
-                    if (name, source) not in adopted_pairs:
+                    if (name, source) not in adopted_pairs and (name, source) not in recovered:
                         unsolved.setdefault(source, set()).add(name)
-                recovered = self._solve_subarrays(project_code, params, gaintable, meta, unsolved, observed,
-                                                  callib=callib, keep_fraction=keep_fraction,
-                                                  max_delay_step=max_delay_step, max_km=subarray_km)
+                recovered |= self._solve_subarrays(project_code, params, gaintable, meta, unsolved, observed,
+                                                   callib=callib, keep_fraction=keep_fraction,
+                                                   max_delay_step=max_delay_step, max_km=subarray_km)
             lost_on = {source: [text for name, text in items if (name, source) not in recovered]
                        for source, items in lost_on.items()}
             kept_on = {source: [item for item in items if (item[0], source) not in recovered]
@@ -3948,6 +4101,199 @@ class CasaCalibrationOps(CalibrationOps):
                 recorded[source] = groups
         write_subarrays(table_path, recorded)
         return recovered
+
+    def _solve_relays(self, project_code: str, params: dict, gaintable: Optional[list], meta: ObsMetadata,
+                      unsolved: dict[str, set[str]], observed: dict[tuple[str, str], set[int]], *,
+                      callib: bool, keep_fraction: float, max_delay_step: float, max_km: float,
+                      candidates: int = 3, peaks: Optional[dict[str, set[int]]] = None,
+                      replace_ratio: float = 0.0) -> set[tuple[str, str]]:
+        """Fringe-fit each antenna the main reference does not detect (or barely does) against a nearby antenna it does.
+
+        A calibrator resolved on the longest baselines gives no fringe from a distant reference to some station,
+        while a sensitive station near it still detects the source (ES123A, J1832-2039 at 18 cm: HH not seen from
+        EF, strongly from ME ~815 km away). For every unsolved ``(antenna, source)`` the antennas solved on that
+        source on at least ``keep_fraction`` of the antenna's scans and within ``max_km`` are relay candidates
+        (:func:`vlbipy.relays.relay_candidates`, the ``candidates`` nearest). Each candidate is fringe-fitted as the
+        only reference on the baselines among it and the antennas that ask for it (``antenna='X,...,R&'``), on that
+        source's scans; an antenna counts as detected through it as in the retry - solved on ``keep_fraction`` of
+        the scans it observed, delays consistent within ``max_delay_step``. Of the relays that detect it the one
+        solving most scans (then the higher median SNR) is kept, and the relay's own main solution is added to its
+        solutions (:func:`vlbipy.relays.compose`): they then fill its flagged rows on the main reference, and replace
+        its direct solutions where the relay fringe is ``replace_ratio`` times stronger (0: never). Antennas
+        without any data on the source (no fringe peak at all in the main solve, ``peaks``) are not tried.
+
+        Returns
+        -------
+        set of tuple
+            ``(antenna, source)`` of every antenna now solved through a relay on that source.
+        """
+        from ..relays import compose, read_relays, relay_candidates, write_relays
+        table_path = Path(params["caltable"])
+        names = self._table_antenna_names(table_path)
+        antennas = meta.antennas.values() if isinstance(meta.antennas, dict) else meta.antennas
+        positions = {a.name: a.position for a in antennas}
+        chain = [name for name in str(params.get("refant", "")).split(",") if name]
+        main_ref = chain[0] if chain else "the reference antenna"
+        solved = self._solved_scans(table_path)
+        recorded = read_relays(table_path)
+        recovered: set[tuple[str, str]] = set()
+        for source in sorted(unsolved):
+            excluded = set(unsolved[source])
+            wanted: dict[str, list[tuple[float, str]]] = {}
+            for name in sorted(unsolved[source]):
+                own = observed.get((name, source), set())
+                if not own or (peaks is not None and not own & peaks.get(name, set())):
+                    continue
+                found = relay_candidates(name, own, positions, solved, excluded, max_km=max_km,
+                                         keep_fraction=keep_fraction, limit=candidates)
+                if found:
+                    wanted[name] = found
+                else:
+                    logger.info("fringefit: no relay for {} on {}: no antenna solved there within {:g} km", name,
+                                source, max_km)
+            if not wanted:
+                continue
+            by_relay: dict[str, list[str]] = {}
+            for name, found in wanted.items():
+                for _, relay in found:
+                    by_relay.setdefault(relay, []).append(name)
+            results: dict[str, list[tuple]] = {}
+            paths: dict[str, Path] = {}
+            try:
+                for relay, members in sorted(by_relay.items()):
+                    path = table_path.with_name(f"{table_path.name}.relay_{relay}")
+                    scans = set().union(*(observed.get((name, source), set()) for name in members))
+                    scans &= solved.get(relay, set())
+                    if not scans:
+                        continue
+                    sub = dict(params, caltable=str(path), field=source, refant=relay,
+                               antenna=",".join(sorted(members) + [relay]) + "&",
+                               scan=",".join(map(str, sorted(scans))))
+                    sub.pop("timerange", None)
+                    try:
+                        self._fringefit(project_code, sub, gaintable, field=source, callib=callib)
+                    except BackendError as exc:
+                        if _no_data(exc):
+                            logger.info("fringefit: no unflagged data of {} on {} on the scans {} solved: nothing to "
+                                        "relay through it", ",".join(sorted(members)), source, relay)
+                        else:
+                            logger.info("fringefit: relay solve of {} through {} on {} failed ({})",
+                                        ",".join(sorted(members)), relay, source, exc)
+                        continue
+                    paths[relay] = path
+                    real, _ = self._referenced_solutions(path)
+                    series = self._delay_series(path)
+                    snrs = self._antenna_median_snr(path)
+                    for name in members:
+                        own = observed.get((name, source), set())
+                        got = real.get(name, set()) & own & solved.get(relay, set())
+                        step = self._median_delay_step({k: v for k, v in series.items() if k[0] == name})
+                        coherent = not max_delay_step or step <= max_delay_step
+                        distance = next(d for d, r in wanted[name] if r == relay)
+                        logger.info("fringefit: {} on {} against {} ({:.0f} km): solved on {} of {} scan(s), median "
+                                    "SNR {:.1f}, delay steps {:.2f} ns{}", name, source, relay, distance, len(got),
+                                    len(own), snrs.get(name, 0.0), step,
+                                    "" if coherent else f" (> {max_delay_step:.2f} ns: noise)")
+                        if got and len(got) >= keep_fraction * len(own) and coherent:
+                            results.setdefault(name, []).append((len(got), snrs.get(name, 0.0), relay, got, distance))
+                for name, options in sorted(results.items()):
+                    count, snr, relay, got, distance = max(options, key=lambda item: (item[0], item[1]))
+                    main_cols = self._read_fringe_columns(table_path)
+                    relay_cols = self._read_fringe_columns(paths[relay])
+                    updated, filled, replaced = compose(main_cols, relay_cols, names.index(name), names.index(relay),
+                                                        got, self._table_reference_frequencies(table_path),
+                                                        replace_ratio=replace_ratio)
+                    if not filled and not replaced:
+                        continue
+                    self._write_fringe_columns(table_path, updated)
+                    recovered.add((name, source))
+                    recorded.setdefault(source, {})[name] = relay
+                    logger.info("fringefit: {} is seen weakly or not at all on the baselines to {} on {}, but {} "
+                                "({:.0f} km away) detects it at median SNR {:.1f} on {} of {} scan(s): {} unsolved "
+                                "row(s) filled and {} weaker direct solution(s) replaced through {} on the main "
+                                "reference", name, main_ref, source, relay, distance, snr, count,
+                                len(observed.get((name, source), ())), filled, replaced, relay)
+                    warnings.warn(f"{project_code}: {name} sees {source} weakly or not at all on its baselines to "
+                                  f"{main_ref}, but {relay} ({distance:.0f} km away) detects it (median SNR {snr:.0f}, "
+                                  f"{count}/{len(observed.get((name, source), ()))} scans): {name} is solved through "
+                                  f"{relay}", key=(project_code, "fringe-relay", source, name))
+            finally:
+                for path in paths.values():
+                    if path.exists():
+                        shutil.rmtree(path)
+        write_relays(table_path, recorded)
+        return recovered
+
+    def _antenna_median_snr(self, table_path: Path) -> dict[str, float]:
+        """Per antenna name, the median SNR of its unflagged solutions against another antenna."""
+        names = self._table_antenna_names(table_path)
+        handle = self.backend.tools.table()
+        if not handle.open(str(table_path)):
+            return {}
+        try:
+            antenna1 = np.asarray(handle.getcol("ANTENNA1"))
+            antenna2 = np.asarray(handle.getcol("ANTENNA2"))
+            snr = np.asarray(handle.getcol("SNR"), dtype=float)
+            flags = np.asarray(handle.getcol("FLAG")).astype(bool)
+        finally:
+            handle.close()
+        out = {}
+        for index in np.unique(antenna1):
+            rows = (antenna1 == index) & (antenna1 != antenna2)
+            values = snr[..., rows][~flags[..., rows]]
+            if values.size and 0 <= int(index) < len(names):
+                out[names[int(index)]] = float(np.median(values))
+        return out
+
+    #: Columns of a Fringe Jones table that :func:`vlbipy.relays.compose` reads.
+    _FRINGE_COLUMNS = ("ANTENNA1", "ANTENNA2", "SCAN_NUMBER", "FIELD_ID", "SPECTRAL_WINDOW_ID", "TIME", "INTERVAL",
+                       "FPARAM", "PARAMERR", "SNR", "FLAG")
+
+    def _read_fringe_columns(self, table_path: Path) -> dict:
+        """The :attr:`_FRINGE_COLUMNS` of a fringe table as numpy arrays."""
+        handle = self.backend.tools.table()
+        if not handle.open(str(table_path)):
+            raise BackendError(f"could not open {table_path}")
+        try:
+            present = set(handle.colnames())
+            columns = {name: np.asarray(handle.getcol(name)) for name in self._FRINGE_COLUMNS if name in present}
+        finally:
+            handle.close()
+        nrow = len(columns["ANTENNA1"])
+        columns.setdefault("INTERVAL", np.zeros(nrow))
+        columns.setdefault("PARAMERR", np.zeros_like(columns["FPARAM"]))
+        columns.setdefault("SNR", np.zeros_like(columns["FPARAM"]))
+        return columns
+
+    def _write_fringe_columns(self, table_path: Path, columns: dict) -> None:
+        """Write back the solution columns :func:`vlbipy.relays.compose` changes."""
+        handle = self.backend.tools.table()
+        if not handle.open(str(table_path), nomodify=False):
+            raise BackendError(f"could not open {table_path} for writing")
+        try:
+            present = set(handle.colnames())
+            for name in ("FPARAM", "PARAMERR", "SNR", "FLAG", "ANTENNA2"):
+                if name in present and name in columns:
+                    handle.putcol(name, columns[name])
+            if hasattr(handle, "flush"):
+                handle.flush()
+        finally:
+            handle.close()
+
+    def _table_reference_frequencies(self, table_path: Path) -> dict[int, float]:
+        """Per subband id, the reference frequency of a fringe table's solutions [Hz] (its SPECTRAL_WINDOW channel)."""
+        handle = self.backend.tools.table()
+        if not handle.open(str(Path(table_path) / "SPECTRAL_WINDOW")):
+            return {}
+        try:
+            freqs = handle.getcol("CHAN_FREQ")
+        finally:
+            handle.close()
+        freqs = np.asarray(freqs, dtype=float)
+        if freqs.ndim == 1:
+            freqs = freqs[:, None]
+        # casatools returns (nchan, nspw)
+        return {spw: float(np.mean(freqs[:, spw])) for spw in range(freqs.shape[1])}
 
     def _referenced_solutions(self, table_path: Path) -> tuple[dict[str, set[int]], dict[str, set[str]]]:
         """Per antenna, the scans of its unflagged solutions against another antenna, and those reference antennas.

@@ -123,6 +123,23 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   it for the target. Measured on run19 splits after per-scan amplitude self-cal: compact finders and phase
   calibrators 0-2.5%, GG088 3C286 8.6%, GG087B J1925_FF 16%, J1925+211 41%.
 
+## Relayed fringe solutions (ES123A, 2026-12-18)
+
+- `[calibration.sbd|mbd].relay_km` / `relay_candidates` (`relays.py`, `CasaCalibrationOps._solve_relays`,
+  `_relay_sbd`): an antenna weak or unsolved on a source from the main reference is fringe-fitted against a solved
+  neighbour within `relay_km` (`antenna='X,R&'`, `refant=R`), and (X - ref) = (X - R) + (R - ref) goes into the main
+  table (`relays.compose`; `vlbipy.relays.json` next to the table records who went through whom).
+- ES123A (18 cm), J1832-2039: HH solved from EF on 3-13 of 27 scans (noise), through ME (812 km) on 27/27 at SNR
+  3000-10000 with 0.0-0.06 ns delay steps; HH kept 28 % of its J1832 data and 9 % on the target (0 % without).
+- The model pass broke it: the fit against the J1832 model "solved" HH from EF at SNR >= 3 on 15/27 scans (delays to
+  -27 ns, steps 3.2 ns < the 7.8-ns limit), so the retry adopted them and the relay was not tried. Applied, they took
+  HH-ME on J1832 from vector/scalar 0.98 (0.43 Jy, before the fringe tables) to 0.08; self-calibration then fitted
+  ME x1.06 against 1.7-1.8 on 3C454.3 and the J1832 image fell from peak/rms 568 to 217 (HH flagged at imaging: 219).
+  Every weak pair now goes to the relay, adopted ones too, and a relayed cell replaces a direct one where the relay
+  fringe is `RELAY_REPLACE_SNR_RATIO` (5) times stronger (`compose(replace_ratio=)`).
+- Diagnose a relay by applying the chain up to the fringe tables to the X-R baseline (`solvers.apply.apply_tables`
+  with the frozen tables of `.vlbipy_corrected/record.json`): it must stay coherent.
+
 ## Calibration lessons (EB104G, 2026-10-30)
 
 - The scalar bandpass levels the two hands together (`level_hands`): nothing downstream can correct an RCP/LCP
