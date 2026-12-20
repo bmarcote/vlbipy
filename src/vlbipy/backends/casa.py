@@ -678,7 +678,7 @@ class CasaDataOps(DataOps):
 
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False,
-                    mms: bool = True, **kwargs) -> None:
+                    mms: bool = True, prefer=(), keep=(), **kwargs) -> None:
         """Import FITS-IDI files via importfitsidi, then partition into a Multi-MS.
 
         The Multi-MS (``<code>.mms``, one sub-MS per scan/spw chunk) enables
@@ -700,7 +700,13 @@ class CasaDataOps(DataOps):
             Overwrite an existing MS/MMS instead of skipping.
         mms : bool
             Partition into a Multi-MS (default True; ``[import].mms``).
+        prefer, keep : iterable of str
+            The declared targets and calibrators. An experiment with several correlator passes (one per phase centre)
+            gets one measurement set per pass, named as its files (``<code>_2_1.mms``), and the pass of the first
+            target becomes the one of the project: the calibrators that the passes repeat are never twice in one set
+            (:func:`vlbipy.solvers.phase_centres.separate_passes`).
         """
+        from ..solvers.phase_centres import describe_sets, pass_names, remove_sets, save_record, separate_passes
         work_dir = self.work_dir
         target = work_dir / (f"{project_code}.mms" if mms else f"{project_code}.ms")
         plain_ms = work_dir / f"{project_code}.ms"
@@ -716,25 +722,54 @@ class CasaDataOps(DataOps):
         if not plain_ms.exists():
             if not files:
                 raise BackendError(f"{project_code}: no FITS-IDI files provided to import")
-            idi_size_gb = sum(Path(f).stat().st_size for f in files) / 1e9
-            needed = (4.0 if mms else 2.5) * idi_size_gb  # partition transiently doubles the MS
+            groups = separate_passes(files, prefer=prefer)
+            sizes = [sum(Path(f).stat().st_size for f in group) / 1e9 for group in groups]
+            # partition transiently doubles the MS it works on
+            needed = 2.0 * sum(sizes) + 2.0 * max(sizes) if mms else 2.5 * sum(sizes)
             if space_available_gb(work_dir) < needed:
                 raise BackendError(f"not enough disk space in {work_dir} to create the "
                                    f"{'MMS' if mms else 'MS'} (~{needed:.0f} GB needed)")
-            from ..solvers.phase_centres import pass_names
-            passes = sorted(set(pass_names(files)))
-            if len(passes) > 1:
-                warnings.anomaly(f"{project_code}: files of {len(passes)} correlator passes ({', '.join(passes)}): "
-                                 "importfitsidi concatenates them, so whatever they repeat (the calibrators, with "
-                                 "several phase centres) is in the data once per pass. Use the dask-ms backend, or "
-                                 "give the files of one pass in [import].files")
+            remove_sets(work_dir)
+            # The other passes first: the measurement set of the project says that the import is complete.
+            others = []
+            for group in groups[1:]:
+                own = work_dir / f"{pass_names(group)[0]}{target.suffix}"
+                for stale in (own, own.with_suffix(".ms")):
+                    if stale.exists():
+                        logger.warning("removing existing {}", stale)
+                        shutil.rmtree(stale)
+                self._write_set(own, group, scan_gap=scan_gap, mms=mms)
+                others.append(own)
+            self._write_set(target, groups[0], scan_gap=scan_gap, mms=mms)
+            if others:
+                record, alone = describe_sets(self._ms_summary(target), {own.name: self._ms_summary(own) for own in others})
+                save_record(work_dir, record)
+                logger.info("{}: {} correlator passes, one measurement set each: {} ({}), {}", project_code, len(groups),
+                            target.name, pass_names(groups[0])[0], ", ".join(own.name for own in others))
+                for name, centre in record.items():
+                    logger.info("phase centre {} ({:.1f} arcsec from {}) in {}", name, centre["separation_arcsec"],
+                                centre["reference"], centre["ms"])
+                if alone:
+                    warnings.anomaly(f"{project_code}: {', '.join(alone)}: imported, but not calibrated nor imaged (no "
+                                     f"source of {target.name} was observed at the same times, or the same sources in "
+                                     "another pulsar gate or correlation)")
+                lost = [name for name in keep if name in record]
+                if lost:
+                    warnings.anomaly(f"{project_code}: {', '.join(lost)} declared as calibrator(s), but in the "
+                                     "measurement set of another correlator pass: nothing is solved on them (the dask-ms "
+                                     "backend can keep them with the target)")
+        elif mms:
+            logger.info("found existing plain MS {}; partitioning it into a Multi-MS", plain_ms.name)
+            self._write_set(target, [], scan_gap=scan_gap, mms=mms)
+
+    def _write_set(self, target: Path, files: list[str], *, scan_gap: int, mms: bool) -> None:
+        """Import ``files`` (none: the plain MS is there already) into the (Multi-)MS ``target``."""
+        plain_ms = target.with_suffix(".ms")
+        if files:
             logger.info("importfitsidi: {} file(s) -> {}", len(files), plain_ms)
             self.backend.tasks.importfitsidi(vis=str(plain_ms), fitsidifile=[str(f) for f in files],
                                              constobsid=True, scanreindexgap_s=float(scan_gap),
                                              specframe="GEO")
-        elif mms:
-            logger.info("found existing plain MS {}; partitioning it into a Multi-MS", plain_ms.name)
-
         if mms:
             # Flag versions of a previous (deleted) MMS make partition refuse to write.
             for suffix in ("flagversions", "flagmanager"):
@@ -746,15 +781,18 @@ class CasaDataOps(DataOps):
                                          separationaxis="auto", numsubms="auto", flagbackup=False,
                                          datacolumn="all")
             shutil.rmtree(plain_ms)
-        # Keep the flags the import itself made (data the correlator gave zero weight): a
-        # later reset must be able to return to exactly this state. DiFX carries them only
-        # in the visibility weights, so nothing else can put them back.
+        self._save_import_flags(target)
+        logger.info("created {}", target)
+
+    def _save_import_flags(self, target: Path) -> None:
+        """Keep the flags the import itself made (data the correlator gave zero weight): a later reset must be able
+        to return to exactly this state. DiFX carries them only in the visibility weights, so nothing else can put
+        them back."""
         try:
             self.backend.tasks.flagmanager(vis=str(target), mode="save", versionname=IMPORT_FLAG_VERSION,
                                            comment="flags as imported", merge="replace")
         except RuntimeError as exc:
             logger.warning("could not save the as-imported flags of {} ({})", target.name, exc)
-        logger.info("created {}", target)
 
     def import_uvfits(self, project_code: str, uvfits: str, *, delete: bool = False) -> None:
         """Import a UVFITS file into a measurement set, fixing AIPS numeric antenna names."""
@@ -7029,9 +7067,44 @@ class CasaExportOps(ExportOps):
             raise BackendError(f"{project_code}: mstransform band split failed: {exc}") from exc
         return str(target)
 
+    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, tables: Optional[list] = None,
+                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+        """Split the phase centre ``source`` from its own measurement set ``ms`` (a name in the working directory),
+        calibrated as ``reference``: ``applycal`` with the tables, fields and interpolation that ``reference`` gets
+        from ``tables``, then its flags and weights (:func:`vlbipy.solvers.phase_centres.copy_state`)."""
+        from ..solvers.msio import ms_parts
+        from ..solvers.phase_centres import copy_state
+        own, main = self.work_dir / ms, Path(self.backend.ms_path(project_code))
+        if not is_complete_table(own):
+            raise BackendError(f"{project_code}: {own} (phase centre {source}) is missing or incomplete; import again")
+        usable = [t for t in tables or [] if t.path and Path(t.path).exists()]
+        if not usable:
+            raise BackendError(f"{project_code}: no calibration tables to apply to {source}")
+        params = self.backend.calibrate._compile_apply_params(project_code, usable, reference, include_calwt=True)
+        tasks, columns = self.backend.tasks, self.backend.data._has_column
+        try:
+            if (own.with_name(f"{own.name}.flagversions") / f"flags.{IMPORT_FLAG_VERSION}").exists():
+                tasks.flagmanager(vis=str(own), mode="restore", versionname=IMPORT_FLAG_VERSION)
+            logger.info("applycal: {} -> field={} as {} ({} tables)", own.name, source, reference,
+                        len(params["gaintable"]))
+            tasks.applycal(vis=str(own), field=source, parang=True, flagbackup=False, applymode="calflagstrict", **params)
+            if columns(main, "WEIGHT_SPECTRUM") and not columns(own, "WEIGHT_SPECTRUM"):
+                for part in ms_parts(own):                 # initweights refuses a whole Multi-MS
+                    tasks.initweights(vis=str(part), wtmode="weight", dowtsp=True)
+            stats = copy_state(own, main, source, reference)
+        except (RuntimeError, ValueError) as exc:
+            raise BackendError(f"{project_code}: could not calibrate the phase centre {source}: {exc}") from exc
+        logger.info("phase centre {}: flags, weights and {} table(s) of {}; flagged {:.1%}", source,
+                    len(params["gaintable"]), reference, stats["flagged_after"] / max(stats["samples"], 1))
+        if stats["unmatched"]:
+            warnings.warn(f"{project_code}: {stats['unmatched']} of {stats['rows']} rows of {source} have no "
+                          f"counterpart in {reference}; flagged, their calibration is not known")
+        return CasaExportOps.ms(self, project_code, source, chanbin=chanbin, timebin=timebin, metadata=metadata,
+                                vis=str(own))
+
     def ms(self, project_code: str, source: str, *, datacolumn: str = "corrected",
            chanbin: int = -1, timebin: str = "", keepflags: bool = True,
-           outputvis: str = "", metadata: Optional[ObsMetadata] = None, **kwargs) -> str:
+           outputvis: str = "", metadata: Optional[ObsMetadata] = None, vis: str = "", **kwargs) -> str:
         """Split one source into its own measurement set under ``<work_dir>/calibrated_data``.
 
         Parameters
@@ -7054,13 +7127,15 @@ class CasaExportOps(ExportOps):
             Keep flagged rows in the output (False drops them).
         outputvis : str
             Explicit output path; defaults to ``<code>_<source>.ms``.
+        vis : str
+            Split from this measurement set instead of the one of the project.
 
         Returns
         -------
         str
             Path to the split measurement set.
         """
-        ms = self.backend.ms_path(project_code)
+        ms = Path(vis) if vis else self.backend.ms_path(project_code)
         outdir = self.work_dir / "calibrated_data"
         outdir.mkdir(parents=True, exist_ok=True)
         target = Path(outputvis) if outputvis else outdir / f"{project_code}_{source}.ms"

@@ -52,7 +52,7 @@ df -h .
 Do this **before** `importfitsidi`. For EVN, replace any embedded Tsys/GC with the archive `.antab`:
 ```python
 from casavlbitools.fitsidi import append_tsys, append_gc, convert_flags
-idifiles = sorted(glob.glob(f'{exp}_*_1.IDI*'))
+idifiles = sorted(glob.glob(f'{exp}_1_1.IDI*'))    # one correlator pass; repeat S2-S3 for exp_2_1, exp_3_1...
 append_tsys(antabfile=f'{exp}.antab', idifiles=idifiles, replace=True)   # replace=True: overwrite embedded tables
 append_gc(antabfile=f'{exp}.antab', idifile=idifiles[0], replace=True)
 convert_flags(infile=f'{exp}.uvflg', idifiles=idifiles, outfile=f'{exp}.flag')   # AIPS UVFLG -> CASA flag list
@@ -60,6 +60,11 @@ convert_flags(infile=f'{exp}.uvflg', idifiles=idifiles, outfile=f'{exp}.flag')  
 Shell equivalents: `append_tsys.py exp.antab exp_1_1.IDI*`, `append_gc.py exp.antab exp_1_1.IDI1`,
 `flag.py exp.uvflg exp_1_1.IDI* > exp.flag`. Spectral line: use each pass's ANTAB. External GC table:
 `gc.py exp.antab caltables/exp.gc`.
+
+**Several correlator passes** (`exp_1_1`, `exp_2_1`...: one per phase centre, or line and continuum) repeat the calibrators:
+import each pass into an MS of its own, never all the files into one. With several phase centres calibrate the MS of the
+target, then on each of the others `applycal` the same tables with the same `gainfield`, `interp` and `spwmap`, and apply the
+same flags and weights.
 
 ## S3 - Import and inspect
 ```python

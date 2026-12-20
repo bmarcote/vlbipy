@@ -55,23 +55,32 @@ The `EvnHandler` class in vlbipy handles all EVN-specific steps:
 
 An experiment can be correlated several times, with a different position in the primary beam each time. The archive
 has then one series of files per correlator pass (`<project>_1_1.IDI*`, `<project>_2_1.IDI*`, ...), and every pass
-repeats the calibrators. The `dask-ms` backend recognises this from the visibilities (same time, baseline and
-subband in two passes), not from the file names alone:
+repeats the calibrators. A visibility is never twice in one measurement set, with either backend.
+
+**`dask-ms`** recognises the repeated data from the visibilities (same time, baseline and subband in two passes), not
+from the file names:
 
 - each visibility is imported once, however many passes have it. Passes that disagree on the repeated visibilities
   (pulsar gates, different correlator settings) are reported: give the files of one of them in `[import] files`;
-- `<code>.mms` holds the calibrators and one source per pointing: the declared target, else the source with most
-  data. Every other phase centre is written to `<code>_<source>.mms`, with its position and separation in
+- `<code>.mms` holds the calibrators and one source per pointing: the declared target, else the first in
+  the files. Every other phase centre is written to `<code>_<source>.mms`, with its position and separation in
   `.phase_centres.json`. A source declared as a calibrator stays in `<code>.mms` (in-beam calibrators);
 - when the calibration is final, each of those sets takes the flags, the weights and every calibration table of the
   target, self-calibration included. Nothing is solved or flagged again. It is then averaged and split to
   `calibrated_data/<code>_<source>.ms` and imaged like the target, and again whenever the target's calibration
   changes. `obs.export.phase_centres()` does it by hand.
 
+**`casa`**: `importfitsidi` imports whole files, so every pass gets a measurement set of its own, with its copy of the
+calibrators: `<code>.mms` is the pass of the declared target (else the first one), the others are named after their files
+(`<code>_2_1.mms`, ...). Passes that were not observed at the same time are parts of one observation and stay
+together. The Tsys and gain curves of the `.antab` go into the first FITS-IDI file of each pass. Only `<code>.mms` is
+calibrated; then `applycal` gives each phase centre the tables of the target, its flags and weights are copied, and it is split
+and imaged in the same way. An in-beam calibrator of another pass cannot be used (it is in another set): use `dask-ms`.
+
 The flux densities away from the pointing centre are **not** corrected for the primary beams of the antennas yet
 (the log says so for every phase centre). The epochs of a campaign image their phase centres but do not combine them,
-and data of several frequency bands (S/X) do not calibrate them. The CASA backend concatenates the passes, so
-the calibrators are there once per pass, and warns.
+and data of several frequency bands (S/X) do not calibrate them. A measurement set imported by an older version, with all
+the passes together, is reported: import it again (`vlbipy import --force`).
 
 ### Reference antenna priority
 

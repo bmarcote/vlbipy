@@ -1,6 +1,10 @@
 """Several phase centres (:mod:`vlbipy.solvers.phase_centres`): two correlator passes of one synthetic recording, from
 the FITS-IDI files to the calibrated splits."""
 import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,8 +16,8 @@ from vlbipy.solvers.flagmanager import save_version
 from vlbipy.solvers.idi_import import import_fitsidi
 from vlbipy.solvers.msio import ms_parts, read_setup
 from vlbipy.solvers.ms_metadata import ms_summary
-from vlbipy.solvers.phase_centres import (RECORD_FILENAME, divide_rows, follow_reference, load_record, pass_names,
-                                          reference_signature)
+from vlbipy.solvers.phase_centres import (RECORD_FILENAME, describe_sets, divide_rows, follow_reference, load_record,
+                                          pass_names, reference_signature, separate_passes, simultaneous_sources)
 from vlbipy.solvers.split import split
 
 ANTENNAS = ["EF", "WB", "ME"]
@@ -29,11 +33,11 @@ def _visibility(source: str, rows: int) -> np.ndarray:
     return np.full((rows, NBAND, NCHAN, 4), level, dtype=np.complex64)
 
 
-def _idi(path, on: str, *, gain: float = 1.0, skip: int = 0):
+def _idi(path, on: str, *, gain: float = 1.0, skip: int = 0, later: float = 0.0, freq: float = 1.6e9):
     """One pass: the calibrator scans and the ON scans at the phase centre ``on`` (the first ``skip`` integrations of
-    which are missing)."""
+    which are missing), ``later`` seconds after those of the other passes."""
     from astropy.io import fits
-    common = {"NO_STKD": 4, "STK_1": -1, "NO_BAND": NBAND, "NO_CHAN": NCHAN, "REF_FREQ": 1.6e9, "CHAN_BW": 5e5,
+    common = {"NO_STKD": 4, "STK_1": -1, "NO_BAND": NBAND, "NO_CHAN": NCHAN, "REF_FREQ": freq, "CHAN_BW": 5e5,
               "REF_PIXL": 1.0, "OBSCODE": "SYN", "TABREV": 1}
 
     def table(name, columns, **header):
@@ -45,20 +49,28 @@ def _idi(path, on: str, *, gain: float = 1.0, skip: int = 0):
     nant = len(ANTENNAS)
     positions = np.array([[4.03e6, 4.9e5, 4.9e6], [3.83e6, 4.4e5, 5.06e6], [5.1e6, 2.0e6, -3.2e6]])
     geometry = table("ARRAY_GEOMETRY", [("ANNAME", "8A", ANTENNAS, None), ("STABXYZ", "3D", positions, None),
-                                        ("NOSTA", "1J", np.arange(1, nant + 1), None),
+                                        ("DERXYZ", "3E", np.zeros((nant, 3)), None),
+                                        ("ORBPARM", "0D", np.zeros((nant, 0)), None), ("NOSTA", "1J", np.arange(1, nant + 1), None),
                                         ("MNTSTA", "1J", np.zeros(nant, int), None),
-                                        ("STAXOF", "3E", np.zeros((nant, 3)), None)],
+                                        ("STAXOF", "3E", np.zeros((nant, 3)), None),
+                                        ("DIAMETER", "1E", np.full(nant, 25.0), None)],
                      ARRNAM="EVN", RDATE="2025-03-03", FRAME="GEOCENTRIC", ARRAYX=0.0, ARRAYY=0.0, ARRAYZ=0.0,
-                     FREQ=1.6e9, TIMSYS="UTC", EXTVER=1)
+                     FREQ=freq, TIMSYS="UTC", EXTVER=1, NUMORB=0, GSTIA0=160.0, DEGPDY=360.9856, POLARX=0.0, POLARY=0.0,
+                     UT1UTC=0.0, IATUTC=37.0)
     nsrc = len(SOURCES)
-    zeros = np.zeros(nsrc)
+    zeros, perband = np.zeros(nsrc), np.zeros((nsrc, NBAND))
     source = table("SOURCE", [("SOURCE_ID", "1J", np.arange(1, nsrc + 1), None), ("SOURCE", "16A", SOURCES, None),
                               ("QUAL", "1J", np.zeros(nsrc, int), None), ("CALCODE", "4A", [""] * nsrc, None),
                               ("FREQID", "1J", np.ones(nsrc, int), None),
+                              *((c, f"{NBAND}E", perband, None) for c in ("IFLUX", "QFLUX", "UFLUX", "VFLUX", "ALPHA",
+                                                                         "FREQOFF")),
                               ("RAEPO", "1D", np.array([150.0, 157.0, 157.01]), None),
                               ("DECEPO", "1D", np.array([25.0, 26.0, 26.0]), None),
                               ("EQUINOX", "8A", ["J2000"] * nsrc, None), ("RAAPP", "1D", zeros, None),
-                              ("DECAPP", "1D", zeros, None), ("PMRA", "1D", zeros, None), ("PMDEC", "1D", zeros, None)])
+                              ("DECAPP", "1D", zeros, None), ("SYSVEL", f"{NBAND}D", perband, None),
+                              ("VELTYP", "8A", ["GEOCENTR"] * nsrc, None), ("VELDEF", "8A", ["RADIO"] * nsrc, None),
+                              ("RESTFREQ", f"{NBAND}D", perband, None), ("PMRA", "1D", zeros, None),
+                              ("PMDEC", "1D", zeros, None), ("PARALLAX", "1E", zeros, None)])
     frequency = table("FREQUENCY", [("FREQID", "1J", np.array([1]), None),
                                     ("BANDFREQ", f"{NBAND}D", np.array([[0.0, 2e6]]), None),
                                     ("CH_WIDTH", f"{NBAND}E", np.full((1, NBAND), 5e5), None),
@@ -85,7 +97,7 @@ def _idi(path, on: str, *, gain: float = 1.0, skip: int = 0):
         actual = on if name == "ON" else name
         steps = np.arange(skip if name == "ON" else 0, NTIME)
         count = len(steps) * len(pairs)
-        times = np.repeat(start + INTTIM * steps, len(pairs))
+        times = np.repeat(start + later + INTTIM * steps, len(pairs))
         base = np.tile([256 * (i + 1) + j + 1 for i, j in pairs], len(steps))
         vis = _visibility(actual, count) * gain
         weight = np.ones(vis.shape, dtype=np.float32)
@@ -101,13 +113,15 @@ def _idi(path, on: str, *, gain: float = 1.0, skip: int = 0):
                            ("FLUX", f"{flux.shape[1]}E", flux, None)],
                NMATRIX=1, MAXIS=6, MAXIS1=3, CTYPE1="COMPLEX", CDELT1=1.0, CRPIX1=1.0, CRVAL1=1.0,
                MAXIS2=4, CTYPE2="STOKES", CDELT2=-1.0, CRPIX2=1.0, CRVAL2=-1.0,
-               MAXIS3=NCHAN, CTYPE3="FREQ", CDELT3=5e5, CRPIX3=1.0, CRVAL3=1.6e9,
+               MAXIS3=NCHAN, CTYPE3="FREQ", CDELT3=5e5, CRPIX3=1.0, CRVAL3=freq,
                MAXIS4=NBAND, CTYPE4="BAND", CDELT4=1.0, CRPIX4=1.0, CRVAL4=1.0,
                MAXIS5=1, CTYPE5="RA", CDELT5=0.0, CRPIX5=1.0, CRVAL5=0.0,
                MAXIS6=1, CTYPE6="DEC", CDELT6=0.0, CRPIX6=1.0, CRVAL6=0.0, TELESCOP="EVN", SORT="T*",
-               DATE_OBS="2025-03-03")
+               OBJECT=on, EPOCH=2000.0, OBSERVER="SYN", INSTRUME="EVN", BSCALE=1.0, BZERO=0.0, BUNIT="UNCALIB",
+               **{"DATE-OBS": "2025-03-03"}, **{f"CROTA{k}": 0.0 for k in range(1, 7)})
     primary = fits.PrimaryHDU()
-    primary.header["CORRELAT"], primary.header["FXCORVER"] = "SFXC", "1"
+    primary.header["GROUPS"], primary.header["GCOUNT"], primary.header["PCOUNT"] = True, 0, 0
+    primary.header["ORIGIN"], primary.header["CORRELAT"], primary.header["FXCORVER"] = "SYN", "SFXC", "1"
     fits.HDUList([primary, geometry, source, frequency, antenna, temperature, uv]).writeto(path)
     return str(path)
 
@@ -321,3 +335,114 @@ def test_the_pipeline_calibrates_splits_and_reports_the_other_phase_centres(pass
     obs._backend.data.import_data("syn", [], files=passes[:1], scan_gap=15, workers=1, delete=True)
     assert [p.name for p in work.glob("*.mms*") if p.is_dir()] and not (work / "syn_SIDE.mms").exists()
     assert load_record(work) == {}
+
+
+# ---------------------------------------------------------------------------
+# One measurement set per pass (the CASA backend)
+# ---------------------------------------------------------------------------
+def test_the_files_are_grouped_so_that_no_group_repeats_a_recording(passes, tmp_path):
+    assert separate_passes(passes) == [[passes[0]], [passes[1]]]
+    assert separate_passes(passes[:1]) == [passes[:1]]
+    assert separate_passes(passes, prefer=["SIDE"]) == [[passes[1]], [passes[0]]]       # the target's pass first
+    assert separate_passes(passes, prefer=["TGT", "SIDE"])[0] == [passes[0]]
+    # The second half of the observation, in passes of its own: it continues the groups of the first.
+    later = [_idi(tmp_path / f"syn_{k}_1.IDI1", on, later=3600.0) for k, on in ((3, "TGT"), (4, "SIDE"))]
+    assert separate_passes(passes + later) == [[passes[0], later[0]], [passes[1], later[1]]]
+    assert separate_passes([passes[0], later[0]]) == [[passes[0], later[0]]]
+    # Names that are not the EVN's: simultaneous files of other frequencies are the bands of one experiment.
+    low, high, again = (_idi(tmp_path / f"{name}.idifits", "TGT", freq=freq)
+                        for name, freq in (("low", 1.6e9), ("high", 8.4e9), ("again", 1.6e9)))
+    assert separate_passes([low, high]) == [[low, high]]
+    assert separate_passes([low, again]) == [[low], [again]]
+
+
+def test_the_tsys_go_into_the_first_file_of_each_pass(passes, tmp_path, monkeypatch):
+    from vlbipy.observatories import evn
+    calls = []
+    monkeypatch.setattr(evn, "_import_casavlbitools", lambda: SimpleNamespace(
+        append_tsys=lambda antab, files, replace: calls.append(("tsys", [Path(f).name for f in files], replace)),
+        append_gc=lambda antab, file, replace: calls.append(("gc", Path(file).name, replace))))
+    (tmp_path / "syn.antab").write_text("")
+    evn.EVNObservatory().prepare_for_import(passes, str(tmp_path), project_code="syn", fetch=False)
+    assert calls == [("tsys", ["syn_1_1.IDI1"], True), ("gc", "syn_1_1.IDI1", True),
+                     ("tsys", ["syn_2_1.IDI1"], True), ("gc", "syn_2_1.IDI1", True)]
+
+
+def _summary(**times):
+    """A metadata summary with one scan per source: ``name=(first time, last time)``."""
+    names = list(times)
+    return {"field_names": names, "phase_dirs": np.radians([[157.0 + 0.01 * k, 26.0] for k in range(len(names))]),
+            "scans": {k + 1: {"fields": [k], "times": np.arange(*times[name], 2.0)} for k, name in enumerate(names)}}
+
+
+def test_the_reference_of_a_pass_is_the_simultaneous_source_of_the_main_one():
+    main = _summary(CAL=(0, 100), T1=(100, 200), T2=(200, 300))
+    record, alone = describe_sets(main, {"b.ms": _summary(CAL=(0, 100), P2=(200, 300), ODD=(500, 600)),
+                                         "gate.ms": _summary(CAL=(0, 100), T1=(100, 200))})
+    assert {name: (c["ms"], c["reference"]) for name, c in record.items()} == {"P2": ("b.ms", "T2")}
+    assert alone == ["ODD in b.ms", "gate.ms"]
+
+
+def test_phase_centres_mixed_in_one_set_are_recognised():
+    def scan(source, start, end, antennas=("EF", "WB")):
+        return SimpleNamespace(source=source, time_start=start, time_end=end, antennas=list(antennas))
+    scans = [scan("CAL", 0, 10), scan("TGT", 10, 20), scan("SIDE", 10, 20), scan("CAL", 20, 30)]
+    assert simultaneous_sources(scans) == [("SIDE", "TGT")]
+    assert simultaneous_sources([scan("A", 0, 10), scan("B", 0, 10, ("ME", "HH")), scan("C", 9, 20)]) == []
+
+
+CASA_SCRIPT = """
+import json, sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import test_phase_centres as T
+from vlbipy.backends.casa import CasaBackend
+from vlbipy.casacore_format.table import Table
+from vlbipy.models import CalTable
+from vlbipy.solvers.phase_centres import load_record
+
+work, mms = Path(sys.argv[2]), sys.argv[3] == "mms"
+files = sorted(str(f) for f in work.glob("*.IDI1"))
+backend = CasaBackend(work_dir=str(work))
+backend.data.import_data("syn", [], files=files, mms=mms, prefer=["TGT"])
+main, centre = Path(backend.ms_path("syn")), load_record(work)["SIDE"]
+own = work / centre["ms"]
+out = {"main": [main.name, sorted(T._sources(main)), int(T._column(main, "TIME").size)],
+       "own": [own.name, sorted(T._sources(own)), int(T._column(own, "TIME").size)], "reference": centre["reference"]}
+tables = [CalTable(path=str(T._gain_table(work / "cal.G", main, 2.0)), cal_type="gcal", field="CAL", gainfield="CAL",
+                   interp="nearest", spwmap=[])]
+backend.calibrate.apply("syn", "", tables)
+backend.tasks.flagdata(vis=str(main), mode="manual", field="TGT", antenna="EF&WB", spw="0:0~1", flagbackup=False)
+for part in T.ms_parts(main):
+    backend.tasks.initweights(vis=str(part), wtmode="weight", dowtsp=True)       # what statwt leaves: per channel
+meta = backend.data.get_metadata("syn", [], "EVN")
+split = {"TGT": backend.export.ms("syn", "TGT", chanbin=2, metadata=meta)}
+for turn in range(2):                                                             # it can be repeated
+    split["SIDE"] = backend.export.phase_centre("syn", "SIDE", "TGT", centre["ms"], tables=tables, chanbin=2, metadata=meta)
+keep = ~np.isin(np.round(T._column(split["TGT"], "TIME") - T._column(split["TGT"], "TIME").min(), 1), [0.0, 200.0])
+same = {}
+for column in ("FLAG", "WEIGHT", "ANTENNA1", "ANTENNA2", "TIME"):
+    a, b = T._column(split["TGT"], column)[keep], T._column(split["SIDE"], column)
+    same[column] = bool(a.shape == b.shape and np.allclose(a, b, rtol=1e-5))
+out.update(same=same, flagged=float(T._column(split["SIDE"], "FLAG").mean()),
+           level=[sorted(set(np.round(np.abs(T._column(split[s], "DATA"))[~T._column(split[s], "FLAG")] / amp, 4).tolist()))
+                  for s, amp in (("TGT", 0.5), ("SIDE", 0.1))])
+print("RESULT " + json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("kind", ["mms", "ms"])
+def test_casa_imports_one_set_per_pass_and_calibrates_the_phase_centre_as_the_target(passes, tmp_path, kind):
+    if subprocess.run([sys.executable, "-c", "import casatasks"], cwd=tmp_path, capture_output=True,
+                      check=False).returncode:
+        pytest.skip("casatasks not available")
+    run = subprocess.run([sys.executable, "-c", CASA_SCRIPT, str(Path(__file__).parent), str(tmp_path), kind], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=300, check=False)
+    assert run.returncode == 0, run.stderr[-3000:]
+    out = json.loads([line for line in run.stdout.splitlines() if line.startswith("RESULT ")][-1][7:])
+    per_scan = 6 * NBAND
+    assert out["main"] == [f"syn.{kind}", ["CAL", "TGT"], 4 * NTIME * per_scan]
+    assert out["own"] == [f"syn_2_1.{kind}", ["CAL", "SIDE"], (4 * NTIME - 2) * per_scan]
+    assert out["reference"] == "TGT" and out["same"] == dict.fromkeys(out["same"], True) and 0 < out["flagged"] < 0.1
+    assert out["level"][0] == out["level"][1] and len(out["level"][0]) == 3             # gains of 2 and 4

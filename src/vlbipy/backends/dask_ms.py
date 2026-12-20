@@ -626,6 +626,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             Of sources correlated at several phase centres of one pointing, those that stay in the measurement set
             of the project; the others get one each (:func:`vlbipy.solvers.phase_centres.divide_rows`).
         """
+        from ..solvers.phase_centres import remove_sets
         store = self.backend.store_path(project_code)
         if store.is_dir() and not self._has_ms(project_code) and not delete:
             logger.info("dask-ms store {} already exists and there is no measurement set; skipping import", store)
@@ -635,10 +636,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         plain_ms = self.work_dir / f"{project_code}.ms"
         if mms and files and (delete or not (is_complete_table(target) or is_complete_table(plain_ms))):
             # A previous MMS's flag versions too: they would be restorable over the new import's rows.
-            from ..solvers.phase_centres import load_record
-            own = [self.work_dir / centre["ms"] for centre in load_record(self.work_dir).values()]
-            for stale in (target, plain_ms, target.with_name(f"{target.name}.flagversions"), *own,
-                          *(path.with_name(f"{path.name}.flagversions") for path in own)):
+            remove_sets(self.work_dir)
+            for stale in (target, plain_ms, target.with_name(f"{target.name}.flagversions")):
                 if stale.exists():
                     # A leftover plain MS must not divert a fresh import to the CASA partition path
                     # (it may be an interrupted import's corrupt remain); re-import from the files.
@@ -653,13 +652,13 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                 shutil.rmtree(target, ignore_errors=True)          # drop any partial import
                 with _CASA_LOCK:
                     super().import_data(project_code, source_names, scan_gap=scan_gap, files=files,
-                                        delete=delete, mms=mms, **kwargs)
+                                        delete=delete, mms=mms, prefer=prefer, keep=keep, **kwargs)
         else:
             # An existing MS to upgrade or skip, a plain-MS request, or no files: casatools is not
             # thread-safe, so a parallel multi-epoch fan-out runs these one project at a time.
             with _CASA_LOCK:
                 super().import_data(project_code, source_names, scan_gap=scan_gap, files=files,
-                                    delete=delete, mms=mms, **kwargs)
+                                    delete=delete, mms=mms, prefer=prefer, keep=keep, **kwargs)
         if antab:
             self.load_antab(project_code, **antab)
         if store.is_dir() and delete:
@@ -1529,10 +1528,11 @@ class DaskMsExportOps(CasaExportOps):
             logger.debug("could not snapshot the flags of {}: {}", target, exc)
         return str(target)
 
-    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, chanbin: int = -1,
-                     timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, tables: Optional[list] = None,
+                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
         """Split the phase centre ``source`` from its own measurement set ``ms`` (a name in the working directory),
-        calibrated as ``reference`` (:func:`vlbipy.solvers.phase_centres.follow_reference`)."""
+        calibrated as ``reference`` (:func:`vlbipy.solvers.phase_centres.follow_reference`): with the chain recorded
+        for it, which is that of ``tables``."""
         from ..interactive import snapshot_flags
         from ..solvers.phase_centres import follow_reference
         from ..solvers.split import split

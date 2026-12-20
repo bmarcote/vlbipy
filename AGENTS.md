@@ -69,9 +69,9 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - dask-ms (2026-12-19): the FITS-IDI files are not modified. `handler.antab_to_load` says which `.antab` to use and
   `solvers/antab.load_antab` writes SYSCAL and GAIN_CURVE of the (Multi-)MS in place, after the import or, when they
   are missing, at the a-priori step. `FT` multiplies Tsys (checked against the raw text on three experiments).
-- CASA backend, not fixed: `append_tsys` replaces the table of the first file only. An experiment correlated in
-  several jobs (ES116A, `_1_1` to `_4_1`) has embedded tables in the first file of each, without `FT`, and
-  importfitsidi concatenates them: four contradictory Tsys per time, off by `1/FT` (UR 5.5) in three of them.
+- CASA backend (fixed 2026-12-20, one set per pass): `append_tsys` replaced the table of the first file only. An
+  experiment correlated in several jobs (ES116A, `_1_1` to `_4_1`) has embedded tables in the first file of each,
+  without `FT`, and importfitsidi concatenated them: four contradictory Tsys per time, off by `1/FT` (UR 5.5) in three.
 
 ## Several phase centres (ES116A, 2026-12-20) (solvers/phase_centres.py)
 
@@ -83,6 +83,11 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   Before, the calibrators counted up to 4 times and J1029B was taken for a phase calibrator of J1029A.
 - Each pass also carries the whole SYSCAL / GAIN_CURVE: only the rows of the passes a set uses, once per antenna,
   subband and time. One pass: the import is unchanged, byte for byte (RSM07).
+- CASA backend (user's rule): one set per EVN pass (`exp_n_1.IDI*`), calibrators included; the same calibrator data may
+  be in different sets, never twice in one. `separate_passes` groups the files by observing time (consecutive passes stay
+  together; other arrays also need the same frequencies), `describe_sets` finds the references, `CasaExportOps.phase_centre`
+  runs `applycal` and copies flags and weights. `initweights` refuses a whole Multi-MS: run it on each part.
+  `append_tsys` / `append_gc` now run per pass: before, the passes after the first kept embedded tables without `FT`.
 - `<code>.mms` is written last: its root `table.dat` is what marks an import as complete.
 - Run checked (2026-12-20): splits of the three phase centres have the target's flags (identical), weights (2e-5) and
   tables; 39 min, no CASA. J1029B, once a "phase calibrator" at S/N 83, was noise self-calibrated on 1% of its data (3

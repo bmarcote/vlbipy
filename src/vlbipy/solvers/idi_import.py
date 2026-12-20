@@ -734,11 +734,9 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
         for stale in (path, path.with_name(f"{path.name}.flagversions")):
             shutil.rmtree(stale, ignore_errors=True)
         one = write(path, rows)
-        (ra, dec), (ra0, dec0) = np.degrees(directions[field]), np.degrees(directions[reference])
-        east = ((ra - ra0 + 180.0) % 360.0 - 180.0) * np.cos(np.radians(dec0))
-        record[names[field]] = {"ms": path.name, "reference": names[reference], "ra_deg": float(ra % 360.0),
-                                "dec_deg": float(dec), "rows": one["rows"],
-                                "separation_arcsec": 3600.0 * float(np.hypot(east, dec - dec0))}
+        at, origin = np.degrees(directions[field]), np.degrees(directions[reference])
+        record[names[field]] = {"ms": path.name, "reference": names[reference], "ra_deg": float(at[0] % 360.0),
+                                "dec_deg": float(at[1]), "separation_arcsec": phase_centres.separation_arcsec(at, origin)}
         logger.info("importfitsidi[native]: phase centre {} ({:.1f} arcsec from {}) -> {} ({} rows)", names[field],
                     record[names[field]]["separation_arcsec"], names[reference], path.name, one["rows"])
     phase_centres.save_record(mms.parent, record)

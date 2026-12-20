@@ -562,6 +562,15 @@ class Observation:
         if metadata is None or not metadata.source_names:
             return []
         dropped = self.sources.restrict_to(metadata.source_names)
+        if self._backend.requires_data_files:
+            from .solvers.phase_centres import simultaneous_sources
+            calibrators = {s.name for s in self.sources.calibrators}               # in-beam ones are kept on purpose
+            together = [pair for pair in simultaneous_sources(metadata.scans) if not calibrators & set(pair)]
+            if together:
+                warnings.anomaly(f"{self.project_code}: several phase centres in one measurement set "
+                                 f"({', '.join(' and '.join(pair) for pair in together)}), so its calibrators are probably "
+                                 "there once per correlator pass: it was imported by an older version. Import it again "
+                                 "(vlbipy import --force)")
         if dropped and self._backend.requires_data_files:
             from .solvers.phase_centres import load_record
             centres = load_record(self.work_dir)

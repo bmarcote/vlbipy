@@ -11,7 +11,7 @@ antennas, 4 × 64 channels) on the CASA backend unless noted.
 | Area | Notes |
 |---|---|
 | Import | FITS-IDI → Multi-MS; EVN archive download of data, `.antab` and `.uvflg` |
-| Several phase centres | dask-ms: repeated calibrators imported once, one Multi-MS per extra phase centre, calibrated and imaged as the target; no primary-beam correction ([EVN](../observatories/evn.md#several-phase-centres)) |
+| Several phase centres | no visibility twice in a measurement set; one Multi-MS per extra phase centre (dask-ms) or per correlator pass (CASA), calibrated and imaged as the target; no primary-beam correction ([EVN](../observatories/evn.md#several-phase-centres)) |
 | Inspection | antennas, scans, frequency setup, subband participation, baseline geometry |
 | Fringe SNR survey | per scan / antenna / polarization, with a scan × antenna matrix plot |
 | Antenna & scan selection | full-band coverage + SNR; linked covering set when no single scan works |

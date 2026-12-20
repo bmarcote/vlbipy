@@ -21,6 +21,7 @@ from typing import Optional
 from .. import fitsidi, tools
 from ..logging_utils import get_logger, headline, warnings
 from ..progress import track_downloads
+from ..solvers.phase_centres import separate_passes
 from ..uvflg import uvflg_to_casa
 from .base import ObservatoryHandler
 
@@ -340,10 +341,11 @@ class EVNObservatory(ObservatoryHandler):
                 warnings.anomaly(f"{project_code}: FITS-IDI files lack Tsys and casavlbitools is "
                                  "unavailable — amplitude calibration will be wrong")
             return
-        logger.info("appending Tsys from {} to the FITS-IDI files", antab)
-        cvt.append_tsys(str(antab), files, replace=replace)
-        logger.info("appending gain-curve information from {}", antab)
-        cvt.append_gc(str(antab), files[0], replace=replace)
+        # Each correlator pass has a measurement set of its own, so it needs the tables too (in its first file).
+        for group in separate_passes(files):
+            logger.info("appending Tsys and gain curves from {} to {}", antab, Path(group[0]).name)
+            cvt.append_tsys(str(antab), group, replace=replace or fitsidi.has_tsys(group[0]))
+            cvt.append_gc(str(antab), group[0], replace=replace or fitsidi.has_gain_curve(group[0]))
 
     def _convert_flags(self, files: list[str], uvflg: Path, flagfile: Path, project_code: str) -> None:
         """Convert the AIPS ``uvflg`` file into the CASA flag-command file ``flagfile``.

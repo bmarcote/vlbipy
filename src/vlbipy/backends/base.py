@@ -755,10 +755,11 @@ class ExportOps(BackendComponent):
         it has to be split again (the default: a backend that cannot)."""
         return None
 
-    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, chanbin: int = -1,
-                     timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, tables: Optional[list] = None,
+                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
         """Split ``source``, another phase centre of the pointing of ``reference`` with a measurement set ``ms`` of
-        its own, with the flags, weights and calibration of ``reference``; return the path of the split."""
+        its own, with the flags, weights and calibration (``tables``: the whole chain) of ``reference``; return the
+        path of the split."""
         raise self._unsupported("phase_centre")
 
     def merge(self, project_codes: list[str], source_names: list[str], **kwargs) -> str:

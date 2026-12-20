@@ -4533,9 +4533,9 @@ class ExportNamespace(Namespace):
                 if not force and centre.get("calibrated_as") == signature and splits[0].is_dir():
                     continue
                 timebin, chanbin = self.averaging(reference)
-                products[name] = self._backend.export.phase_centre(self._code, name, reference, centre["ms"],
-                                                                   timebin=timebin, chanbin=chanbin,
-                                                                   metadata=obs.metadata)
+                products[name] = self._backend.export.phase_centre(
+                    self._code, name, reference, centre["ms"], tables=obs.calibrate.transfer_chain(), timebin=timebin,
+                    chanbin=chanbin, metadata=obs.metadata)
                 _flag_split_subarrays(obs, reference, products[name])
                 centre["calibrated_as"] = signature
                 phase_centres.save_record(obs.work_dir, record)

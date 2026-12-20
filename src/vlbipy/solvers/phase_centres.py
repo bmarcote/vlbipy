@@ -8,6 +8,9 @@ the calibrators once per pass and mixes sources that were observed at the same t
 * :func:`divide_rows`, used by the import (:func:`vlbipy.solvers.idi_import.import_fitsidi`), keeps every
   visibility once, leaves one source per pointing in ``<code>.mms`` (the *reference*: the target) and sends each
   other phase centre to its own ``<code>_<source>.mms``, listed in :data:`RECORD_FILENAME`.
+* :func:`separate_passes` is what the CASA backend uses instead: ``importfitsidi`` cannot leave rows out, so every
+  pass becomes a measurement set of its own, calibrators included. They are then repeated between sets, never
+  inside one.
 * :func:`follow_reference`, used once the calibration is final, gives such a set the flags, the weights and the
   calibration of its reference. The recording, the antennas, the times and the baselines are the same: nothing is
   solved or flagged again.
@@ -20,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -29,7 +33,7 @@ from ..logging_utils import get_logger, warnings
 
 logger = get_logger()
 
-#: In the working directory: ``{source: {"ms", "reference", "ra_deg", "dec_deg", "separation_arcsec", "rows"}}``.
+#: In the working directory: ``{source: {"ms", "reference", "ra_deg", "dec_deg", "separation_arcsec"}}``.
 RECORD_FILENAME = ".phase_centres.json"
 #: Two visibilities of a baseline closer than this [s] are the same integration.
 TIME_TOLERANCE = 0.01
@@ -38,6 +42,10 @@ TIME_TOLERANCE = 0.01
 MIN_OVERLAP = 0.5
 #: Repeated visibilities compared, spread over all of them, to make sure that they are the same data.
 COMPARED_ROWS = 64
+#: Two correlator passes that share less than this [s] are consecutive parts of one observation.
+MIN_SHARED_TIME = 60.0
+#: Rows read per UV_DATA table to find out whether a pass has a source.
+SAMPLED_ROWS = 64
 #: Rows whose flags and weights are copied at a time (~100 MB with 64 channels and 4 correlations).
 BLOCK_ROWS = 16384
 #: Columns that flagging and reweighting change.
@@ -70,8 +78,143 @@ def save_record(work_dir, record: dict) -> None:
     os.replace(temporary, path)
 
 
+def remove_sets(work_dir) -> None:
+    """Delete the measurement sets (and their flag versions) and the record of an earlier import."""
+    for centre in load_record(work_dir).values():
+        own = Path(work_dir) / centre["ms"]
+        for stale in (own, own.with_name(f"{own.name}.flagversions")):
+            if stale.is_dir():
+                logger.warning("removing existing {}", stale)
+                shutil.rmtree(stale)
+    save_record(work_dir, {})
+
+
+def separation_arcsec(direction, origin) -> float:
+    """Angle between two nearby directions ``(ra, dec)`` [deg]."""
+    east = ((direction[0] - origin[0] + 180.0) % 360.0 - 180.0) * np.cos(np.radians(origin[1]))
+    return 3600.0 * float(np.hypot(east, direction[1] - origin[1]))
+
+
 # ---------------------------------------------------------------------------
-# Import: which row goes where
+# Import by pass (CASA): which file goes where
+# ---------------------------------------------------------------------------
+def separate_passes(files: list, *, prefer=()) -> list[list[str]]:
+    """The FITS-IDI ``files`` grouped so that no group has the same recording twice, the one of the target first.
+
+    Every correlator pass (:func:`pass_names`) starts a group unless it shares no observing time with the passes of
+    an earlier one: those are consecutive parts of one observation. Passes of other arrays than the EVN, whose names
+    say nothing, also stay together when they are simultaneous but have other frequencies (the bands of an
+    experiment). ``prefer`` (the declared targets, in order) chooses the first group; else it is that of the first
+    file. One group, the files as they came, when there is nothing to separate.
+    """
+    from .idi_subtables import _first, _spectral_windows, scan_idi_file
+    files, stems = [str(f) for f in files], pass_names(files)
+    passes = list(dict.fromkeys(stems))
+    if len(passes) == 1:
+        return [files]
+    times, bands = {name: [] for name in passes}, {name: [] for name in passes}
+    for path, name in zip(files, stems):
+        scanned = scan_idi_file(path)
+        times[name] += [entry["times"][:2] for entry in scanned["hdus"] if entry["name"] == "UV_DATA"]
+        bands[name] += [(float(min(f)), float(max(f))) for f in _spectral_windows(_first(scanned, "FREQUENCY"))["chan_freq"]]
+    evn = all(re.search(r"_\d+_\d+$", name) for name in passes)
+
+    def shared(a: list, b: list) -> float:
+        return sum(max(0.0, min(x[1], y[1]) - max(x[0], y[0])) for x in a for y in b)
+
+    def conflict(a: str, b: str) -> bool:
+        same_bands = any(min(x[1], y[1]) >= max(x[0], y[0]) for x in bands[a] for y in bands[b])
+        return shared(times[a], times[b]) > MIN_SHARED_TIME and (evn or same_bands)
+
+    groups: list[list[str]] = []
+    for name in passes:
+        group = next((g for g in groups if not any(conflict(name, other) for other in g)), None)
+        if group is None:
+            groups.append([name])
+        else:
+            group.append(name)
+    out = [[path for path, name in zip(files, stems) if name in group] for group in groups]
+    if len(out) > 1 and prefer:
+        holding = next((k for target in prefer for k, group in enumerate(out) if has_source(group, target)), None)
+        if holding is not None:
+            out.insert(0, out.pop(holding))
+        else:
+            logger.warning("none of {} was found in a sample of the FITS-IDI files; taking {} as the pass of the target",
+                           ", ".join(prefer), pass_names(out[0])[0])
+    return out
+
+
+def has_source(files: list, name: str) -> bool:
+    """Whether ``name`` is the source of one of :data:`SAMPLED_ROWS` rows spread over each UV_DATA table of ``files``
+    (the SOURCE table lists every source of the experiment in every pass)."""
+    from .idi_import import _column, _rows, uv_tables
+    from .idi_subtables import read_idi_setup
+    names = read_idi_setup([str(files[0])])["field_names"]
+    if name not in names:
+        return False
+    for table in uv_tables([str(f) for f in files]):
+        rows = _rows(table)
+        column = _column(rows, "SOURCE_ID", "SOURCE")
+        if any(int(rows[column][k]) == names.index(name) + 1
+               for k in np.linspace(0, len(rows) - 1, SAMPLED_ROWS).astype(np.int64)):
+            return True
+    return False
+
+
+def describe_sets(main: dict, others: dict) -> tuple[dict, list[str]]:
+    """The record (:data:`RECORD_FILENAME`) of measurement sets imported by pass, from their summaries
+    (:func:`vlbipy.solvers.ms_metadata.ms_summary`).
+
+    A source that only one of ``others`` (``{name of the set: summary}``) has is a phase centre; its reference is
+    the source that only ``main`` has and that was observed at the same times. Also returns the sources without one
+    (``"<source> in <set>"``) and the sets that bring no source of their own (their names).
+    """
+    def observed(summary: dict) -> dict:
+        ticks: dict = {}
+        for scan in summary["scans"].values():
+            for field in scan["fields"]:
+                ticks.setdefault(summary["field_names"][int(field)], []).append(np.rint(np.asarray(scan["times"]) * 10))
+        return {name: np.unique(np.concatenate(times)) for name, times in ticks.items()}
+
+    def direction(summary: dict, name: str) -> tuple:
+        ra, dec = np.degrees(summary["phase_dirs"][summary["field_names"].index(name)])
+        return float(ra % 360.0), float(dec)
+
+    ours, record, alone = observed(main), {}, []
+    for ms, summary in others.items():
+        theirs = observed(summary)
+        new = [name for name in theirs if name not in ours]
+        if not new:
+            alone.append(ms)
+        for name in new:
+            share = {own: float(np.isin(theirs[name], times).mean()) for own, times in ours.items() if own not in theirs}
+            reference = max(share, key=share.get, default=None)
+            if reference is None or share[reference] < MIN_OVERLAP:
+                alone.append(f"{name} in {ms}")
+                continue
+            at, origin = direction(summary, name), direction(main, reference)
+            record[name] = {"ms": ms, "reference": reference, "ra_deg": at[0], "dec_deg": at[1],
+                            "separation_arcsec": separation_arcsec(at, origin)}
+    return record, alone
+
+
+def simultaneous_sources(scans: list) -> list[tuple[str, str]]:
+    """Pairs of sources that the same antennas observed at the same time, from the :class:`~vlbipy.models.Scan` list of
+    one measurement set: an import that did not separate the phase centres (nor drop what they repeat)."""
+    ordered, pairs = sorted(scans, key=lambda s: s.time_start), set()
+    for k, scan in enumerate(ordered):
+        for other in ordered[k + 1:]:
+            if other.time_start >= scan.time_end:
+                break
+            shared = min(scan.time_end, other.time_end) - other.time_start
+            if (other.source != scan.source and len(set(scan.antennas) & set(other.antennas)) > 1
+                    and shared >= MIN_OVERLAP * min(scan.time_end - scan.time_start, other.time_end - other.time_start)):
+                pairs.add(tuple(sorted((scan.source, other.source))))
+    return sorted(pairs)
+
+
+# ---------------------------------------------------------------------------
+# Import by row (native): which row goes where
 # ---------------------------------------------------------------------------
 def pass_names(files: list) -> list[str]:
     """The correlator pass of every FITS-IDI file: its name without the ``.IDI<n>`` ending."""
@@ -286,7 +429,30 @@ def follow_reference(ms, main_ms, source: str, reference: str, *, flag_version: 
     from . import corrected
     from .apply import normalise_entries
     from .flagmanager import list_versions, restore_version
-    from .msio import read_layout, read_setup, run_specs, select_runs, table_engine
+    from .msio import read_setup
+    ms, main_ms = Path(ms), Path(main_ms)
+    main_setup = read_setup(main_ms)
+    field, main_field = read_setup(ms)["field_names"].index(source), main_setup["field_names"].index(reference)
+    chain = corrected.load_record(main_ms)["fields"].get(main_field)
+    if not chain or not chain.get("entries"):
+        raise ValueError(f"no calibration is recorded for {reference} in {main_ms.name}")
+    if flag_version and flag_version in [name for name, _ in list_versions(ms)]:
+        restore_version(ms, flag_version)
+    stats = copy_state(ms, main_ms, source, reference, workers=workers)
+    # The table fields ("nearest" included) are resolved for the reference, not for the position of this source.
+    entries = normalise_entries(corrected.frozen_entries(main_ms, chain), calwt=True, field_dirs=main_setup["field_dirs"],
+                                target_field=main_field)
+    corrected.record_deferred(ms, {field: entries}, parang=bool(chain["parang"]), write_flags=bool(chain["write_flags"]))
+    if not chain.get("weights", True):
+        corrected.weights_set(ms, [field])
+    stats["tables"] = [Path(e["path"]).name for e in chain["entries"]]
+    return stats
+
+
+def copy_state(ms, main_ms, source: str, reference: str, *, workers: Optional[int] = None) -> dict:
+    """Add the flags of ``reference`` in ``main_ms`` to those of ``source`` in ``ms`` and copy its weights, integration
+    by integration and baseline by baseline; returns the counts of :func:`follow_reference`."""
+    from .msio import read_layout, read_setup, select_runs, table_engine
     from .workers import run_jobs
     ms, main_ms = Path(ms), Path(main_ms)
     engine = table_engine()
@@ -295,12 +461,6 @@ def follow_reference(ms, main_ms, source: str, reference: str, *, flag_version: 
         if list(setup[key]) != list(main_setup[key]):
             raise ValueError(f"{ms.name} and {main_ms.name} differ in {key}")
     field, main_field = setup["field_names"].index(source), main_setup["field_names"].index(reference)
-    chain = corrected.load_record(main_ms)["fields"].get(main_field)
-    if not chain or not chain.get("entries"):
-        raise ValueError(f"no calibration is recorded for {reference} in {main_ms.name}")
-    if flag_version and flag_version in [name for name, _ in list_versions(ms)]:
-        restore_version(ms, flag_version)
-
     layout, main_layout = read_layout(ms), read_layout(main_ms)
     columns = [c for c in STATE_COLUMNS if c in layout["columns"] and c in main_layout["columns"]]
 
@@ -317,16 +477,8 @@ def follow_reference(ms, main_ms, source: str, reference: str, *, flag_version: 
                        [{"path": path, "segments": segments, "reference": theirs, "columns": columns, "engine": engine}
                         for path, segments in sorted(by_part.items())], workers,
                        desc=f"{source}: flags and weights of {reference}")
-    stats = {name: sum(r[name] for r in reports) for name in ("rows", "unmatched", "samples", "flagged_before",
-                                                              "flagged_after")}
-    # The table fields ("nearest" included) are resolved for the reference, not for the position of this source.
-    entries = normalise_entries(corrected.frozen_entries(main_ms, chain), calwt=True, field_dirs=main_setup["field_dirs"],
-                                target_field=main_field)
-    corrected.record_deferred(ms, {field: entries}, parang=bool(chain["parang"]), write_flags=bool(chain["write_flags"]))
-    if not chain.get("weights", True):
-        corrected.weights_set(ms, [field])
-    stats["tables"] = [Path(e["path"]).name for e in chain["entries"]]
-    return stats
+    return {name: sum(r[name] for r in reports) for name in ("rows", "unmatched", "samples", "flagged_before",
+                                                             "flagged_after")}
 
 
 def reference_signature(main_ms, reference: str, split) -> list:

@@ -963,6 +963,8 @@ class VLBIObs:
         if not record:
             return {}
         made, images = obs.export.phase_centres(force=force), {}
+        if not self._can_image(obs):
+            return images
         robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
         for name, centre in record.items():
             split = Path(obs.work_dir) / "calibrated_data" / f"{obs.project_code}_{name}.ms"
@@ -1064,6 +1066,12 @@ class VLBIObs:
             warnings.warn(f"{obs.project_code}: self-calibration stage failed: {exc}")
             return {}
 
+    def _can_image(self, obs: Observation) -> bool:
+        """Whether the backend of ``obs`` images its sources, with difmap or by itself."""
+        imager = getattr(obs._backend, "imager", None) or self.config.get("imaging", {}).get(
+            "imager", obs.clean.default_imager)
+        return (str(imager) == "difmap" and obs._backend.requires_data_files) or obs._backend.supports("image", "clean")
+
     def _image_all(self, obs: Optional[Observation] = None, *, force: bool = False, reimage: bool = False) -> dict:
         """Image every source of :meth:`imaging_sources` at the configured robust values.
 
@@ -1074,10 +1082,7 @@ class VLBIObs:
         """
         obs = obs or self._imaging_target()
         images: dict = {}
-        imager = getattr(obs._backend, "imager", None) or self.config.get("imaging", {}).get(
-            "imager", obs.clean.default_imager)
-        difmap_imager = str(imager) == "difmap" and obs._backend.requires_data_files
-        if not difmap_imager and not obs._backend.supports("image", "clean"):
+        if not self._can_image(obs):
             logger.warning("imaging skipped: backend {} does not implement image.clean", obs._backend.kind)
             return images
         robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
