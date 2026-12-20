@@ -1072,17 +1072,6 @@ class VLBIObs:
             "imager", obs.clean.default_imager)
         return (str(imager) == "difmap" and obs._backend.requires_data_files) or obs._backend.supports("image", "clean")
 
-    @staticmethod
-    def _session_images_final(obs: Observation) -> bool:
-        """Whether a calibrator's self-calibration session images it the way the final imaging would: then its
-        session images are its final ones. Not by default: the session keeps the self-calibration's model size
-        (``[selfcal].model_components``), the final images grow theirs (``[imaging].max_components``)."""
-        from .backends.difmap import imaging_settings, method_keywords
-        from .namespaces import session_imaging_settings
-        config = getattr(obs, "config", None) or {}
-        final = imaging_settings(config.get("imaging", {}), "calibrator")
-        return method_keywords(session_imaging_settings(config)) == method_keywords(final)
-
     def _image_all(self, obs: Optional[Observation] = None, *, force: bool = False, reimage: bool = False) -> dict:
         """Image every source of :meth:`imaging_sources` at the configured robust values.
 
@@ -1097,15 +1086,12 @@ class VLBIObs:
             logger.warning("imaging skipped: backend {} does not implement image.clean", obs._backend.kind)
             return images
         robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
-        # The session images keep the self-calibration's model size; the final ones grow theirs.
-        same_settings = self._session_images_final(obs)
         for name in self.imaging_sources(obs):
             # ``reimage``: the calibration changed since the self-cal session made its images.
             # The calibration changed after the self-calibration sessions (the amplitude corrections the
             # calibrators agree on): their session images no longer show the final data.
             fresh = not getattr(obs, "_chain_changed_after_selfcal", False)
-            if not reimage and fresh and same_settings and name in obs._selfcal_results \
-                    and obs._selfcal_results[name].images:
+            if not reimage and fresh and name in obs._selfcal_results and obs._selfcal_results[name].images:
                 images[name] = ImageSet(obs._selfcal_results[name].images)   # imaged in its difmapy session
                 obs._state.mark_complete(f"clean_{name}", outputs=[i.paths.get("fits", "") for i in images[name]])
                 continue

@@ -3879,22 +3879,6 @@ def _write_image_report(path: Path, report: dict, settings: Optional[dict] = Non
 _write_search_report = _write_image_report
 
 
-def session_imaging_settings(config: dict) -> dict:
-    """The imaging settings of a calibrator's self-calibration session: ``[imaging]``'s, with the model size of the
-    self-calibration (``[selfcal].model_components``, each component only when it gains enough on its own).
-
-    The model pass measures the calibrators' structure from these images, so the calibration does not depend on how
-    far the final images grow their models (``[imaging].max_components``, ``component_patience``); the final
-    imaging makes the calibrators' images again when its settings differ (:meth:`vlbipy.vlbiobs.VLBIObs._image_all`).
-    """
-    from ..backends import difmap
-    config = config or {}
-    settings = difmap.imaging_settings(config.get("imaging", {}), "calibrator")
-    components = config.get("selfcal", {}).get("model_components", difmap.DEFAULT_SELFCAL_COMPONENTS)
-    settings.update(max_components=int(components or 1), component_patience=0)
-    return settings
-
-
 def _self_calibrated_sources(obs) -> set:
     """The sources the self-calibration stage solves on (fringe finders, phase-reference sources): the calibrator
     role of :func:`vlbipy.backends.difmap.imaging_settings`."""
@@ -4081,7 +4065,7 @@ class SelfcalNamespace(Namespace):
         step = f"selfcal_{src}"
         cfg = self._config()
         img_cfg = obs.config.get("imaging", {})
-        settings = session_imaging_settings(obs.config)
+        settings = difmap.imaging_settings(img_cfg, "calibrator")
         settings.update({key: kwargs.pop(key) for key in settings if key in kwargs})
         should_run = obs._state.should_run(step, force=force)
         _require_current_selfcal(obs, settings, sources=() if should_run else (src,))
@@ -4122,7 +4106,7 @@ class SelfcalNamespace(Namespace):
             time_amplitude=str(cfg.get("time_amplitude", "scan") or ""),
             time_amplitude_min_improvement=float(cfg.get("time_amplitude_min_improvement", 0.01)),
             model_components=int(kwargs.pop("model_components",
-                                            cfg.get("model_components", difmap.DEFAULT_SELFCAL_COMPONENTS)) or 1),
+                                            cfg.get("model_components", difmap.DEFAULT_MAX_COMPONENTS)) or 1),
             structure_components=int(cfg.get("structure_components", 3) or 0),
             max_anchor_shift=float(cfg.get("max_anchor_shift", difmap.MAX_ANCHOR_SHIFT) or 0.0),
             **{**_search_settings(img_cfg), **kwargs})
@@ -4420,8 +4404,7 @@ class SelfcalNamespace(Namespace):
                 report = difmap.refine_from_check_source(
                     split, str(self._backend.ms_path(self._code)), str(out_dir / f"{self._code}.{name}"),
                     solint=str(cfg.get("check_solint", "30min")), min_snr=float(cfg.get("check_min_snr", 20.0)),
-                    max_components=int(cfg.get("model_components", difmap.DEFAULT_SELFCAL_COMPONENTS) or 1),
-                    component_sigma=settings["component_sigma"],
+                    max_components=settings["max_components"], component_sigma=settings["component_sigma"],
                     component_improvement=settings["component_improvement"])
             except StaleCalibrationError:
                 raise

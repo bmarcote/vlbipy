@@ -401,13 +401,10 @@ method = "modelfit"
 calibrator_method = ""       # "" = method; "clean": the fringe finders and phase calibrators are self-calibrated by
                              # hybrid mapping (windowed CLEAN + phase self-cal cycles; amplitudes and time curve
                              # against the CLEAN model) and imaged with CLEAN, the targets keep method
-max_components = 40          # of the final images' models; each component past the first only when the residual
-                             # peaks at component_sigma x rms and the reduced chi-squared drops by
-                             # component_improvement (most sources stop at 4-12 on their own; RSM07 3C345 at 20-26)
+max_components = 5           # each component past the first only when the residual peaks at component_sigma x rms
+                             # and the reduced chi-squared drops by component_improvement
 component_sigma = 5.0
 component_improvement = 0.01
-component_patience = 2       # components in a row allowed to gain less, for a later one that gains enough; the
-                             # model goes back to the last that did when none comes
 epoch_workers = "auto"
 epoch_memory_fraction = 0.6
 mapsize = 8192               # difmapy: width in pixels of the map the images are made on (the FITS keeps the
