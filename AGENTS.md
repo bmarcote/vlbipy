@@ -84,6 +84,11 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - Each pass also carries the whole SYSCAL / GAIN_CURVE: only the rows of the passes a set uses, once per antenna,
   subband and time. One pass: the import is unchanged, byte for byte (RSM07).
 - `<code>.mms` is written last: its root `table.dat` is what marks an import as complete.
+- Run checked (2026-12-20): splits of the three phase centres have the target's flags (identical), weights (2e-5) and
+  tables; 39 min, no CASA. J1029B, once a "phase calibrator" at S/N 83, was noise self-calibrated on 1% of its data (3
+  antennas); with the target's calibration no scan reaches 5 sigma. Doubt any S/N that rests on so little data.
+- The archive's new `es116a.antab` has real Tsys for ME (a-priori scale right to 1%; before, a placeholder) but `FT = 1`
+  for every station: UR then needs x2.4 and T6 x1.3 from the self-calibration, as their old `FT` (5.49, 1.885) says.
 - FIELD keeps every source in every set (same field ids, so the recorded chains can be shared); `metadata` lists
   only those with rows, which is what keeps the phase centres out of the calibration.
 

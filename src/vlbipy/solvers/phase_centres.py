@@ -38,6 +38,8 @@ TIME_TOLERANCE = 0.01
 MIN_OVERLAP = 0.5
 #: Repeated visibilities compared, spread over all of them, to make sure that they are the same data.
 COMPARED_ROWS = 64
+#: Rows whose flags and weights are copied at a time (~100 MB with 64 channels and 4 correlations).
+BLOCK_ROWS = 16384
 #: Columns that flagging and reweighting change.
 STATE_COLUMNS = ("WEIGHT", "SIGMA", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM")
 
@@ -198,50 +200,72 @@ def copy_state_job(*, path: str, segments: list[dict], reference: list[dict], co
     stats = {"rows": 0, "unmatched": 0, "samples": 0, "flagged_before": 0, "flagged_after": 0}
     handles: dict = {}
     out = open_table(path, readonly=False, engine=engine)
+
+    def opened(run: dict):
+        if run["path"] not in handles:
+            handles[run["path"]] = open_table(run["path"], engine=engine)
+        return handles[run["path"]]
+
     try:
         for segment in segments:
-            start, nrow, origin = int(segment["start"]), int(segment["nrow"]), float(segment["t_min"])
-            own = read_run(out, start, nrow, small + ["FLAG"])
+            origin = float(segment["t_min"])
             runs = [r for r in reference if r["ddid"] == segment["ddid"] and r["t_min"] <= segment["t_max"] + 1.0
                     and r["t_max"] >= segment["t_min"] - 1.0]
-            pieces = []
-            for run in runs:
-                if run["path"] not in handles:
-                    handles[run["path"]] = open_table(run["path"], engine=engine)
-                pieces.append(read_run(handles[run["path"]], int(run["start"]), int(run["nrow"]),
-                                       small + ["FLAG"] + columns))
-            flag = np.array(own["FLAG"], dtype=bool)
-            matched = np.zeros(nrow, dtype=bool)
-            if pieces:
-                theirs = {c: np.concatenate([p[c] for p in pieces]) for c in pieces[0]}
-                keys = _row_keys(theirs["TIME"], theirs["ANTENNA1"], theirs["ANTENNA2"], origin)
-                order = np.argsort(keys, kind="stable")
-                wanted = _row_keys(own["TIME"], own["ANTENNA1"], own["ANTENNA2"], origin)
-                position = np.minimum(np.searchsorted(keys[order], wanted), keys.size - 1)
-                source = order[position]
-                matched = keys[source] == wanted
-                before = int(flag.sum())
-                flag[matched] |= np.asarray(theirs["FLAG"], dtype=bool)[source[matched]]
-                for column in columns:
-                    values = np.array(theirs[column][source])
-                    if not matched.all():
-                        values[~matched] = read_run(out, start, nrow, [column])[column][~matched]
-                    out.putcol(column, values, start)
-            else:
-                before = int(flag.sum())
-            flag[~matched] = True
-            out.putcol("FLAG", flag, start)
-            out.putcol("FLAG_ROW", flag.reshape(nrow, -1).all(axis=1), start)
-            stats["rows"] += nrow
-            stats["unmatched"] += int((~matched).sum())
-            stats["samples"] += int(flag.size)
-            stats["flagged_before"] += before
-            stats["flagged_after"] += int(flag.sum())
+            # Where each integration and baseline of the reference is; the large columns are read block by block.
+            places = []
+            for number, run in enumerate(runs):
+                ids = read_run(opened(run), int(run["start"]), int(run["nrow"]), small)
+                places.append((_row_keys(ids["TIME"], ids["ANTENNA1"], ids["ANTENNA2"], origin),
+                               np.full(int(run["nrow"]), number), np.arange(int(run["nrow"]))))
+            keys, number, row = (np.concatenate(p) for p in zip(*places)) if places else (np.zeros(0, np.int64),) * 3
+            order = np.argsort(keys, kind="stable")
+            keys, number, row = keys[order], number[order], row[order]
+            end = int(segment["start"]) + int(segment["nrow"])
+            for start in range(int(segment["start"]), end, BLOCK_ROWS):
+                _copy_block(out, start, min(BLOCK_ROWS, end - start), origin, (keys, number, row), runs, opened,
+                            columns, stats)
     finally:
         out.close()
         for handle in handles.values():
             handle.close()
     return stats
+
+
+def _copy_block(out, start: int, nrow: int, origin: float, places: tuple, runs: list[dict], opened, columns: list[str],
+                stats: dict) -> None:
+    """:func:`copy_state_job` for ``nrow`` consecutive rows; ``places`` is the sorted key, the run and the row in it
+    of every row of the reference."""
+    from .msio import read_run
+    keys, number, row = places
+    own = read_run(out, start, nrow, ["TIME", "ANTENNA1", "ANTENNA2", "FLAG"])
+    flag = np.array(own["FLAG"], dtype=bool)
+    stats["flagged_before"] += int(flag.sum())
+    wanted = _row_keys(own["TIME"], own["ANTENNA1"], own["ANTENNA2"], origin)
+    position = np.minimum(np.searchsorted(keys, wanted), max(keys.size - 1, 0))
+    matched = keys[position] == wanted if keys.size else np.zeros(nrow, dtype=bool)
+    values: dict = {}
+    if matched.any() and not matched.all():              # rows without a counterpart keep their weights
+        values = {c: np.array(v) for c, v in read_run(out, start, nrow, columns).items() if c in columns}
+    for n in np.unique(number[position[matched]]):
+        mine = np.flatnonzero(matched & (number[position] == n)) if keys.size else np.zeros(0, int)
+        there = row[position[mine]]
+        first, last = int(there.min()), int(there.max())
+        theirs = read_run(opened(runs[n]), int(runs[n]["start"]) + first, last - first + 1, ["FLAG"] + columns)
+        flag[mine] |= np.asarray(theirs["FLAG"], dtype=bool)[there - first]
+        for column in columns:
+            source = np.asarray(theirs[column])
+            if column not in values:
+                values[column] = np.zeros((nrow,) + source.shape[1:], dtype=source.dtype)
+            values[column][mine] = source[there - first]
+    flag[~matched] = True
+    for column, data in values.items():
+        out.putcol(column, data, start)
+    out.putcol("FLAG", flag, start)
+    out.putcol("FLAG_ROW", flag.reshape(nrow, -1).all(axis=1), start)
+    stats["rows"] += nrow
+    stats["unmatched"] += int((~matched).sum())
+    stats["samples"] += int(flag.size)
+    stats["flagged_after"] += int(flag.sum())
 
 
 def follow_reference(ms, main_ms, source: str, reference: str, *, flag_version: str = "",
