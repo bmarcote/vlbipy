@@ -130,6 +130,10 @@ class ImportDataNamespace(Namespace):
                                                                     **options)
             if in_place:
                 kwargs["antab"] = obs._observatory_handler.antab_to_load(file_list, obs.work_dir, **options)
+            # Of several phase centres, the declared target is the one to calibrate with the calibrators; an in-beam
+            # source declared as a calibrator stays with it.
+            kwargs.setdefault("prefer", [s.name for s in obs.sources.targets])
+            kwargs.setdefault("keep", [s.name for s in obs.sources.calibrators])
             self._backend.data.import_data(self._code, obs.sources.names, scan_gap=scan_gap,
                                            files=file_list, delete=force,
                                            zarr_store=imp_cfg.get("zarr_store", False),
@@ -4501,6 +4505,45 @@ class ExportNamespace(Namespace):
         if not cfg.get("average_targets", True):
             return "", 1
         return timebin, int(cfg.get("target_channel_average", 4))
+
+    def phase_centres(self, *, force: bool = False) -> dict[str, str]:
+        """Calibrate and split the other phase centres of the target's pointing (:mod:`vlbipy.solvers.phase_centres`).
+
+        Run once the calibration is final: each takes the flags, weights and every table of its reference (the
+        source of the same pointing in the main measurement set), and is averaged like it. One that already has
+        the current calibration is left as it is unless ``force``. No primary-beam correction is applied yet.
+
+        Returns
+        -------
+        dict
+            ``{source: path of its split}`` of those made now; one that fails is a warning.
+        """
+        from ..errors import StaleCalibrationError
+        from ..solvers import phase_centres
+        obs = self._obs
+        record = phase_centres.load_record(obs.work_dir) if self._backend.requires_data_files else {}
+        if not record or not self._backend.supports("export", "phase_centre"):
+            return {}
+        products: dict[str, str] = {}
+        for name, centre in record.items():
+            reference = centre["reference"]
+            splits = [Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{n}.ms" for n in (name, reference)]
+            try:
+                signature = phase_centres.reference_signature(self._backend.ms_path(self._code), reference, splits[1])
+                if not force and centre.get("calibrated_as") == signature and splits[0].is_dir():
+                    continue
+                timebin, chanbin = self.averaging(reference)
+                products[name] = self._backend.export.phase_centre(self._code, name, reference, centre["ms"],
+                                                                   timebin=timebin, chanbin=chanbin,
+                                                                   metadata=obs.metadata)
+                _flag_split_subarrays(obs, reference, products[name])
+                centre["calibrated_as"] = signature
+                phase_centres.save_record(obs.work_dir, record)
+            except StaleCalibrationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one phase centre must not lose the others
+                warnings.anomaly(f"{self._code}: could not calibrate the phase centre {name} as {reference}: {exc}")
+        return products
 
     def calibrators(self, **kwargs) -> dict[str, str]:
         """Split only the calibrators (fringe finders and phase calibrators)."""

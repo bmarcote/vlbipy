@@ -38,6 +38,7 @@ from typing import Optional
 import numpy as np
 
 from ..logging_utils import get_logger
+from .phase_centres import pass_names
 
 logger = get_logger()
 
@@ -681,7 +682,8 @@ def read_idi_setup(idi_files: list) -> dict:
         ``eff_chan_bw`` (per spw, Hz), ``vis_scale``, ``weightyp`` (WEIGHTYP or the correlator default, else
         ""), ``correlator`` (primary CORRELAT, "VLBA" for VLBA data without one), ``uv_data_has_weights``,
         ``ref_freq`` (REF_FREQ, Hz), ``chan_freq`` ((nspw, nchan) Hz), ``nfield_from_source_table``,
-        ``source_ids`` (SOURCE_ID values of the first file).
+        ``source_ids`` (SOURCE_ID values of the first file), ``field_names`` and ``field_directions`` ((nfield, 2)
+        rad), by FIELD_ID.
     """
     if not idi_files:
         raise ValueError("no FITS-IDI files")
@@ -715,6 +717,9 @@ def read_idi_setup(idi_files: list) -> dict:
                   "chan_freq": np.asarray(spw["chan_freq"], dtype=np.float64).reshape(-1, spw["nchan"]),
                   "nfield_from_source_table": max([i if i != -1 else 1 for i in source_ids] + [0]),
                   "source_ids": source_ids})
+    fields = _field_rows(first, 0.0)
+    setup.update({"field_names": [str(n) for n in fields["NAME"]],
+                  "field_directions": np.array([np.asarray(d, dtype=np.float64).reshape(-1)[:2] for d in fields["DIR"]])})
     # NO_LEVELS of every ANTENNA table -> the MS antenna id, as the filler's digiLevels (missing -> 0,
     # an "unsupported" number of digitizer levels: no digital correction, no amplitude scaling).
     digi_levels: dict = {}
@@ -1306,6 +1311,15 @@ def _concatenate(target: dict, extra: dict) -> None:
         target[key] = list(target[key]) + list(value)
 
 
+def _without_repeated(target: dict, extra: dict) -> dict:
+    """The rows of ``extra`` whose antenna, subband and time ``target`` does not have yet (both ``{column: list}``):
+    every correlator pass carries the whole Tsys and gain-curve tables of the experiment."""
+    keys = [k for k in ("ANTENNA_ID", "FEED_ID", "SPECTRAL_WINDOW_ID", "TIME") if k in target and k in extra]
+    known = set(zip(*(np.asarray(target[k]).tolist() for k in keys)))
+    new = [i for i, key in enumerate(zip(*(np.asarray(extra[k]).tolist() for k in keys))) if key not in known]
+    return {column: [values[i] for i in new] for column, values in extra.items()}
+
+
 def write_subtables(idi_files: list, ms_dir, setup: dict, summary: dict, *, specframe: str = "GEO",
                     history_params: Optional[dict] = None) -> list[str]:
     """Write every subtable of the first part of the Multi-MS into the existing directory ``ms_dir``.
@@ -1343,6 +1357,7 @@ def write_subtables(idi_files: list, ms_dir, setup: dict, summary: dict, *, spec
     if frame not in SPECTRAL_FRAMES:
         raise ValueError(f"specframe {specframe!r} invalid; use one of {sorted(SPECTRAL_FRAMES)}")
     files = [scan_idi_file(path) for path in idi_files]
+    passes = pass_names(idi_files)
     layouts = [_file_layout(one) for one in files]
     for k, later in enumerate(files[1:], start=1):
         _check_later_file(files[0], later, k)
@@ -1442,7 +1457,10 @@ def write_subtables(idi_files: list, ms_dir, setup: dict, summary: dict, *, spec
             return rows
         for k in range(1, len(files)):
             if _first(files[k], source) is not None:
-                _concatenate(rows, rows_of(k))
+                later = rows_of(k)
+                if name in ("SYSCAL", "GAIN_CURVE") and passes[k] != passes[0]:
+                    later = _without_repeated(rows, later)
+                _concatenate(rows, later)
         return rows
 
     syscal = merged("SYSCAL", lambda k: _syscal_rows(files[k], layouts[k], _antenna_numbering(files[k])))

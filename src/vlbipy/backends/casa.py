@@ -721,6 +721,13 @@ class CasaDataOps(DataOps):
             if space_available_gb(work_dir) < needed:
                 raise BackendError(f"not enough disk space in {work_dir} to create the "
                                    f"{'MMS' if mms else 'MS'} (~{needed:.0f} GB needed)")
+            from ..solvers.phase_centres import pass_names
+            passes = sorted(set(pass_names(files)))
+            if len(passes) > 1:
+                warnings.anomaly(f"{project_code}: files of {len(passes)} correlator passes ({', '.join(passes)}): "
+                                 "importfitsidi concatenates them, so whatever they repeat (the calibrators, with "
+                                 "several phase centres) is in the data once per pass. Use the dask-ms backend, or "
+                                 "give the files of one pass in [import].files")
             logger.info("importfitsidi: {} file(s) -> {}", len(files), plain_ms)
             self.backend.tasks.importfitsidi(vis=str(plain_ms), fitsidifile=[str(f) for f in files],
                                              constobsid=True, scanreindexgap_s=float(scan_gap),

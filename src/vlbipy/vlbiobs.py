@@ -521,7 +521,10 @@ class VLBIObs:
         for observation in self._observations:
             self._require_imaging_policy(observation)
         from .campaign import combine_epochs
-        return combine_epochs(self, force=force)
+        report = combine_epochs(self, force=force)
+        for observation in self._observations:              # the joint model refined the calibration of each epoch
+            self._image_phase_centres(observation)
+        return report
 
     def run(self, *, force: bool = False, scratch: bool = False, from_step: str = "",
             restore_flags: bool = False) -> dict:
@@ -731,6 +734,7 @@ class VLBIObs:
             # A structured phase calibrator: its model goes into the fringe fit, and everything after it is
             # derived again (and self-calibrated against that model).
             images = self._model_calibration(force=force) or images
+            images.update(self._image_phase_centres(force=force))
         for obs in self._observations:
             self._final_corrected(obs)
         for obs in self._observations:
@@ -869,6 +873,12 @@ class VLBIObs:
                 expanded.append(obs)
                 continue
             labels = [freq.band_label(spws) for spws in bands]
+            if obs._backend.requires_data_files:
+                from .solvers.phase_centres import load_record
+                centres = load_record(obs.work_dir)
+                if centres:
+                    warnings.anomaly(f"{obs.project_code}: the phase centres {', '.join(centres)} are not calibrated "
+                                     "nor imaged in data of several frequency bands")
             warnings.warn(f"{obs.project_code}: the subbands form {len(bands)} frequency bands "
                           f"({', '.join(labels)}); each band is calibrated independently as "
                           + ", ".join(f"{obs.project_code}_{label}" for label in labels))
@@ -940,7 +950,33 @@ class VLBIObs:
         self._selfcal_then_split(obs, force=force)
         self._calibrated_diagnostics(obs)
         images = self._image_all(obs, force=force)
+        images.update(self._image_phase_centres(obs, force=force))
         self._final_plots(obs)
+        return images
+
+    def _image_phase_centres(self, obs: Optional[Observation] = None, *, force: bool = False) -> dict:
+        """Calibrate the other phase centres of the target's pointing as the target, now that its calibration is
+        final (:meth:`ExportNamespace.phase_centres`), and image them like it. ``{source: images}``."""
+        from .solvers.phase_centres import load_record
+        obs = obs or self._imaging_target()
+        record = load_record(obs.work_dir) if obs._backend.requires_data_files else {}
+        if not record:
+            return {}
+        made, images = obs.export.phase_centres(force=force), {}
+        robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
+        for name, centre in record.items():
+            split = Path(obs.work_dir) / "calibrated_data" / f"{obs.project_code}_{name}.ms"
+            if not split.is_dir() or not (obs._state.should_run(f"clean_{name}", force=force) or name in made):
+                continue
+            try:
+                images[name] = obs.clean(target=name, robust=robust)
+                logger.info("phase centre {}: {:.1f} arcsec from {}; its flux densities are not corrected for the "
+                            "primary beams of the antennas", name, centre["separation_arcsec"], centre["reference"])
+            except StaleCalibrationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - imaging failure must not abort the run
+                obs._state.mark_failed(f"clean_{name}", str(exc))
+                warnings.warn(f"imaging {name} failed: {exc}")
         return images
 
     def _calibrated_diagnostics(self, obs: Optional[Observation] = None) -> None:

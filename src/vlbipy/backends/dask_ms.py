@@ -590,7 +590,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False, mms: bool = True,
                     zarr_store: bool = False, workers: Optional[int] = None, antab: Optional[dict] = None,
-                    **kwargs) -> None:
+                    prefer=(), keep=(), **kwargs) -> None:
         """Import FITS-IDI files natively (:func:`vlbipy.solvers.idi_import.import_fitsidi`) and optionally
         convert the measurement set to a dask-ms store.
 
@@ -622,6 +622,9 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             Worker processes writing the parts (native import only).
         antab : dict
             Arguments of :meth:`load_antab`: the Tsys and gain curves to load once the visibilities are in.
+        prefer, keep : iterable of str
+            Of sources correlated at several phase centres of one pointing, those that stay in the measurement set
+            of the project; the others get one each (:func:`vlbipy.solvers.phase_centres.divide_rows`).
         """
         store = self.backend.store_path(project_code)
         if store.is_dir() and not self._has_ms(project_code) and not delete:
@@ -632,7 +635,10 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         plain_ms = self.work_dir / f"{project_code}.ms"
         if mms and files and (delete or not (is_complete_table(target) or is_complete_table(plain_ms))):
             # A previous MMS's flag versions too: they would be restorable over the new import's rows.
-            for stale in (target, plain_ms, target.with_name(f"{target.name}.flagversions")):
+            from ..solvers.phase_centres import load_record
+            own = [self.work_dir / centre["ms"] for centre in load_record(self.work_dir).values()]
+            for stale in (target, plain_ms, target.with_name(f"{target.name}.flagversions"), *own,
+                          *(path.with_name(f"{path.name}.flagversions") for path in own)):
                 if stale.exists():
                     # A leftover plain MS must not divert a fresh import to the CASA partition path
                     # (it may be an interrupted import's corrupt remain); re-import from the files.
@@ -640,7 +646,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                     shutil.rmtree(stale)
             try:
                 with _NATIVE_IMPORT_LOCK:
-                    self._import_fitsidi_native(project_code, files, target, float(scan_gap), workers)
+                    self._import_fitsidi_native(project_code, files, target, float(scan_gap), workers,
+                                                prefer=prefer, keep=keep)
             except NotImplementedError as exc:
                 warnings.warn(f"{project_code}: {exc}; importing with CASA instead")
                 shutil.rmtree(target, ignore_errors=True)          # drop any partial import
@@ -687,8 +694,9 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                                  "run again with --replace-tsys)")
 
     def _import_fitsidi_native(self, project_code: str, files: list[str], target: Path, scan_gap: float,
-                               workers: Optional[int]) -> None:
-        """Write ``<code>.mms`` with the native FITS-IDI import and save the as-imported flags."""
+                               workers: Optional[int], *, prefer=(), keep=()) -> None:
+        """Write ``<code>.mms`` (and one Multi-MS per other phase centre) with the native FITS-IDI import and save
+        the as-imported flags."""
         from ..solvers.idi_import import import_fitsidi
         idi_size_gb = sum(Path(f).stat().st_size for f in files) / 1e9
         # The Multi-MS is written once (no transient plain MS): ~the size of the FITS-IDI data.
@@ -696,13 +704,15 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         if space_available_gb(self.work_dir) < needed:
             raise BackendError(f"not enough disk space in {self.work_dir} to create the MMS "
                                f"(~{needed:.0f} GB needed)")
-        import_fitsidi([str(f) for f in files], target, scan_gap=scan_gap, workers=workers)
+        report = import_fitsidi([str(f) for f in files], target, scan_gap=scan_gap, workers=workers, prefer=prefer,
+                                keep=keep)
         # Keep the flags the import itself made (zero-weight data): a later reset returns to this state.
-        try:
-            self.backend.tasks.flagmanager(vis=str(target), mode="save", versionname=IMPORT_FLAG_VERSION,
-                                           comment="flags as imported", merge="replace")
-        except RuntimeError as exc:
-            logger.warning("could not save the as-imported flags of {} ({})", target.name, exc)
+        for written in [target] + [target.with_name(c["ms"]) for c in report["phase_centres"].values()]:
+            try:
+                self.backend.tasks.flagmanager(vis=str(written), mode="save", versionname=IMPORT_FLAG_VERSION,
+                                               comment="flags as imported", merge="replace")
+            except RuntimeError as exc:
+                logger.warning("could not save the as-imported flags of {} ({})", written.name, exc)
 
     # -- data access --
     def _store_datasets(self, project_code: str) -> list:
@@ -1517,6 +1527,37 @@ class DaskMsExportOps(CasaExportOps):
             snapshot_flags(str(target))      # reference for flag.from_split after difmapy editing
         except Exception as exc:  # noqa: BLE001 - the snapshot is a convenience, not a product
             logger.debug("could not snapshot the flags of {}: {}", target, exc)
+        return str(target)
+
+    def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, chanbin: int = -1,
+                     timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+        """Split the phase centre ``source`` from its own measurement set ``ms`` (a name in the working directory),
+        calibrated as ``reference`` (:func:`vlbipy.solvers.phase_centres.follow_reference`)."""
+        from ..interactive import snapshot_flags
+        from ..solvers.phase_centres import follow_reference
+        from ..solvers.split import split
+        seconds = _timebin_seconds(timebin)
+        if seconds is None:
+            raise BackendError(f"{project_code}: cannot average {source} in time by {timebin!r}")
+        own, target = self.work_dir / ms, self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
+        if not is_complete_table(own):
+            raise BackendError(f"{project_code}: {own} (phase centre {source}) is missing or incomplete; import again")
+        try:
+            stats = follow_reference(own, self.backend.ms_path(project_code), source, reference,
+                                     flag_version=IMPORT_FLAG_VERSION)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            split(own, target, source, column="CORRECTED_DATA",
+                  chanbin=self._split_width(project_code, chanbin, metadata), timebin=seconds)
+        except (RuntimeError, ValueError) as exc:
+            raise BackendError(f"{project_code}: could not calibrate the phase centre {source}: {exc}") from exc
+        samples = max(stats["samples"], 1)
+        logger.info("phase centre {}: flags, weights and {} table(s) of {} ({}); flagged {:.1%} -> {:.1%}", source,
+                    len(stats["tables"]), reference, ", ".join(stats["tables"]), stats["flagged_before"] / samples,
+                    stats["flagged_after"] / samples)
+        if stats["unmatched"]:
+            warnings.warn(f"{project_code}: {stats['unmatched']} of {stats['rows']} rows of {source} have no "
+                          f"counterpart in {reference}; flagged, their calibration is not known")
+        snapshot_flags(str(target))
         return str(target)
 
     @staticmethod

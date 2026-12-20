@@ -19,6 +19,9 @@ SIGMA):
   FLAG_ROW = every sample flagged;
 * SCAN_NUMBER restarts whenever a field's integrations are more than ``scan_gap`` seconds apart.
 
+Files of several correlator passes (one per phase centre) are not simply concatenated: each visibility is kept once
+and every phase centre other than the target gets a Multi-MS of its own (:mod:`vlbipy.solvers.phase_centres`).
+
 DiFX and VLBA correlator output (``WEIGHTYP = CORRELAT``) gets the filler's digital corrections
 (:func:`convert_block`): the van-Vleck correction of the autocorrelation spectra (``rho_2``/``rho_4``
 per the antennas' NO_LEVELS, skipped when the primary HDU sets VANVLECK), the amplitude factor
@@ -651,7 +654,8 @@ def _read_checkpoint(checkpoint: Path, digest: str) -> Optional[dict]:
 # The whole import
 # ---------------------------------------------------------------------------
 def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Optional[int] = None,
-                   workers: Optional[int] = None, specframe: str = "GEO", overwrite: bool = False) -> dict:
+                   workers: Optional[int] = None, specframe: str = "GEO", overwrite: bool = False, prefer=(),
+                   keep=()) -> dict:
     """Convert FITS-IDI files into the Multi-MS ``mms`` (``importfitsidi(constobsid=True, scanreindexgap_s=
     scan_gap, specframe=specframe)`` + ``partition(createmms=True)``).
 
@@ -668,16 +672,19 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
         (scan, subband) pairs).
     workers : int
         Worker processes writing parts (default: the pool's size).
+    prefer, keep : iterable of str
+        With several phase centres: the sources to leave in ``mms`` as the target of their pointing, and those that
+        stay in it in any case (:func:`vlbipy.solvers.phase_centres.divide_rows`).
 
     Returns
     -------
     dict
-        ``rows``, ``parts``, ``scans``, ``seconds``.
+        ``rows``, ``parts``, ``scans``, ``seconds``, ``repeated`` (rows left out because an earlier correlator pass
+        has them) and ``phase_centres`` (what :data:`vlbipy.solvers.phase_centres.RECORD_FILENAME` holds: the
+        sources written to ``<stem of mms>_<source>.mms`` beside ``mms``).
     """
-    from ..casacore_format.aipsio import TableRef
-    from ..casacore_format.tabledat import read_table_dat, write_concat_dat, write_table_dat
-    from ..casacore_format.writer import write_table_info
-    from .idi_subtables import read_idi_setup, write_part_history, write_subtables
+    from . import phase_centres
+    from .idi_subtables import read_idi_setup
 
     started = _time.perf_counter()
     mms = Path(mms)
@@ -690,6 +697,70 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
         raise NotImplementedError(f"unsupported FITS-IDI WEIGHTYP {setup['weightyp']!r}")
     tables = uv_tables(idi_files)
     index = read_index(tables, setup)
+    options = {"scan_gap": float(scan_gap), "nparts": nparts, "workers": workers, "specframe": specframe}
+    files = [str(f) for f in idi_files]
+    stems = phase_centres.pass_names(files)
+    passes = sorted(set(stems), key=stems.index)
+    if len(passes) == 1:
+        report = _write_mms(mms, files, tables, index, setup, **options)
+        report.update(seconds=_time.perf_counter() - started, repeated=0, phase_centres={})
+        phase_centres.save_record(mms.parent, {})                # of an earlier import with more files
+        _log_import(report, mms, files)
+        return report
+
+    path_pass = {path: passes.index(stem) for path, stem in zip(files, stems)}
+    table_pass = np.array([path_pass[table["path"]] for table in tables], dtype=np.int64)
+    row_pass = table_pass[index["table"]]
+    names, directions = setup["field_names"], setup["field_directions"]
+    division = phase_centres.divide_rows(index, row_pass, names, prefer=prefer, keep=keep)
+    repeated = int(division["repeated"][0].size) * int(setup["nif"])
+    if repeated:
+        phase_centres.check_repeated(tables, index, division["repeated"], [t["path"] for t in tables])
+        logger.info("importfitsidi[native]: {} of {} rows are in an earlier correlator pass too (the calibrators of "
+                    "every phase centre): each visibility is imported once", repeated,
+                    int(index["time"].size) * int(setup["nif"]))
+
+    def write(path: Path, rows: np.ndarray) -> dict:
+        # The small tables of the passes these rows come from: each pass repeats the Tsys and the gain curves.
+        mine = [f for f in files if path_pass[f] in set(np.unique(row_pass[rows]).tolist())]
+        return _write_mms(path, mine, tables, {key: values[rows] for key, values in index.items()}, setup,
+                          whole_files=rows.size == index["time"].size, **options)
+
+    # The other phase centres first: <code>.mms is what tells a later run that the import is complete.
+    record = {}
+    for field, rows in division["centres"].items():
+        reference = division["reference"][field]
+        path = mms.with_name(f"{mms.stem}_{names[field]}{mms.suffix}")
+        for stale in (path, path.with_name(f"{path.name}.flagversions")):
+            shutil.rmtree(stale, ignore_errors=True)
+        one = write(path, rows)
+        (ra, dec), (ra0, dec0) = np.degrees(directions[field]), np.degrees(directions[reference])
+        east = ((ra - ra0 + 180.0) % 360.0 - 180.0) * np.cos(np.radians(dec0))
+        record[names[field]] = {"ms": path.name, "reference": names[reference], "ra_deg": float(ra % 360.0),
+                                "dec_deg": float(dec), "rows": one["rows"],
+                                "separation_arcsec": 3600.0 * float(np.hypot(east, dec - dec0))}
+        logger.info("importfitsidi[native]: phase centre {} ({:.1f} arcsec from {}) -> {} ({} rows)", names[field],
+                    record[names[field]]["separation_arcsec"], names[reference], path.name, one["rows"])
+    phase_centres.save_record(mms.parent, record)
+    report = write(mms, division["main"])
+    report.update(seconds=_time.perf_counter() - started, repeated=repeated, phase_centres=record)
+    _log_import(report, mms, files)
+    return report
+
+
+def _log_import(report: dict, mms: Path, files: list) -> None:
+    logger.info("importfitsidi[native]: {} file(s) -> {} ({} rows in {} part(s), {} scans) in {:.1f}s", len(files),
+                mms.name, report["rows"], report["parts"], report["scans"], report["seconds"])
+
+
+def _write_mms(mms: Path, idi_files: list[str], tables: list[dict], index: dict, setup: dict, *, scan_gap: float,
+               nparts: Optional[int], workers: Optional[int], specframe: str, whole_files: bool = True) -> dict:
+    """Write the rows of ``index`` as the Multi-MS ``mms``, with the subtables of ``idi_files`` (which
+    ``whole_files`` says hold no other row); returns ``rows``, ``parts`` and ``scans``."""
+    from ..casacore_format.aipsio import TableRef
+    from ..casacore_format.tabledat import read_table_dat, write_concat_dat, write_table_dat
+    from ..casacore_format.writer import write_table_info
+    from .idi_subtables import write_part_history, write_subtables
     scans = scan_numbers(index["time"], index["field"], index["array"], float(scan_gap))
     nband = int(setup["nif"])
     nparts = int(nparts or 8)                      # partition's numsubms='auto' without an MPI cluster
@@ -701,11 +772,11 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
         jobs = [dict(part_index(index, chunks), path=str(submss / name), tables=tables, setup=setup)
                 for name, chunks in zip(names, parts)]
         reports = run_jobs("vlbipy.solvers.idi_import:write_part_job", jobs, workers,
-                           desc="importfitsidi: writing parts")
+                           desc=f"importfitsidi: writing {mms.name}")
         written = time_index_summary(index, setup, scans)
         first = submss / names[0]
         # In CASA's keyword order (write_subtables returns it; WEATHER and PHASE_CAL depend on the files).
-        subtables = write_subtables([str(f) for f in idi_files], first, setup, written, specframe=specframe,
+        subtables = write_subtables(idi_files, first, setup, written if whole_files else {}, specframe=specframe,
                                     history_params={"scanreindexgap_s": float(scan_gap)})
         for name in names:
             part = submss / name
@@ -732,11 +803,7 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
         logger.error("importfitsidi[native]: writing {} failed; removing the partial Multi-MS", mms)
         shutil.rmtree(mms, ignore_errors=True)
         raise
-    report = {"rows": total, "parts": len(names), "scans": int(np.unique(scans).size),
-              "seconds": _time.perf_counter() - started}
-    logger.info("importfitsidi[native]: {} file(s) -> {} ({} rows in {} part(s), {} scans) in {:.1f}s",
-                len(idi_files), mms.name, total, len(names), report["scans"], report["seconds"])
-    return report
+    return {"rows": total, "parts": len(names), "scans": int(np.unique(scans).size)}
 
 
 def time_index_summary(index: dict, setup: dict, scans: np.ndarray) -> dict:

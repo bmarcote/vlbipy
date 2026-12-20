@@ -195,7 +195,7 @@ def test_import_data_uses_the_native_fitsidi_import(tmp_path, monkeypatch):
     def fake_import(idi_files, mms, **kwargs):
         calls.update(files=list(idi_files), mms=str(mms), kwargs=kwargs)
         Path(str(mms)).mkdir(parents=True)
-        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0}
+        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0, "phase_centres": {}}
 
     monkeypatch.setattr("vlbipy.solvers.idi_import.import_fitsidi", fake_import)
     backend.data.import_data(PROJECT, [], files=files, scan_gap=20)
@@ -258,7 +258,7 @@ def test_killed_import_is_not_taken_for_a_finished_one(tmp_path, monkeypatch):
         calls.append(Path(mms).exists())
         Path(mms).mkdir()
         (Path(mms) / "table.dat").write_bytes(b"")
-        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0}
+        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0, "phase_centres": {}}
 
     monkeypatch.setattr("vlbipy.solvers.idi_import.import_fitsidi", fake_import)
     backend.data.import_data(PROJECT, [], files=files)
@@ -283,7 +283,7 @@ def test_native_imports_of_a_campaign_run_one_at_a_time(tmp_path, monkeypatch):
         (Path(mms) / "table.dat").write_bytes(b"")
         with lock:
             running[0] -= 1
-        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0}
+        return {"rows": 0, "parts": 0, "scans": 0, "seconds": 0.0, "phase_centres": {}}
 
     monkeypatch.setattr("vlbipy.solvers.idi_import.import_fitsidi", fake_import)
     threads = []

@@ -35,6 +35,7 @@ proprietary data, `--obsdate` if the date cannot be resolved). Products go into 
 | Path | Content |
 |---|---|
 | `CODE.ms` (Multi-MS) | imported data; CORRECTED_DATA written once, by the final apply |
+| `CODE_SOURCE.mms`, `.phase_centres.json` | dask-ms, several phase centres: one Multi-MS per position other than the target, and their list |
 | `caltables/`, `.caltables.json`, `callibs/` | calibration tables, the persisted chain, per-solve priors |
 | `plots/`, `plots/ai/` | diagnostic and calibration-table plots |
 | `ai/` | AI-mode reports (`*.prediagnostic.json`, `*.features.jsonl`, distribution flag lists) |
@@ -172,6 +173,12 @@ flagging restores its previous flags first. Every step keeps the flags it starts
 not flag on top of what the previous run's later steps flagged (`--scratch` implies it). On dask-ms every `apply` is
 deferred (readers apply the chain on the fly while they read DATA): CORRECTED_DATA is written only when a CASA task
 needs it or with `[calibration].write_corrected = true`.
+
+**Several phase centres** (dask-ms): `import_data` keeps the visibilities that the correlator passes repeat once and
+writes every position but the target's (the declared one, else the one with most data) to its own Multi-MS. Once the
+calibration is final they get the flags, weights and tables of the target (`obs.export.phase_centres()`), are split,
+and imaged as `clean_<source>`. Declare the target with `-t`, and an in-beam calibrator as a calibrator to keep it in
+the main set. No primary-beam correction yet: do not quote the flux densities of those sources as final.
 
 ## AI mode
 

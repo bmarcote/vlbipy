@@ -562,6 +562,14 @@ class Observation:
         if metadata is None or not metadata.source_names:
             return []
         dropped = self.sources.restrict_to(metadata.source_names)
+        if dropped and self._backend.requires_data_files:
+            from .solvers.phase_centres import load_record
+            centres = load_record(self.work_dir)
+            for name in [n for n in dropped if n in centres]:
+                logger.info("[{}] {} is another phase centre of the pointing of {}: in {}, calibrated and imaged as {} "
+                            "once its calibration is final", self.project_code, name, centres[name]["reference"],
+                            centres[name]["ms"], centres[name]["reference"])
+            dropped = [n for n in dropped if n not in centres]
         if dropped and not self.sources.names:
             # Every role is now empty, so the calibration has no source to solve on: almost always a
             # naming mismatch between the configuration and the data rather than a missing epoch.

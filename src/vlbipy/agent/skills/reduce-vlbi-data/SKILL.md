@@ -132,6 +132,14 @@ has strong, stable fringes; otherwise the minimum chain of scans, each sharing a
 Rank candidate scans by source strength first and antenna coverage second: a weak source that happens to have one
 more antenna gives a delay solution the later fringe fit cannot recover from.
 
+**Several phase centres:** one recording correlated at several positions in the beam comes as several correlator passes,
+each repeating the calibrator scans. Keep every visibility once (concatenating the passes counts the calibrators once
+per pass: wrong weights and S/N, no new information), calibrate with one target, and keep each other position in a
+data set of its own. They share the antennas, times and baselines of the target: give them its flags, weights and
+every calibration table (self-calibration included) and solve nothing on them. Simultaneous sources are not phase
+calibrators of each other by default. Away from the pointing centre, the flux density and the noise need the
+primary-beam correction of each antenna.
+
 ### S4 - A-priori flagging
 - Apply the correlator/station flags; check they do not remove long stretches that show good fringes (a wrong end time
   can extend for hours).

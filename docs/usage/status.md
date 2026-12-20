@@ -11,6 +11,7 @@ antennas, 4 × 64 channels) on the CASA backend unless noted.
 | Area | Notes |
 |---|---|
 | Import | FITS-IDI → Multi-MS; EVN archive download of data, `.antab` and `.uvflg` |
+| Several phase centres | dask-ms: repeated calibrators imported once, one Multi-MS per extra phase centre, calibrated and imaged as the target; no primary-beam correction ([EVN](../observatories/evn.md#several-phase-centres)) |
 | Inspection | antennas, scans, frequency setup, subband participation, baseline geometry |
 | Fringe SNR survey | per scan / antenna / polarization, with a scan × antenna matrix plot |
 | Antenna & scan selection | full-band coverage + SNR; linked covering set when no single scan works |
@@ -37,7 +38,8 @@ antennas, 4 × 64 channels) on the CASA backend unless noted.
 - **Imaging and self-calibration on the CASA backend** — `image.clean` is not
   written for CASA (`run()` skips it with a warning); use the dask-ms backend,
   which images and self-calibrates with difmapy.
-- **Spectral line, multi-phase-centre, pulsar binning** modes.
+- **Spectral line and pulsar binning** modes.
+- **Primary-beam correction** of the sources away from the pointing centre (several phase centres).
 - **Polarization calibration** (RL delay, RL phase, D-terms).
 - **AIPS backend** — component interfaces exist; every method is a stub.
 - **VLBA / LBA automatic download** — manual-download instructions only. The

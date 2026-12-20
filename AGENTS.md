@@ -73,6 +73,20 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   several jobs (ES116A, `_1_1` to `_4_1`) has embedded tables in the first file of each, without `FT`, and
   importfitsidi concatenates them: four contradictory Tsys per time, off by `1/FT` (UR 5.5) in three of them.
 
+## Several phase centres (ES116A, 2026-12-20) (solvers/phase_centres.py)
+
+- User's rules: data are never duplicated; every extra phase centre goes to its own MS/MMS; whatever calibrates the
+  target is applied to them in the same way before imaging; the primary-beam correction comes later, from a script of
+  theirs (one more table per phase centre, appended to the chain `follow_reference` records).
+- ES116A has four passes (`_1_1` to `_4_1`): 2 668 770 UV_DATA rows, of which 782 055 are the calibrators repeated,
+  bit-identical. G2 stays in `es116a.mms`; G2A, J1029A and J1029B (within 25 arcsec, simultaneous) get a set each.
+  Before, the calibrators counted up to 4 times and J1029B was taken for a phase calibrator of J1029A.
+- Each pass also carries the whole SYSCAL / GAIN_CURVE: only the rows of the passes a set uses, once per antenna,
+  subband and time. One pass: the import is unchanged, byte for byte (RSM07).
+- `<code>.mms` is written last: its root `table.dat` is what marks an import as complete.
+- FIELD keeps every source in every set (same field ids, so the recorded chains can be shared); `metadata` lists
+  only those with rows, which is what keeps the phase centres out of the calibration.
+
 ## Gain curves longer than 8 coefficients (2026-12-04)
 
 - CASA's `gencal gc` table (EPowerCurve) holds 8 coefficients per polarization and drops the rest silently; some

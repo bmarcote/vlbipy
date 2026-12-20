@@ -31,6 +31,7 @@ from loguru import logger
 from .comments import (FRINGE_DETECTION_SNR, GAIN_BAD_DEVIATION, GAIN_DECIMALS, GAIN_WARN_DEVIATION,
                        NO_DATA_FLAGGED_FRACTION, build_comments, group_comments, load_run_warnings)
 from .diagnostics import sexagesimal
+from .solvers.phase_centres import load_record as load_phase_centres
 
 #: (file stem, tab title) in display order. ``index`` is the overview.
 PAGES: list[tuple[str, str]] = [("index", "Overview"), ("diagnostics", "Diagnostics"),
@@ -363,6 +364,19 @@ def _source_rows(observation, metadata) -> list[dict]:
                      "ra_deg": float(coords.ra.deg) if coords else None,
                      "dec_deg": float(coords.dec.deg) if coords else None,
                      "n_scans": sum(1 for s in metadata.scans if s.source == name) if metadata else 0})
+    # The other phase centres of a pointing have a measurement set each, calibrated as their reference.
+    by_name = {row["name"]: row for row in rows}
+    for name, centre in load_phase_centres(observation.work_dir).items():
+        reference = by_name.get(centre["reference"], {})
+        coords = SkyCoord(centre["ra_deg"] * u.deg, centre["dec_deg"] * u.deg)
+        row = {"name": name, "type": reference.get("type", "target"), "id": "",
+               "ra": sexagesimal(coords.ra, unit=u.hourangle, sep=":", precision=4, pad=True),
+               "dec": sexagesimal(coords.dec, unit=u.deg, sep=":", precision=3, alwayssign=True, pad=True),
+               "ra_deg": centre["ra_deg"], "dec_deg": centre["dec_deg"], "n_scans": reference.get("n_scans", 0)}
+        if name in by_name:
+            by_name[name].update(row)
+        else:
+            rows.append(row)
     return rows
 
 

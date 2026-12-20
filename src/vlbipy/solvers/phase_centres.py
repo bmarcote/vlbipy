@@ -1,0 +1,315 @@
+"""Experiments correlated at several phase centres: one measurement set each, all calibrated as the target.
+
+The correlator can process the same recording several times, with the delays of a different position in the primary
+beam each time (EVN: ``<code>_1_1.IDI*``, ``<code>_2_1.IDI*``...). Every pass repeats the calibrator scans, which
+are the same visibilities, and gives the target scans at its own position. Importing all the files together counts
+the calibrators once per pass and mixes sources that were observed at the same time.
+
+* :func:`divide_rows`, used by the import (:func:`vlbipy.solvers.idi_import.import_fitsidi`), keeps every
+  visibility once, leaves one source per pointing in ``<code>.mms`` (the *reference*: the target) and sends each
+  other phase centre to its own ``<code>_<source>.mms``, listed in :data:`RECORD_FILENAME`.
+* :func:`follow_reference`, used once the calibration is final, gives such a set the flags, the weights and the
+  calibration of its reference. The recording, the antennas, the times and the baselines are the same: nothing is
+  solved or flagged again.
+
+A source away from the pointing centre is attenuated by the primary beam of each antenna. **Not corrected yet**:
+the correction is one more table per phase centre, to be appended to the chain :func:`follow_reference` records.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from ..logging_utils import get_logger, warnings
+
+logger = get_logger()
+
+#: In the working directory: ``{source: {"ms", "reference", "ra_deg", "dec_deg", "separation_arcsec", "rows"}}``.
+RECORD_FILENAME = ".phase_centres.json"
+#: Two visibilities of a baseline closer than this [s] are the same integration.
+TIME_TOLERANCE = 0.01
+#: A source is another phase centre of a pointing when at least this share of its visibilities is simultaneous with
+#: those of the reference.
+MIN_OVERLAP = 0.5
+#: Repeated visibilities compared, spread over all of them, to make sure that they are the same data.
+COMPARED_ROWS = 64
+#: Columns that flagging and reweighting change.
+STATE_COLUMNS = ("WEIGHT", "SIGMA", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM")
+
+
+# ---------------------------------------------------------------------------
+# The record
+# ---------------------------------------------------------------------------
+def load_record(work_dir) -> dict:
+    """The phase centres of the project in ``work_dir`` that have a measurement set of their own (``{}``: none)."""
+    path = Path(work_dir) / RECORD_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        return dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        logger.warning("cannot read {} ({}); its phase centres are left out", path, exc)
+        return {}
+
+
+def save_record(work_dir, record: dict) -> None:
+    """Write :data:`RECORD_FILENAME` (removed when ``record`` is empty)."""
+    path = Path(work_dir) / RECORD_FILENAME
+    if not record:
+        path.unlink(missing_ok=True)
+        return
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+# ---------------------------------------------------------------------------
+# Import: which row goes where
+# ---------------------------------------------------------------------------
+def pass_names(files: list) -> list[str]:
+    """The correlator pass of every FITS-IDI file: its name without the ``.IDI<n>`` ending."""
+    return [re.sub(r"\.idi\d*$", "", Path(f).name, flags=re.IGNORECASE) for f in files]
+
+
+def _visibility_keys(index: dict) -> np.ndarray:
+    """One integer per row of ``index``, equal for the rows of one integration, baseline, frequency setup and array."""
+    tick = np.rint((index["time"] - index["time"].min()) / TIME_TOLERANCE).astype(np.int64)
+    key = tick
+    for name in ("ant1", "ant2", "freqid", "array"):
+        values = index[name].astype(np.int64)
+        key = key * (int(values.max()) + 1) + values
+    return key
+
+
+def divide_rows(index: dict, passes: np.ndarray, names: list[str], *, prefer=(), keep=()) -> dict:
+    """Decide which rows of a FITS-IDI ``index`` (:func:`vlbipy.solvers.idi_import.read_index`) go where.
+
+    Parameters
+    ----------
+    passes : ndarray of int
+        Correlator pass of every row.
+    names : list of str
+        Field names, by field id.
+    prefer : iterable of str
+        The sources to take first as the reference of their pointing (the declared targets, in order). Otherwise
+        it is the one that comes first in the files.
+    keep : iterable of str
+        Sources that stay in the main set although they are simultaneous with the reference (an in-beam source
+        declared as a calibrator has to be there to be solved on).
+
+    Returns
+    -------
+    dict
+        ``main`` (row numbers), ``centres`` (``{field: row numbers}``), ``reference`` (``{field: field of the
+        main set}``) and ``repeated`` (``(dropped rows, the rows kept instead)``).
+    """
+    nothing = np.zeros(0, dtype=np.int64)
+    everything = np.arange(index["time"].size, dtype=np.int64)
+    if not everything.size:
+        return {"main": everything, "centres": {}, "reference": {}, "repeated": (nothing, nothing)}
+    key, field = _visibility_keys(index), index["field"].astype(np.int64)
+    order = np.lexsort((everything, passes, field, key))
+    k, f, p = key[order], field[order], np.asarray(passes)[order]
+    starts = np.r_[True, (k[1:] != k[:-1]) | (f[1:] != f[:-1])]
+    first = np.maximum.accumulate(np.where(starts, np.arange(order.size), 0))
+    again = p != p[first]                                # the same visibility, in a later pass
+    repeated = (order[again], order[first[again]])
+    order, k, f = order[~again], k[~again], f[~again]
+
+    # Different fields at the same time on the same baseline: phase centres of one pointing.
+    group = {int(n): int(n) for n in np.unique(f)}
+
+    def root(n: int) -> int:
+        while group[n] != n:
+            n = group[n]
+        return n
+
+    together = np.flatnonzero((k[1:] == k[:-1]) & (f[1:] != f[:-1]))
+    for a, b in np.unique(np.stack([f[together], f[together + 1]], axis=1), axis=0):
+        group[root(int(b))] = root(int(a))
+    appearance = {n: int(order[f == n].min()) for n in group}
+    rank = {name: r for r, name in reversed(list(enumerate(prefer)))}
+    label = {n: names[n] if n < len(names) else str(n) for n in group}
+    centres, reference = {}, {}
+    for member in sorted({root(n) for n in group}):
+        fields = sorted((n for n in group if root(n) == member),
+                        key=lambda n: (rank.get(label[n], len(rank)), label[n] in keep, appearance[n]))
+        for n in fields[1:]:
+            if label[n] in keep:
+                continue
+            share = float(np.isin(k[f == n], k[f == fields[0]]).mean())
+            if share >= MIN_OVERLAP:
+                centres[n], reference[n] = np.sort(order[f == n]), fields[0]
+            else:
+                logger.info("{} is simultaneous with {} in {:.0%} of its data only: it stays in the main measurement "
+                            "set", label[n], label[fields[0]], share)
+    main = np.sort(order[~np.isin(f, list(centres))]) if centres else np.sort(order)
+    return {"main": main, "centres": centres, "reference": reference, "repeated": repeated}
+
+
+def check_repeated(tables: list[dict], index: dict, repeated: tuple, files: list[str]) -> int:
+    """Compare :data:`COMPARED_ROWS` of the dropped rows with those kept instead; returns how many differ.
+
+    Passes that differ in something else than the phase centre (a pulsar gate, another correlation) also repeat
+    the times and baselines, with other values: only the first is imported, and that must not go unnoticed.
+    """
+    from .idi_import import _column, _rows
+    dropped, kept = repeated
+    if not dropped.size:
+        return 0
+    maps: dict = {}
+
+    def cell(row: int) -> np.ndarray:
+        number = int(index["table"][row])
+        if number not in maps:
+            maps[number] = _rows(tables[number])
+        return np.array(maps[number][_column(maps[number], "FLUX")][int(index["row"][row])])
+
+    chosen = np.unique(np.linspace(0, dropped.size - 1, COMPARED_ROWS).astype(np.int64))
+    different = [int(dropped[i]) for i in chosen
+                 if not np.array_equal(cell(int(dropped[i])), cell(int(kept[i])), equal_nan=True)]
+    if different:
+        where = sorted({Path(files[int(index["table"][row])]).name for row in different})
+        warnings.anomaly(f"{len(different)} of {chosen.size} visibilities compared have the time, baseline and source "
+                         f"of others in an earlier correlator pass but other values ({', '.join(where)}): another "
+                         "pulsar gate, or another correlation? Only the earlier pass is imported; give the files to "
+                         "use in [import].files to choose")
+    return len(different)
+
+
+# ---------------------------------------------------------------------------
+# Calibration: the state of the reference, row by row
+# ---------------------------------------------------------------------------
+def _row_keys(time: np.ndarray, ant1: np.ndarray, ant2: np.ndarray, origin: float) -> np.ndarray:
+    tick = np.rint((np.asarray(time, dtype=np.float64) - origin) / TIME_TOLERANCE).astype(np.int64)
+    return (tick * 4096 + np.asarray(ant1, dtype=np.int64)) * 4096 + np.asarray(ant2, dtype=np.int64)
+
+
+def copy_state_job(*, path: str, segments: list[dict], reference: list[dict], columns: list[str], engine: str) -> dict:
+    """Worker job: give the rows ``segments`` of one part the flags (added to its own) and weights of the same
+    integrations and baselines of the ``reference`` runs. A row the reference does not have is flagged."""
+    from .msio import open_table, read_run
+    small = ["TIME", "ANTENNA1", "ANTENNA2"]
+    stats = {"rows": 0, "unmatched": 0, "samples": 0, "flagged_before": 0, "flagged_after": 0}
+    handles: dict = {}
+    out = open_table(path, readonly=False, engine=engine)
+    try:
+        for segment in segments:
+            start, nrow, origin = int(segment["start"]), int(segment["nrow"]), float(segment["t_min"])
+            own = read_run(out, start, nrow, small + ["FLAG"])
+            runs = [r for r in reference if r["ddid"] == segment["ddid"] and r["t_min"] <= segment["t_max"] + 1.0
+                    and r["t_max"] >= segment["t_min"] - 1.0]
+            pieces = []
+            for run in runs:
+                if run["path"] not in handles:
+                    handles[run["path"]] = open_table(run["path"], engine=engine)
+                pieces.append(read_run(handles[run["path"]], int(run["start"]), int(run["nrow"]),
+                                       small + ["FLAG"] + columns))
+            flag = np.array(own["FLAG"], dtype=bool)
+            matched = np.zeros(nrow, dtype=bool)
+            if pieces:
+                theirs = {c: np.concatenate([p[c] for p in pieces]) for c in pieces[0]}
+                keys = _row_keys(theirs["TIME"], theirs["ANTENNA1"], theirs["ANTENNA2"], origin)
+                order = np.argsort(keys, kind="stable")
+                wanted = _row_keys(own["TIME"], own["ANTENNA1"], own["ANTENNA2"], origin)
+                position = np.minimum(np.searchsorted(keys[order], wanted), keys.size - 1)
+                source = order[position]
+                matched = keys[source] == wanted
+                before = int(flag.sum())
+                flag[matched] |= np.asarray(theirs["FLAG"], dtype=bool)[source[matched]]
+                for column in columns:
+                    values = np.array(theirs[column][source])
+                    if not matched.all():
+                        values[~matched] = read_run(out, start, nrow, [column])[column][~matched]
+                    out.putcol(column, values, start)
+            else:
+                before = int(flag.sum())
+            flag[~matched] = True
+            out.putcol("FLAG", flag, start)
+            out.putcol("FLAG_ROW", flag.reshape(nrow, -1).all(axis=1), start)
+            stats["rows"] += nrow
+            stats["unmatched"] += int((~matched).sum())
+            stats["samples"] += int(flag.size)
+            stats["flagged_before"] += before
+            stats["flagged_after"] += int(flag.sum())
+    finally:
+        out.close()
+        for handle in handles.values():
+            handle.close()
+    return stats
+
+
+def follow_reference(ms, main_ms, source: str, reference: str, *, flag_version: str = "",
+                     workers: Optional[int] = None) -> dict:
+    """Give the phase centre ``source`` in ``ms`` the flags, weights and calibration ``reference`` has in ``main_ms``.
+
+    The flags of the reference are added to those the import gave ``ms`` (``flag_version``, restored first, so that
+    the call can be repeated), the weight columns are copied, and the chain recorded for the reference
+    (:mod:`vlbipy.solvers.corrected`) is recorded for ``source`` with the table fields already chosen: the readers
+    and the split of ``ms`` then calibrate it with the tables of the reference.
+
+    Returns
+    -------
+    dict
+        ``tables`` (names, in order), ``rows``, ``unmatched`` rows (flagged: the reference does not have them),
+        ``samples``, ``flagged_before`` and ``flagged_after``.
+    """
+    from . import corrected
+    from .apply import normalise_entries
+    from .flagmanager import list_versions, restore_version
+    from .msio import read_layout, read_setup, run_specs, select_runs, table_engine
+    from .workers import run_jobs
+    ms, main_ms = Path(ms), Path(main_ms)
+    engine = table_engine()
+    setup, main_setup = read_setup(ms), read_setup(main_ms)
+    for key in ("antenna_names", "ddid_to_spw"):
+        if list(setup[key]) != list(main_setup[key]):
+            raise ValueError(f"{ms.name} and {main_ms.name} differ in {key}")
+    field, main_field = setup["field_names"].index(source), main_setup["field_names"].index(reference)
+    chain = corrected.load_record(main_ms)["fields"].get(main_field)
+    if not chain or not chain.get("entries"):
+        raise ValueError(f"no calibration is recorded for {reference} in {main_ms.name}")
+    if flag_version and flag_version in [name for name, _ in list_versions(ms)]:
+        restore_version(ms, flag_version)
+
+    layout, main_layout = read_layout(ms), read_layout(main_ms)
+    columns = [c for c in STATE_COLUMNS if c in layout["columns"] and c in main_layout["columns"]]
+
+    def runs(of: dict, wanted: int) -> list[dict]:
+        chosen = select_runs(of, fields={wanted})
+        return [{"path": of["parts"][int(of["part"][i])], **{c: of[c][i].item() for c in ("start", "nrow", "ddid",
+                                                                                        "t_min", "t_max")}}
+                for i in chosen]
+
+    theirs, by_part = runs(main_layout, main_field), {}
+    for run in runs(layout, field):
+        by_part.setdefault(run["path"], []).append(run)
+    reports = run_jobs("vlbipy.solvers.phase_centres:copy_state_job",
+                       [{"path": path, "segments": segments, "reference": theirs, "columns": columns, "engine": engine}
+                        for path, segments in sorted(by_part.items())], workers,
+                       desc=f"{source}: flags and weights of {reference}")
+    stats = {name: sum(r[name] for r in reports) for name in ("rows", "unmatched", "samples", "flagged_before",
+                                                              "flagged_after")}
+    # The table fields ("nearest" included) are resolved for the reference, not for the position of this source.
+    entries = normalise_entries(corrected.frozen_entries(main_ms, chain), calwt=True, field_dirs=main_setup["field_dirs"],
+                                target_field=main_field)
+    corrected.record_deferred(ms, {field: entries}, parang=bool(chain["parang"]), write_flags=bool(chain["write_flags"]))
+    if not chain.get("weights", True):
+        corrected.weights_set(ms, [field])
+    stats["tables"] = [Path(e["path"]).name for e in chain["entries"]]
+    return stats
+
+
+def reference_signature(main_ms, reference: str, split) -> list:
+    """Changes whenever the calibration of ``reference`` or its split does: the phase centres are then made again."""
+    from . import corrected
+    from .msio import read_setup
+    field = read_setup(main_ms)["field_names"].index(reference)
+    chain = corrected.load_record(main_ms)["fields"].get(field) or {}
+    files = [p for p in Path(split).rglob("*") if p.is_file() and p.name != "table.lock"] if split else []
+    return [str(chain.get("digest", "")), max((p.stat().st_mtime_ns for p in files), default=0)]

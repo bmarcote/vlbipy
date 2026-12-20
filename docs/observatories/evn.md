@@ -51,6 +51,28 @@ The `EvnHandler` class in vlbipy handles all EVN-specific steps:
 2. **ANTAB**: with the `dask-ms` backend the Tsys and gain curves are written into the `SYSCAL` and `GAIN_CURVE` tables of the imported measurement set, in place, and the FITS-IDI files are never modified. With the CASA backend they are appended to the first FITS-IDI file. `FT` multiplies the Tsys in both.
 3. **Flag conversion**: Converts AIPS-format `.uvflg` flags to CASA `flagdata` commands when using the CASA backend.
 
+### Several phase centres
+
+An experiment can be correlated several times, with a different position in the primary beam each time. The archive
+has then one series of files per correlator pass (`<project>_1_1.IDI*`, `<project>_2_1.IDI*`, ...), and every pass
+repeats the calibrators. The `dask-ms` backend recognises this from the visibilities (same time, baseline and
+subband in two passes), not from the file names alone:
+
+- each visibility is imported once, however many passes have it. Passes that disagree on the repeated visibilities
+  (pulsar gates, different correlator settings) are reported: give the files of one of them in `[import] files`;
+- `<code>.mms` holds the calibrators and one source per pointing: the declared target, else the source with most
+  data. Every other phase centre is written to `<code>_<source>.mms`, with its position and separation in
+  `.phase_centres.json`. A source declared as a calibrator stays in `<code>.mms` (in-beam calibrators);
+- when the calibration is final, each of those sets takes the flags, the weights and every calibration table of the
+  target, self-calibration included. Nothing is solved or flagged again. It is then averaged and split to
+  `calibrated_data/<code>_<source>.ms` and imaged like the target, and again whenever the target's calibration
+  changes. `obs.export.phase_centres()` does it by hand.
+
+The flux densities away from the pointing centre are **not** corrected for the primary beams of the antennas yet
+(the log says so for every phase centre). The epochs of a campaign image their phase centres but do not combine them,
+and data of several frequency bands (S/X) do not calibrate them. The CASA backend concatenates the passes, so
+the calibrators are there once per pass, and warns.
+
 ### Reference antenna priority
 
 The default reference antenna priority for EVN is:

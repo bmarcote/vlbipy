@@ -46,6 +46,7 @@ obs.run()
 | `export.per_source` | split per source, export UVFITS |
 | `flag.statistics` | flagged fraction per antenna / subband over the recorded data left by the a-priori flags (their share reported apart); goes into the report |
 | `selfcal` | difmapy self-calibration of the calibrators, re-split; ends with the final `apply`, which writes CORRECTED_DATA |
+| `export.phase_centres` | several phase centres only: the others take the target's flags, weights and calibration, are split and then imaged ([EVN](../observatories/evn.md#several-phase-centres)) |
 | `plot.diagnostics("corrected")` | the same plots on the calibrated data, with the final calibration |
 
 On the dask-ms backend every `apply` before the last one is *deferred*: it
