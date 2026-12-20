@@ -50,8 +50,8 @@ from ..models import Antenna, FreqSetup, ObsMetadata, Scan, Stokes
 from ..solvers.msio import set_default_engine, table_engine
 from ..tools import space_available_gb
 from .base import Backend
-from .casa import (CASA_LOCK, IMPORT_FLAG_VERSION, is_complete_table, CasaBackend, CasaCalibrationOps, CasaDataOps,
-                   CasaExportOps, CasaFlagOps, SerialTasks)
+from .casa import (CASA_LOCK, IMPORT_FLAG_VERSION, is_complete_table, remove_unfinished, unfinished_marker, CasaBackend,
+                   CasaCalibrationOps, CasaDataOps, CasaExportOps, CasaFlagOps, SerialTasks)
 
 logger = get_logger()
 
@@ -581,7 +581,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
 
     def _has_ms(self, project_code: str) -> bool:
         """True when the project's measurement set is on disk and complete (an interrupted import's is not)."""
-        return is_complete_table(self.backend.ms_path(project_code))
+        return (is_complete_table(self.backend.ms_path(project_code))
+                and not unfinished_marker(self.work_dir, project_code).exists())
 
     def is_imported(self, project_code: str) -> bool:
         """Return True if the measurement set or, failing that, the dask-ms store exists."""
@@ -634,6 +635,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         kwargs.pop("keep_ms", None)  # legacy option: the measurement set is always kept now
         target = self.work_dir / f"{project_code}.mms"
         plain_ms = self.work_dir / f"{project_code}.ms"
+        remove_unfinished(self.work_dir, project_code)                  # of a CASA import (a fall-back, or its backend)
         if mms and files and (delete or not (is_complete_table(target) or is_complete_table(plain_ms))):
             # A previous MMS's flag versions too: they would be restorable over the new import's rows.
             remove_sets(self.work_dir)

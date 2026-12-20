@@ -391,6 +391,17 @@ def test_phase_centres_mixed_in_one_set_are_recognised():
     assert simultaneous_sources([scan("A", 0, 10), scan("B", 0, 10, ("ME", "HH")), scan("C", 9, 20)]) == []
 
 
+def test_an_interrupted_casa_import_is_not_taken_for_a_finished_one(tmp_path):
+    from vlbipy.backends.casa import remove_unfinished, unfinished_marker
+    for name in ("syn.ms", "syn_2_1.ms", "syn_2_1.ms_tmp", "syn.mms.data", "other.ms"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "table.dat").write_text("")
+    assert not remove_unfinished(tmp_path, "syn") and (tmp_path / "syn.ms").is_dir()       # no marker: finished
+    unfinished_marker(tmp_path, "syn").write_text("syn.mms\nsyn_2_1.mms")
+    assert remove_unfinished(tmp_path, "syn")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["other.ms"]
+
+
 CASA_SCRIPT = """
 import json, sys
 from pathlib import Path
@@ -400,15 +411,19 @@ import test_phase_centres as T
 from vlbipy.backends.casa import CasaBackend
 from vlbipy.casacore_format.table import Table
 from vlbipy.models import CalTable
+from vlbipy.solvers import workers
 from vlbipy.solvers.phase_centres import load_record
 
 work, mms = Path(sys.argv[2]), sys.argv[3] == "mms"
 files = sorted(str(f) for f in work.glob("*.IDI1"))
 backend = CasaBackend(work_dir=str(work))
+jobs, run_jobs = [], workers.run_jobs
+workers.run_jobs = lambda function, todo, *a, **k: (jobs.append(len(todo)), run_jobs(function, todo, *a, **k))[1]
 backend.data.import_data("syn", [], files=files, mms=mms, prefer=["TGT"])
 main, centre = Path(backend.ms_path("syn")), load_record(work)["SIDE"]
 own = work / centre["ms"]
-out = {"main": [main.name, sorted(T._sources(main)), int(T._column(main, "TIME").size)],
+out = {"jobs": list(jobs), "left": [str(p.name) for p in work.glob(".*importing")], "imported": backend.data.is_imported("syn"),
+       "main": [main.name, sorted(T._sources(main)), int(T._column(main, "TIME").size)],
        "own": [own.name, sorted(T._sources(own)), int(T._column(own, "TIME").size)], "reference": centre["reference"]}
 tables = [CalTable(path=str(T._gain_table(work / "cal.G", main, 2.0)), cal_type="gcal", field="CAL", gainfield="CAL",
                    interp="nearest", spwmap=[])]
@@ -442,6 +457,7 @@ def test_casa_imports_one_set_per_pass_and_calibrates_the_phase_centre_as_the_ta
     assert run.returncode == 0, run.stderr[-3000:]
     out = json.loads([line for line in run.stdout.splitlines() if line.startswith("RESULT ")][-1][7:])
     per_scan = 6 * NBAND
+    assert out["imported"] and out["left"] == [] and out["jobs"] == [2]
     assert out["main"] == [f"syn.{kind}", ["CAL", "TGT"], 4 * NTIME * per_scan]
     assert out["own"] == [f"syn_2_1.{kind}", ["CAL", "SIDE"], (4 * NTIME - 2) * per_scan]
     assert out["reference"] == "TGT" and out["same"] == dict.fromkeys(out["same"], True) and 0 < out["flagged"] < 0.1

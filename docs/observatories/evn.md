@@ -72,8 +72,9 @@ from the file names:
 
 **`casa`**: `importfitsidi` imports whole files, so every pass gets a measurement set of its own, with its copy of the
 calibrators: `<code>.mms` is the pass of the declared target (else the first one), the others are named after their files
-(`<code>_2_1.mms`, ...). Passes that were not observed at the same time are parts of one observation and stay
-together. The Tsys and gain curves of the `.antab` go into the first FITS-IDI file of each pass. Only `<code>.mms` is
+(`<code>_2_1.mms`, ...). The passes are imported at the same time, in a process each, when the disk has room
+for all of them (about four times the size of the FITS-IDI files), else one after the other. Passes that were not observed at
+the same time are parts of one observation and stay together. The Tsys and gain curves of the `.antab` go into the first FITS-IDI file of each pass. Only `<code>.mms` is
 calibrated; then `applycal` gives each phase centre the tables of the target, its flags and weights are copied, and it is split
 and imaged in the same way. An in-beam calibrator of another pass cannot be used (it is in another set): use `dask-ms`.
 

@@ -144,6 +144,40 @@ def is_complete_table(path: Path) -> bool:
     import that was killed (SIGKILL, out of memory) before it could clean up after itself."""
     return (Path(path) / "table.dat").is_file()
 
+
+def unfinished_marker(work_dir, project_code: str) -> Path:
+    """The file that exists while CASA imports the project. The sets of several correlator passes are written side by
+    side, and a plain MS has its ``table.dat`` from the start, so the sets cannot tell whether they are complete."""
+    return Path(work_dir) / f".{project_code}.importing"
+
+
+def remove_remains(target: Path) -> None:
+    """Delete what an interrupted import of ``target`` left, the temporary names of importfitsidi and partition
+    included."""
+    plain = target.with_suffix(".ms")
+    for stale in (target, target.with_name(f"{target.name}.data"), plain, plain.with_name(f"{plain.name}_tmp")):
+        if stale.exists():
+            logger.warning("removing {}: its import was interrupted", stale)
+            shutil.rmtree(stale)
+
+
+def remove_unfinished(work_dir, project_code: str) -> bool:
+    """Delete what an interrupted CASA import left; whether there was one."""
+    marker = unfinished_marker(work_dir, project_code)
+    if not marker.is_file():
+        return False
+    for name in marker.read_text(encoding="utf-8").split():
+        remove_remains(Path(work_dir) / name)
+    marker.unlink()
+    return True
+
+
+def write_set_job(*, work_dir: str, target: str, files: list[str], scan_gap: int, mms: bool) -> None:
+    """Worker job: import one correlator pass (CASA is not thread-safe, so each needs a process)."""
+    remove_remains(Path(target))                    # of this same job, if the memory guard stopped it and runs it again
+    CasaBackend(work_dir=work_dir).data._write_set(Path(target), files, scan_gap=scan_gap, mms=mms)
+
+
 #: Telescope names a correlator may write for a network other than the network's own name.
 _TELESCOPE_ALIASES = {"LBA": {"VLBA", "ATLBA"}}
 
@@ -674,7 +708,8 @@ class CasaDataOps(DataOps):
 
     def is_imported(self, project_code: str) -> bool:
         """Return True if the project's measurement set exists and is complete (see :func:`is_complete_table`)."""
-        return is_complete_table(self.backend.ms_path(project_code))
+        return (is_complete_table(self.backend.ms_path(project_code))
+                and not unfinished_marker(self.work_dir, project_code).exists())
 
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False,
@@ -704,12 +739,14 @@ class CasaDataOps(DataOps):
             The declared targets and calibrators. An experiment with several correlator passes (one per phase centre)
             gets one measurement set per pass, named as its files (``<code>_2_1.mms``), and the pass of the first
             target becomes the one of the project: the calibrators that the passes repeat are never twice in one set
-            (:func:`vlbipy.solvers.phase_centres.separate_passes`).
+            (:func:`vlbipy.solvers.phase_centres.separate_passes`). The passes are imported at the same time, in a
+            process each, or one after the other when the disk has no room for that.
         """
         from ..solvers.phase_centres import describe_sets, pass_names, remove_sets, save_record, separate_passes
         work_dir = self.work_dir
         target = work_dir / (f"{project_code}.mms" if mms else f"{project_code}.ms")
         plain_ms = work_dir / f"{project_code}.ms"
+        remove_unfinished(work_dir, project_code)
         if target.exists():
             if not delete:
                 logger.info("{} already exists; skipping import (use force=True to redo)", target)
@@ -724,23 +761,34 @@ class CasaDataOps(DataOps):
                 raise BackendError(f"{project_code}: no FITS-IDI files provided to import")
             groups = separate_passes(files, prefer=prefer)
             sizes = [sum(Path(f).stat().st_size for f in group) / 1e9 for group in groups]
-            # partition transiently doubles the MS it works on
+            # partition transiently doubles the MS it works on: all of them when the passes run side by side
             needed = 2.0 * sum(sizes) + 2.0 * max(sizes) if mms else 2.5 * sum(sizes)
-            if space_available_gb(work_dir) < needed:
+            available = space_available_gb(work_dir)
+            together = len(groups) > 1 and available >= (4.0 * sum(sizes) if mms else needed)
+            if available < needed:
                 raise BackendError(f"not enough disk space in {work_dir} to create the "
                                    f"{'MMS' if mms else 'MS'} (~{needed:.0f} GB needed)")
             remove_sets(work_dir)
-            # The other passes first: the measurement set of the project says that the import is complete.
-            others = []
-            for group in groups[1:]:
-                own = work_dir / f"{pass_names(group)[0]}{target.suffix}"
-                for stale in (own, own.with_suffix(".ms")):
-                    if stale.exists():
-                        logger.warning("removing existing {}", stale)
-                        shutil.rmtree(stale)
-                self._write_set(own, group, scan_gap=scan_gap, mms=mms)
-                others.append(own)
-            self._write_set(target, groups[0], scan_gap=scan_gap, mms=mms)
+            others = [work_dir / f"{pass_names(group)[0]}{target.suffix}" for group in groups[1:]]
+            for stale in (path for own in others for path in (own, own.with_suffix(".ms"))):
+                if stale.exists():
+                    logger.warning("removing existing {}", stale)
+                    shutil.rmtree(stale)
+            marker = unfinished_marker(work_dir, project_code)
+            marker.write_text("\n".join(path.name for path in (target, *others)), encoding="utf-8")
+            jobs = [{"target": str(path), "files": group, "scan_gap": scan_gap, "mms": mms}
+                    for path, group in zip((target, *others), groups)]
+            if together:
+                from ..solvers.workers import run_jobs
+                logger.info("{}: importing {} correlator passes at the same time", project_code, len(groups))
+                run_jobs("vlbipy.backends.casa:write_set_job", [{"work_dir": str(work_dir), **job} for job in jobs],
+                         desc="importfitsidi: one measurement set per correlator pass")
+            else:
+                if len(groups) > 1:
+                    logger.info("{}: importing {} correlator passes one after the other ({:.0f} GB free, {:.0f} needed to "
+                                "do it at the same time)", project_code, len(groups), available, 4.0 * sum(sizes))
+                for job in jobs:
+                    self._write_set(Path(job["target"]), job["files"], scan_gap=scan_gap, mms=mms)
             if others:
                 record, alone = describe_sets(self._ms_summary(target), {own.name: self._ms_summary(own) for own in others})
                 save_record(work_dir, record)
@@ -758,6 +806,7 @@ class CasaDataOps(DataOps):
                     warnings.anomaly(f"{project_code}: {', '.join(lost)} declared as calibrator(s), but in the "
                                      "measurement set of another correlator pass: nothing is solved on them (the dask-ms "
                                      "backend can keep them with the target)")
+            marker.unlink()
         elif mms:
             logger.info("found existing plain MS {}; partitioning it into a Multi-MS", plain_ms.name)
             self._write_set(target, [], scan_gap=scan_gap, mms=mms)

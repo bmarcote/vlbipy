@@ -86,7 +86,9 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 - CASA backend (user's rule): one set per EVN pass (`exp_n_1.IDI*`), calibrators included; the same calibrator data may
   be in different sets, never twice in one. `separate_passes` groups the files by observing time (consecutive passes stay
   together; other arrays also need the same frequencies), `describe_sets` finds the references, `CasaExportOps.phase_centre`
-  runs `applycal` and copies flags and weights. `initweights` refuses a whole Multi-MS: run it on each part.
+  runs `applycal` and copies flags and weights. The passes are imported in parallel (`write_set_job`, a worker process
+  each: CASA is not thread-safe) if the disk has room for every `partition` at once. `.<code>.importing` lists the sets
+  while that runs; `is_imported` is false with it, and the next import deletes them (a plain MS has `table.dat` at once). `initweights` refuses a whole Multi-MS: run it on each part.
   `append_tsys` / `append_gc` now run per pass: before, the passes after the first kept embedded tables without `FT`.
 - `<code>.mms` is written last: its root `table.dat` is what marks an import as complete.
 - Run checked (2026-12-20): splits of the three phase centres have the target's flags (identical), weights (2e-5) and
