@@ -12,27 +12,32 @@ license = {text = "GPL-3.0-only"}
 authors = [{name = "Benito Marcote", email = "marcote@jive.eu"}]
 dependencies = [
     "numpy",
+    "scipy",
     "matplotlib",
     "astropy",
     "loguru",
     "rich",
     "rich-argparse",
+    # Every run writes <code>.ipynb; opening and running it needs the notebook extra.
+    "nbformat",
     "tomli; python_version < '3.11'",
     "casatools",
     "casatasks"
 ]
 
 [project.optional-dependencies]
+# CASA is part of the core install; the extra keeps `pip install "vlbipy[casa]"` valid.
+casa = ["casatools", "casatasks"]
 # dask-ms (0.2.32) writes zarr stores with the zarr 2 API (zarr.convenience, gone in zarr 3) and
 # pins zarr<3 / numcodecs<0.16 through its own [zarr] extra. Repeated here so that an upgrade of
 # the environment (pip/uv --upgrade) cannot pull zarr 3 in and break xds_to_zarr.
 daskms = ["dask-ms[xarray,zarr]", "zarr>=2.18,<3", "numcodecs>=0.13,<0.16", "difmapy", "numba"]
 aips = ["parseltongue"]
 difmap = ["difmapy"]
-notebook = ["nbformat", "ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
+notebook = ["ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
 all = ["casatools", "casatasks", "parseltongue", "dask-ms[xarray,zarr]", "zarr>=2.18,<3",
        "numcodecs>=0.13,<0.16", "difmapy", "numba",
-       "nbformat", "ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
+       "ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
 dev = ["pytest", "ruff"]
 
 [project.scripts]

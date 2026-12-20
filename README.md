@@ -18,16 +18,19 @@ stub.
 Requires Python >= 3.12.
 
 ```bash
-# Core, no backend (inspect metadata, build summaries, develop against the dummy backend)
+# Core, with the CASA backend; every run also writes its notebook (<code>.ipynb)
 pip install .
 
-# With the CASA backend (recommended)
+# The same, named explicitly
 pip install ".[casa]"
 
 # With the dask-ms backend: fast calibration, needs CASA as well
 pip install ".[casa,daskms]"
 
-# Everything (CASA + AIPS + dask-ms)
+# To open and run the notebook (JupyterLab, widgets, plotly)
+pip install ".[notebook]"
+
+# Everything (CASA + AIPS + dask-ms + notebook)
 pip install ".[all]"
 ```
 

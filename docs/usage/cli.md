@@ -196,7 +196,8 @@ always shows the latest ones.
 Executing cells is only needed to act on the data: every step has the call that
 re-runs it (`FORCE = False` keeps *Run All* safe), and the last sections flag
 calibration-table solutions and visibilities interactively and resume the
-pipeline. This needs the `notebook` extra (`pip install "vlbipy[notebook]"`).
+pipeline. Every run writes it; opening and running it needs the `notebook` extra
+(`pip install "vlbipy[notebook]"`: JupyterLab, widgets, plotly).
 
 ## Configuration file
 
