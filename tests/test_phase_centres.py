@@ -402,6 +402,30 @@ def test_an_interrupted_casa_import_is_not_taken_for_a_finished_one(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["other.ms"]
 
 
+def test_an_applycal_that_fails_on_a_part_of_a_multi_ms_is_an_error(tmp_path, monkeypatch):
+    """CASA only logs it, and the uncalibrated data went on as if they were calibrated."""
+    from vlbipy.backends.casa import run_applycal
+    from vlbipy.solvers import msio
+    mms, errors, calls = tmp_path / "syn.mms", {}, []
+    (mms / "SUBMSS").mkdir(parents=True)
+    monkeypatch.setattr(msio, "ms_parts", lambda ms: [str(mms / "SUBMSS" / f"p{k}.ms") for k in range(3)])
+
+    def applycal(vis, **params):
+        calls.append((Path(vis).name, params))
+        if Path(vis).name in errors:
+            raise RuntimeError(errors[Path(vis).name])
+    tasks = SimpleNamespace(applycal=applycal, flagmanager=lambda **k: calls.append(("flagmanager", k)))
+    assert run_applycal(tasks, vis=str(mms), field="TGT", flagbackup=False) == 3
+    assert calls == [(f"p{k}.ms", {"field": "TGT", "flagbackup": False}) for k in range(3)]
+    errors["p0.ms"] = "Error in data selection specification: MSSelectionNullSelection : zero rows."
+    assert run_applycal(tasks, vis=str(mms), field="TGT", flagbackup=True) == 2              # not in that part
+    assert [name for name, _ in calls[3:]] == ["flagmanager", "p0.ms", "p1.ms", "p2.ms"]
+    errors["p1.ms"] = "Error in Calibrater::setapply."
+    with pytest.raises(RuntimeError, match="setapply"):
+        run_applycal(tasks, vis=str(mms), field="TGT", flagbackup=False)
+    assert run_applycal(tasks, vis=str(tmp_path / "plain.ms"), field="TGT", flagbackup=True) == 1
+
+
 CASA_SCRIPT = """
 import json, sys
 from pathlib import Path

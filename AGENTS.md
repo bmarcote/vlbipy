@@ -90,6 +90,9 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
   each: CASA is not thread-safe) if the disk has room for every `partition` at once. `.<code>.importing` lists the sets
   while that runs; `is_imported` is false with it, and the next import deletes them (a plain MS has `table.dat` at once). `initweights` refuses a whole Multi-MS: run it on each part.
   `append_tsys` / `append_gc` now run per pass: before, the passes after the first kept embedded tables without `FT`.
+- casatasks on a whole Multi-MS loops over its parts and only logs the errors (`ParallelTaskHelper`): `applycal` failed on
+  all of them and the data went on uncalibrated. Apply through `run_applycal`, which raises. `applycal` with a gain-curve
+  table also needs the `GAIN_CURVE` subtable in the measurement set (it comes from the first FITS-IDI file of the pass).
 - `<code>.mms` is written last: its root `table.dat` is what marks an import as complete.
 - Run checked (2026-12-20): splits of the three phase centres have the target's flags (identical), weights (2e-5) and
   tables; 39 min, no CASA. J1029B, once a "phase calibrator" at S/N 83, was noise self-calibrated on 1% of its data (3

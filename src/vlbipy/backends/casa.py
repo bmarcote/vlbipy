@@ -151,6 +151,33 @@ def unfinished_marker(work_dir, project_code: str) -> Path:
     return Path(work_dir) / f".{project_code}.importing"
 
 
+def run_applycal(tasks, **params) -> int:
+    """``applycal`` on every part of a Multi-MS, and the number of parts calibrated (1 for a plain MS).
+
+    CASA does the same loop for a Multi-MS, but when a part fails it only writes so to its log and returns as if all
+    were well, and the data go on uncalibrated. Here the first error is raised. Parts without the selected data are
+    skipped.
+    """
+    from ..solvers.msio import ms_parts
+    vis = Path(params.pop("vis"))
+    parts = [Path(part) for part in ms_parts(vis)] if (vis / "SUBMSS").is_dir() else []
+    if not parts:
+        tasks.applycal(vis=str(vis), **params)
+        return 1
+    if params.get("flagbackup", True):
+        tasks.flagmanager(vis=str(vis), mode="save", versionname=f"before_applycal_{params.get('field') or 'all'}",
+                          comment="flags before applycal", merge="replace")
+    params["flagbackup"], done = False, 0
+    for part in parts:
+        try:
+            tasks.applycal(vis=str(part), **params)
+            done += 1
+        except RuntimeError as exc:
+            if "NullSelection" not in str(exc):
+                raise
+    return done
+
+
 def remove_remains(target: Path) -> None:
     """Delete what an interrupted import of ``target`` left, the temporary names of importfitsidi and partition
     included."""
@@ -5236,7 +5263,8 @@ class CasaCalibrationOps(CalibrationOps):
             logger.info("applycal: {} -> field={} ({} tables: {})", ms.name, apply_field or "all",
                         len(applied), ", ".join(t.cal_type for t in applied))
             try:
-                self.backend.tasks.applycal(**params)
+                if not run_applycal(self.backend.tasks, **params):
+                    warnings.warn(f"{project_code}: {ms.name} has no data of {apply_field}: nothing calibrated")
             except RuntimeError as exc:
                 raise BackendError(f"{project_code}: applycal failed (field={apply_field!r}, tables="
                                    f"{[t.cal_type for t in usable]}): {exc}") from exc
@@ -5252,7 +5280,7 @@ class CasaCalibrationOps(CalibrationOps):
         if field:
             params["field"] = field
         try:
-            self.backend.tasks.applycal(**params)
+            run_applycal(self.backend.tasks, **params)
         except RuntimeError as exc:
             raise BackendError(f"{project_code}: applycal failed (callib={callib!r}): {exc}") from exc
 
@@ -7136,7 +7164,9 @@ class CasaExportOps(ExportOps):
                 tasks.flagmanager(vis=str(own), mode="restore", versionname=IMPORT_FLAG_VERSION)
             logger.info("applycal: {} -> field={} as {} ({} tables)", own.name, source, reference,
                         len(params["gaintable"]))
-            tasks.applycal(vis=str(own), field=source, parang=True, flagbackup=False, applymode="calflagstrict", **params)
+            if not run_applycal(tasks, vis=str(own), field=source, parang=True, flagbackup=False,
+                                applymode="calflagstrict", **params):
+                raise BackendError(f"{project_code}: {own.name} has no data of {source}")
             if columns(main, "WEIGHT_SPECTRUM") and not columns(own, "WEIGHT_SPECTRUM"):
                 for part in ms_parts(own):                 # initweights refuses a whole Multi-MS
                     tasks.initweights(vis=str(part), wtmode="weight", dowtsp=True)
