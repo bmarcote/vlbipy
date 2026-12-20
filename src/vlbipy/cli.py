@@ -27,6 +27,7 @@ from typing import Optional
 
 from rich_argparse import RawDescriptionRichHelpFormatter, RichHelpFormatter
 
+from . import live
 from ._version import __version__
 from .logging_utils import capture_python_warnings, configure_logging, get_logger
 from .models import CalTable
@@ -49,7 +50,7 @@ PLOT_KINDS: list[str] = ["caltables", "caltable", "tplot", "uv_coverage", "diagn
 
 #: Known subcommand names (used to route the no-subcommand form to ``pipeline``).
 COMMANDS: list[str] = ["pipeline", "import", "calibrate", "flag", "image", "plot", "applycal", "summary", "export",
-                       "report", "ai", "skills"]
+                       "report", "ai", "skills", "monitor"]
 
 #: Actions of ``vlbipy skills`` (positional; the first is the default).
 SKILLS_ACTIONS: list[str] = ["list", "show", "path", "install"]
@@ -204,6 +205,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pipe.add_argument("--summary-only", action="store_true", help="Import and print the summary, then stop")
     p_pipe.add_argument("--dashboard", action="store_true", help="Build the HTML dashboard and open it in the browser")
+    p_pipe.add_argument("--tui", action="store_true",
+                        help="Follow the run in a terminal display: the steps as cards with their progress, what the "
+                             "observation is, and at the end the files produced. Closing it can leave the run going "
+                             "(`vlbipy monitor` follows it again)")
     p_pipe.add_argument("--list-steps", action="store_true",
                         help="List the pipeline steps in order (all valid for --from-step) and exit; "
                              "with -p it also shows which ones are already done")
@@ -343,6 +348,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_nb.add_argument("--link", action="store_true",
                       help="Link the plots by relative path instead of embedding them: a small notebook that has "
                            "to stay in the work directory")
+    p_mon = sub.add_parser(
+        "monitor", formatter_class=RichHelpFormatter,
+        help="Follow a pipeline run in a terminal display (one in progress, or look back at one that ended)",
+        description="Shows the steps of the run as cards (progress, warnings, errors), what the observation is "
+                    "(network, band, bit rate, sources, antennas and their subbands, phase centres) and the files "
+                    "it produced. It reads the working directory, so it follows a run started anywhere.")
+    p_mon.add_argument("work_dirs", nargs="*", metavar="WORK_DIR",
+                       help="Working directory of the project (default: ./CODE for -p CODE, else the current one)")
+    p_mon.add_argument("-p", "--project", nargs="+", default=[], help="Project code(s): their ./CODE directories")
     from .agent_skills import AGENT_DIRS
     p_sk = sub.add_parser(
         "skills", formatter_class=RichHelpFormatter,
@@ -898,9 +912,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     # --scratch resets and re-runs: the former --force flag aliases it (not every subcommand has it)
     args.force = getattr(args, "force", False) or getattr(args, "scratch", False)
     _validate_args(parser, args)
-    configure_logging("DEBUG" if args.verbose else "INFO")
+    configure_logging("DEBUG" if getattr(args, "verbose", False) else "INFO")
     capture_python_warnings()                  # library warnings go to the run log, not the terminal
 
+    if args.command == "monitor":
+        return _cmd_monitor(args)
+    if args.command in ("pipeline", "run") and getattr(args, "tui", False):
+        from .tui import run_pipeline
+        return run_pipeline([a for a in original_argv if a != "--tui"])
     if args.command == "skills":
         try:
             return _cmd_skills(args)
@@ -916,11 +935,36 @@ def main(argv: Optional[list[str]] = None) -> int:
         run_in_scope(original_argv)
     install_cleanup()
     obs = None if args.command == "applycal" or (args.command == "plot" and args.ms) else _build_obs(args)
+    followed = (args.command in ("pipeline", "run") and obs is not None
+                and not (args.list_steps or args.dashboard or args.summary_only))
+    if followed:                              # for `vlbipy monitor` and `--tui` (vlbipy.live)
+        live.start_run([(o.project_code, o.work_dir) for o in obs.observations], original_argv)
+    exit_code = 1
     try:
-        return _HANDLERS[args.command](obs, args)
+        exit_code = _HANDLERS[args.command](obs, args)
+    except KeyboardInterrupt:
+        exit_code = 130
+        raise
     except Exception as exc:  # noqa: BLE001 - top-level CLI guard
         logger.error("{} failed: {}", args.command, exc)
+        exit_code = 1
+    finally:
+        if followed:
+            live.stop_run(exit_code)
+    return exit_code
+
+
+def _cmd_monitor(args: argparse.Namespace) -> int:
+    """``vlbipy monitor``: the terminal display of a run (:mod:`vlbipy.tui`)."""
+    dirs = [Path(d) for d in args.work_dirs] + [Path(code) for code in args.project]
+    if not dirs:
+        dirs = [Path(".")]
+    missing = [str(d) for d in dirs if not d.is_dir()]
+    if missing:
+        logger.error("monitor: not a directory: {}", ", ".join(missing))
         return 1
+    from .tui import monitor
+    return monitor(dirs)
 
 
 if __name__ == "__main__":

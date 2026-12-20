@@ -20,6 +20,8 @@ dependencies = [
     "rich-argparse",
     # Every run writes <code>.ipynb; opening and running it needs the notebook extra.
     "nbformat",
+    # The terminal display of a run (vlbipy pipeline --tui, vlbipy monitor).
+    "textual",
     "tomli; python_version < '3.11'",
     "casatools",
     "casatasks"

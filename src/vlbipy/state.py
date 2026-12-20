@@ -23,6 +23,7 @@ import time as _time
 from pathlib import Path
 from typing import Optional
 
+from . import live
 from .logging_utils import get_logger, headline, warnings as run_warnings
 
 logger = get_logger()
@@ -133,8 +134,11 @@ class StepState:
         done = self._steps.get(step, {}).get("status") == "done"
         if done and not force:
             logger.info("[{}] skipping: {} (already done)", self.project_code, step)
+            live.emit(self.project_code, "step_skip", step=step)
             return False
         self._admit(step)
+        live.set_step(self.project_code, step)
+        live.emit(self.project_code, "step_start", step=step, forced=bool(force and done))
         headline("[{}] {}{}", self.project_code, step, " (forced)" if force and done else "")
         self._started[step] = _time.perf_counter()
         run_warnings.step = step                               # the warnings it raises are tagged with it
@@ -204,6 +208,8 @@ class StepState:
             self._steps[step]["seconds"] = seconds
             logger.info("[{}] {} done in {:.1f} s", self.project_code, step, seconds)
         self.save()
+        live.emit(self.project_code, "step_done", step=step, seconds=seconds)
+        live.clear_step(step)
 
     def mark_failed(self, step: str, error: str) -> None:
         """Mark a step as failed with an error message.
@@ -223,6 +229,8 @@ class StepState:
         if seconds is not None:
             self._steps[step]["seconds"] = seconds
         self.save()
+        live.emit(self.project_code, "step_failed", step=step, error=str(error), seconds=seconds)
+        live.clear_step(step)
 
     def invalidate_downstream(self, step: str, ordered_steps: list[str]) -> None:
         """Invalidate ``step`` and every step after it in ``ordered_steps``.

@@ -18,6 +18,7 @@ vlbipy <command> -p <project> [-t TARGET] [--phasecal NAME] [--fringe-finder NAM
 | `applycal` | apply calibration tables to any measurement set (see [below](#applying-tables-to-any-measurement-set)) |
 | `report` | rebuild the HTML report and `summary.md` from the products on disk (see [below](#the-report)) |
 | `notebook` | write the reduction notebook `<work_dir>/<code>.ipynb` (see [below](#the-reduction-notebook)) |
+| `monitor` | follow a run in a terminal display, or look back at one (see [below](#following-a-run-in-the-terminal)) |
 
 `vlbipy --version` prints the installed version, which is the `version` written
 in `pyproject.toml`.
@@ -174,6 +175,40 @@ central channels of one subband, with the two parallel hands side by side. A
 second reference antenna (the one with the highest fringe SNR) is added when
 the first did not observe the whole time or has stretches without data or
 fringes, and a second subband when not every antenna recorded the first.
+
+## Following a run in the terminal
+
+```bash
+vlbipy run -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345 --tui
+vlbipy monitor rsm07              # a run started elsewhere (nohup, another terminal), or one that ended
+vlbipy monitor -p es116a es123a   # several projects: n switches between them
+```
+
+`--tui` runs the pipeline in a process of its own and shows it as it goes:
+
+- every step is a card, grouped by stage and laid out in as many columns as
+  the terminal allows: its title, what it does, a progress bar while its jobs
+  run, its latest log line, and the warnings or the error it left. A card is
+  marked done, running, to do, or done in an earlier run (with `--from-step`);
+  steps the project does not need are hidden (`a` shows them). A step that
+  runs several times (`apply`, after every solve) counts its runs;
+- the column on the right describes the observation as the pipeline learns it:
+  experiment and network, date and time, band, frequency and wavelength, bit
+  rate (2-bit sampling), subbands and channels, the sources and their roles,
+  the antennas with the subbands each recorded, those without data or signal,
+  how much is flagged, and the other phase centres when there are any;
+- when the run ends, a panel at the bottom lists what it produced: the
+  overview page (`html/index.html`) to open in a browser, the notebook, the
+  calibrated measurement set(s), the calibrated data of every source
+  (`calibrated_data/`, UVFITS and measurement sets) and the FITS images.
+
+`q` asks, while the pipeline runs, whether to leave it running (follow it again
+with `vlbipy monitor`) or stop it; `s` stops it, `f` stops following the step
+that runs, `n` switches project. Every `vlbipy run` writes the events the
+display reads to `<work_dir>/.vlbipy_live.jsonl` (rewritten at each run), so
+`vlbipy monitor` works for any run, started with `--tui` or not. From Python,
+`vlbipy.live.start_run([(code, work_dir)])` does the same for a run of a script
+or a notebook.
 
 ## The reduction notebook
 

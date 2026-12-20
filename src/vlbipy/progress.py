@@ -25,6 +25,8 @@ from rich.progress import (BarColumn, DownloadColumn, MofNCompleteColumn, Progre
                            TextColumn, TimeElapsedColumn, TimeRemainingColumn, TransferSpeedColumn)
 from rich.text import Text
 
+from . import live
+
 _PROGRESS: Progress | None = None
 _LOCK = threading.Lock()
 
@@ -69,10 +71,18 @@ def track_jobs(description: str, total: int) -> Iterator[Callable[[int], None]]:
     """
     progress = shared_progress()
     task = progress.add_task(description, total=max(1, int(total)))
+    events = live.progress(description, max(1, int(total)))
+
+    def advance(n: int = 1) -> None:
+        progress.advance(task, n)
+        if events is not None:
+            events.advance(n)
     try:
-        yield lambda n=1: progress.advance(task, n)
+        yield advance
     finally:
         progress.remove_task(task)
+        if events is not None:
+            events.end()
 
 
 class DownloadTracker:
@@ -90,6 +100,7 @@ class DownloadTracker:
         self._tasks: dict[str, int] = {}
         self._lock = threading.Lock()
         self.overall = progress.add_task(self._label(), total=None, unit="bytes")
+        self.events = live.progress(self._label(), None, unit="bytes")
 
     def _label(self) -> str:
         return f"{self._description} ({len(self._done)}/{len(self._names)} files)"
@@ -99,6 +110,8 @@ class DownloadTracker:
         if known:
             total = sum(known) + (len(self._names) - len(self._sizes)) * sum(known) / len(known)
             self._progress.update(self.overall, total=total)
+            if self.events is not None:
+                self.events.update(total=total)
 
     def callback(self, name: str) -> Callable[[int, Optional[int]], None]:
         """The ``progress`` argument of :func:`vlbipy.tools.download_file` for the file ``name``."""
@@ -111,6 +124,8 @@ class DownloadTracker:
                 if n_bytes:
                     self._progress.advance(self._tasks[name], n_bytes)
                     self._progress.advance(self.overall, n_bytes)
+                    if self.events is not None:
+                        self.events.advance(n_bytes)
         return update
 
     def finished(self, name: str) -> None:
@@ -121,6 +136,8 @@ class DownloadTracker:
             if task is not None:
                 self._progress.remove_task(task)
             self._progress.update(self.overall, description=self._label())
+            if self.events is not None:
+                self.events.update(description=self._label())
 
 
 @contextmanager
@@ -134,3 +151,5 @@ def track_downloads(description: str, names: list[str]) -> Iterator[DownloadTrac
         for task in list(tracker._tasks.values()):
             progress.remove_task(task)
         progress.remove_task(tracker.overall)
+        if tracker.events is not None:
+            tracker.events.end()

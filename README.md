@@ -46,6 +46,10 @@ started on the command line can be inspected and continued from Python.
 # Import (download if needed) + calibrate + flag + export, end to end
 vlbipy pipeline -p rsm07 -n EVN -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345
 
+# The same, followed in a terminal display (steps, the observation, the files made);
+# `vlbipy monitor rsm07` follows a run started anywhere, or looks back at one
+vlbipy pipeline -p rsm07 -n EVN -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345 --tui
+
 # Or run individual stages
 vlbipy import -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345
 vlbipy calibrate a_priori instrumental fringefit -p rsm07 ...
