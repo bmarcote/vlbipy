@@ -12,14 +12,16 @@ from vlbipy.namespaces import CleanNamespace, SelfcalNamespace, _require_current
 
 
 def test_default_policy():
-    """The shipped policy fits up to five components, each kept only when the data ask for it; no CLEAN."""
+    """The shipped policy grows the final images' models to forty components, each kept only when the data ask for
+    it; the self-calibration's models keep five; no CLEAN."""
     path = Path(__file__).parents[1] / "src/vlbipy/templates/defaults.toml"
     config = tomllib.loads(path.read_text())
     settings = difmap.imaging_settings(config["imaging"])
     assert settings["method"] == "modelfit"
-    assert settings["max_components"] == difmap.DEFAULT_MAX_COMPONENTS == 5
+    assert settings["max_components"] == difmap.DEFAULT_MAX_COMPONENTS == 40
     assert (settings["component_sigma"], settings["component_improvement"]) == (5.0, 0.01)
-    assert config["selfcal"]["model_components"] == 5
+    assert settings["component_patience"] == difmap.DEFAULT_COMPONENT_PATIENCE == 2
+    assert config["selfcal"]["model_components"] == difmap.DEFAULT_SELFCAL_COMPONENTS == 5
     assert config["selfcal"]["bayes_models"] == ["current", "gauss1", "gauss2", "gauss3"]
 
 
@@ -74,6 +76,8 @@ def test_calibrator_filters_clean_candidates(tmp_path, monkeypatch, method, expe
     assert captured["method"] == method
     assert captured["niter"] == 19
     assert captured["component_sigma"] == 7
+    # The session's images keep the self-calibration's model size, whatever the final images grow to.
+    assert (captured["max_components"], captured["component_patience"]) == (difmap.DEFAULT_SELFCAL_COMPONENTS, 0)
 
 
 @pytest.mark.parametrize("imaging", [None, {}, {"method": "clean"},
@@ -241,3 +245,15 @@ def test_from_step_rebuilds_legacy_selfcal_instead_of_refusing(tmp_path, monkeyp
         run._run_steps(force=False, scratch=False, from_step="split")
     assert reached == ["import"]
     assert not [t for t in obs.gaintables if t.step.startswith(("selfcal_", "joint_"))]
+
+
+def test_session_images_are_final_only_with_the_same_model_size():
+    """The calibrators' self-calibration sessions keep five components; the final imaging grows the models, so it
+    images the calibrators again unless the two agree."""
+    from vlbipy.namespaces import session_imaging_settings
+    from vlbipy.vlbiobs import VLBIObs
+    session = session_imaging_settings({"selfcal": {"model_components": 7}, "imaging": {"max_components": 30}})
+    assert (session["max_components"], session["component_patience"]) == (7, 0)
+    assert not VLBIObs._session_images_final(SimpleNamespace(config={}))
+    same = {"imaging": {"max_components": 5, "component_patience": 0}, "selfcal": {"model_components": 5}}
+    assert VLBIObs._session_images_final(SimpleNamespace(config=same))

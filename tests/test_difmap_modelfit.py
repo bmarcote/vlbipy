@@ -546,3 +546,49 @@ def test_a_rejected_brightest_seed_tries_the_next_residual_peak():
     out, report = difmap.fit_image_model(obs, max_components=2)
     assert len(report["components"]) == 2 and report["stopped"] == "component limit reached"
     assert obs.calls["seed_model"] == 1 and out.added == [(8.0, -6.0, 4.0)]
+
+
+def fit_of(count: int, rchisq: float) -> dict:
+    """A converged fit of ``count`` positive components."""
+    return {"converged": True, "rchisq": rchisq,
+            "components": [{"flux": 1.0 / (i + 1), "x": 0.5 * i, "y": -0.5 * i, "major": 0.5, "minor": 0.5,
+                            "phi": 0.0} for i in range(count)]}
+
+
+def test_patience_lets_a_later_component_that_gains_enough_through():
+    """RSM07 3C345: its 29th component gained 0.8%, its 31st 1.1%; the one that gains little is kept with it."""
+    fits = [fit_of(1, 1.0), fit_of(2, 0.995), fit_of(3, 0.9)]
+    _, report = difmap.fit_image_model(ModelfitObservation(fit_results=fits, residual_peak=10.0), max_components=3,
+                                       patience=1)
+    assert len(report["components"]) == 3 and report["rchisq"] == 0.9
+    assert report["stopped"] == "component limit reached"
+    _, report = difmap.fit_image_model(ModelfitObservation(fit_results=fits, residual_peak=10.0), max_components=3)
+    assert len(report["components"]) == 1 and report["stopped"] == "additional component did not improve the fit"
+
+
+@pytest.mark.parametrize("max_components", [3, 10])
+def test_components_that_gain_little_with_none_after_them_are_dropped(max_components):
+    """The model goes back to the last component that gained enough: when the weak ones run out of patience, and when
+    the component limit comes first."""
+    fits = [fit_of(1, 1.0), fit_of(2, 0.5), fit_of(3, 0.499), fit_of(4, 0.4985), fit_of(5, 0.498)]
+    out, report = difmap.fit_image_model(ModelfitObservation(fit_results=fits, residual_peak=10.0),
+                                         max_components=max_components, patience=2)
+    assert len(report["components"]) == len(out.model) == 2 and report["rchisq"] == 0.5
+    assert report["stopped"] == ("component limit reached" if max_components == 3 else
+                                 "additional component did not improve the fit")
+
+
+def test_a_component_that_raises_the_fit_is_never_kept_on_patience():
+    fits = [fit_of(1, 1.0), fit_of(2, 1.2)]
+    _, report = difmap.fit_image_model(ModelfitObservation(fit_results=fits, residual_peak=10.0), max_components=5,
+                                       patience=3)
+    assert len(report["components"]) == 1 and report["stopped"] == "additional component did not improve the fit"
+    with pytest.raises(ValueError):
+        difmap.fit_image_model(ModelfitObservation(), patience=-1)
+
+
+def test_image_all_robust_passes_the_patience(tmp_path):
+    fits = [fit_of(1, 1.0), fit_of(2, 0.995), fit_of(3, 0.9)]
+    obs = ModelfitObservation(fit_results=fits, residual_peak=10.0)
+    images = difmap.image_all_robust(obs, str(tmp_path / "img"), [0.0], max_components=3, component_patience=1)
+    assert images[0.0]["model"]["rchisq"] == 0.9

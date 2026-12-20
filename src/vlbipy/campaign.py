@@ -449,6 +449,7 @@ def joint_model_settings(config: dict) -> dict:
     cfg = config.get("selfcal", {})
     settings.update(max_components=int(cfg.get("joint_max_components", 10)),
                     model_rounds=int(cfg.get("joint_model_rounds", 3)))
+    settings.pop("component_patience", None)        # the joint models grow as they did: its record stays valid
     return settings
 
 

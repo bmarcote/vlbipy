@@ -787,10 +787,17 @@ def _residual_peaks(obs, threshold: float, count: int) -> list:
 
 
 def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.0,
-                    component_improvement: float = 0.01) -> tuple[object, dict]:
-    """Fit one Gaussian first; add components only above noise and float32 visibility precision, with fit gains."""
-    if int(max_components) < 1 or component_sigma <= 0 or not 0 <= component_improvement < 1:
-        raise ValueError("invalid modelfit component limit, significance or improvement threshold")
+                    component_improvement: float = 0.01, patience: int = 0) -> tuple[object, dict]:
+    """Fit one Gaussian first; add components only above noise and float32 visibility precision, with fit gains.
+
+    A component is kept when it lowers the reduced chi-squared by ``component_improvement``. The fit of an
+    extended source does not improve evenly: one component can gain little and the next one much (RSM07 3C345: 0.8%
+    at the 29th, 1.1% at the 31st). ``patience`` components in a row may gain less (the best seed of each, when it
+    lowers the fit at all) while the growth looks for the next one that gains enough; when none comes, the model
+    goes back to where the last one that did left it.
+    """
+    if int(max_components) < 1 or component_sigma <= 0 or not 0 <= component_improvement < 1 or int(patience) < 0:
+        raise ValueError("invalid modelfit component limit, significance, improvement threshold or patience")
     field = _model_field(obs)
     try:
         fit = _checked_modelfit(obs.modelfit(quiet=False, verbose=False), field)
@@ -803,6 +810,7 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
                        len(obs.model))
         fit = fit_starting_model(obs)
     stopped = "component limit reached"
+    kept, weak = (obs, fit), 0                # the model after the last component that gained enough
     while len(obs.model) < int(max_components):
         obs.invert(verbose=False)
         rms = float(obs.noise_stats().get("rms", 0.0))
@@ -812,11 +820,11 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
         if not math.isfinite(rms) or rms <= 0 or not math.isfinite(float(peak)) or float(peak) < threshold:
             stopped = "no significant positive residual component"
             break
-        # The brightest residual first (difmapy's seed); when its fit is rejected or gains nothing, the next local
+        # The brightest residual first (difmapy's seed); when its fit is rejected or gains too little, the next local
         # maxima: the brightest residual pixel can be a sidelobe of emission no component describes yet. V589C
         # J1355-6326: a point at the 8.9-sigma peak 3 mas from the core fitted to zero flux, the 8.7-sigma one at
         # 25 mas (the halo's) took the reduced chi-squared from 9.1 to 5.7 - without it the image DR was 149, not 1169.
-        accepted, outcomes = None, []
+        tried, outcomes = [], []
         seeds = [None] + _residual_peaks(obs, threshold, SEED_ALTERNATIVES + 1)[1:]
         for number, seed in enumerate(seeds):
             trial = obs.copy()
@@ -831,20 +839,34 @@ def fit_image_model(obs, *, max_components: int = 1, component_sigma: float = 5.
                 outcomes.append("rejected")
                 continue
             before, after = float(fit["rchisq"]), float(candidate["rchisq"])
-            if before <= 0 or (before - after) / before < component_improvement:
-                outcomes.append("no gain")
-                continue
-            accepted = (trial, candidate)
-            if number:
-                logger.info("difmapy modelfit: component {} seeded at residual peak {} ({:.1f} sigma at {:+.1f}, "
-                            "{:+.1f} mas) after {}", len(trial.model), number + 1, seed[2] / rms, seed[0], seed[1],
-                            ", ".join(outcomes))
-            break
-        if accepted is None:
-            stopped = "additional component fit rejected" if "no gain" not in outcomes else \
+            gain = (before - after) / before if before > 0 else 0.0
+            outcomes.append(f"{gain:+.1%}")
+            tried.append((gain, number, seed, trial, candidate))
+            if gain >= component_improvement:
+                break
+        enough = [t for t in tried if t[0] >= component_improvement]
+        lower = [t for t in tried if t[0] > 0]
+        if enough:
+            gain, number, seed, trial, candidate = enough[0]
+            weak = 0
+        elif lower and weak < int(patience):
+            gain, number, seed, trial, candidate = max(lower, key=lambda t: t[0])
+            weak += 1
+        else:
+            stopped = "additional component fit rejected" if not tried else \
                 "additional component did not improve the fit"
             break
-        obs, fit = accepted
+        if number:
+            logger.info("difmapy modelfit: component {} seeded at residual peak {} ({:.1f} sigma at {:+.1f}, "
+                        "{:+.1f} mas) after {}", len(trial.model), number + 1, seed[2] / rms, seed[0], seed[1],
+                        ", ".join(outcomes[:-1]))
+        obs, fit = trial, candidate
+        if not weak:
+            kept = (obs, fit)
+    if weak:
+        logger.info("difmapy modelfit: the last {} component(s) gained under {:.0%} each and none after them did; "
+                    "back to {} component(s)", weak, component_improvement, len(kept[0].model))
+        obs, fit = kept
     report = {**fit, "components": list(obs.model), "method": "modelfit", "stopped": stopped}
     logger.info("difmapy modelfit model: {} component(s), rchisq {:.4g}, {}",
                 len(report["components"]), float(fit["rchisq"]), stopped)
@@ -877,11 +899,12 @@ def _image_noise(obs, measured: float, peak: float) -> float:
 
 def modelfit_image(obs, fits_path: str, *, robust: float, model_report: Optional[dict] = None,
                    max_components: int = 1, component_sigma: float = 5.0,
-                   component_improvement: float = 0.01) -> tuple[object, dict]:
+                   component_improvement: float = 0.01, component_patience: int = 0) -> tuple[object, dict]:
     """Restore the visibility-fitted model plus untouched residuals, without deconvolving the residual map."""
     if model_report is None:
         obs, model_report = fit_image_model(obs, max_components=max_components, component_sigma=component_sigma,
-                                            component_improvement=component_improvement)
+                                            component_improvement=component_improvement,
+                                            patience=component_patience)
     obs.uvweight(robust=float(robust))
     obs.invert(verbose=False)
     stats = obs.imstat()
@@ -904,7 +927,8 @@ def modelfit_image(obs, fits_path: str, *, robust: float, model_report: Optional
 
 def image_all_robust(obs, imagename: str, robust_values, *, method: str = "modelfit", niter: int = 4000,
                      gain: float = 0.05, threshold_sigma: float = 3.0, max_components: int = 1,
-                     component_sigma: float = 5.0, component_improvement: float = 0.01) -> dict[float, dict]:
+                     component_sigma: float = 5.0, component_improvement: float = 0.01,
+                     component_patience: int = 0) -> dict[float, dict]:
     """Fit once in the visibility domain and render at each robustness; CLEAN requires an explicit opt-in."""
     method = str(method).strip().lower()
     if method not in ("modelfit", "clean"):
@@ -915,7 +939,8 @@ def image_all_robust(obs, imagename: str, robust_values, *, method: str = "model
     model_report = None
     if method == "modelfit":
         obs, model_report = fit_image_model(obs, max_components=max_components, component_sigma=component_sigma,
-                                            component_improvement=component_improvement)
+                                            component_improvement=component_improvement,
+                                            patience=component_patience)
     images = {}
     for robust in robust_values:
         robust = float(robust)
@@ -1465,12 +1490,22 @@ MODELFIT_REVISION = 5
 #: Revision of the CLEAN imaging: 2 is the windowed CLEAN of :func:`windowed_clean` (1, unrecorded: unwindowed).
 CLEAN_REVISION = 2
 
-#: Most Gaussians a source's model takes by default (``[imaging].max_components``, ``[selfcal].model_components``).
-#: Each one past the first is kept only when the data ask for it (:func:`fit_image_model`): a residual peak of
-#: ``component_sigma`` times the rms and a reduced chi-squared ``component_improvement`` lower. One Gaussian left
-#: the structure of V589's phase calibrators (J1346-6024: emission 50-60 mas south-west, reduced chi-squared
-#: 24-237; J1355-6326: a halo the long baselines see 6-20x above the model) in residual sidelobes and rings.
-DEFAULT_MAX_COMPONENTS = 5
+#: Most Gaussians of the model a source's final images restore (``[imaging].max_components``). Each one past the first
+#: is kept only when the data ask for it (:func:`fit_image_model`): a residual peak of ``component_sigma`` times the
+#: rms and a reduced chi-squared ``component_improvement`` lower, or a later one that is (``component_patience``).
+#: One Gaussian left the structure of V589's phase calibrators (J1346-6024: emission 50-60 mas south-west, reduced
+#: chi-squared 24-237; J1355-6326: a halo the long baselines see 6-20x above the model) in residual sidelobes and
+#: rings. Five left most of a bright jet in the residuals: RSM07 3C345 (2026-12-20) took 20-26 components, 4.0 ->
+#: 5.2 Jy in the model and the residual rms 16.6 -> 8.4 mJy/beam, image peak within 1.5%; of nine calibrators and
+#: targets of three EVN projects the most any needed was 26, most stopped at 4-12 on their own.
+DEFAULT_MAX_COMPONENTS = 40
+#: Components in a row that may gain less than ``component_improvement`` before a later one gains enough
+#: (``[imaging].component_patience``): 3C345 gained 0.8% with its 29th component and 1.1% with its 31st.
+DEFAULT_COMPONENT_PATIENCE = 2
+#: Most Gaussians of the models a self-calibration uses (``[selfcal].model_components``): the structured model it
+#: solves against, the images of its session (from which the model pass measures the structure) and the check
+#: sources' models. The calibration does not depend on how far the final images grow theirs.
+DEFAULT_SELFCAL_COMPONENTS = 5
 #: Peak memory of one imaging job per map pixel: 3.5 GB measured for an 8192-pixel map (the map, its beam and
 #: the FFT grid, plus the double-precision copies the noise statistics make).
 IMAGE_BYTES_PER_PIXEL = 52
@@ -1493,7 +1528,8 @@ def imaging_settings(img_cfg: dict, role: str = "target") -> dict:
             "threshold_sigma": float(img_cfg.get("threshold_sigma", 3.0)),
             "max_components": int(img_cfg.get("max_components", DEFAULT_MAX_COMPONENTS)),
             "component_sigma": float(img_cfg.get("component_sigma", 5.0)),
-            "component_improvement": float(img_cfg.get("component_improvement", 0.01))}
+            "component_improvement": float(img_cfg.get("component_improvement", 0.01)),
+            "component_patience": int(img_cfg.get("component_patience", DEFAULT_COMPONENT_PATIENCE))}
 
 
 def source_imaging_settings(img_cfg: dict, calibrators, source: str) -> dict:

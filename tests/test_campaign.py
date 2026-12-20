@@ -445,7 +445,8 @@ def test_target_max_components_is_the_imaging_default(rig):
     campaign.combine_epochs(vlbi)
     assert joint_merges(rig)[0]["max_components"] == 10
     for job in rig.calls["image_jobs"][0]:
-        assert job["max_components"] == 5          # imaging default, not the joint one
+        assert job["max_components"] == difmap.DEFAULT_MAX_COMPONENTS     # imaging default, not the joint one
+        assert job["component_patience"] == difmap.DEFAULT_COMPONENT_PATIENCE
 
 
 def test_epoch_model_scaled_back_by_the_level_its_data_were_divided_by(rig):
