@@ -339,7 +339,12 @@ amplitude, flux-scale and phase errors a self-cal against it hands on).
 
 ## Image-quality lessons (V589 target images blurred, 2026-12-02)
 
-- UVFITS export (`solvers/uvfits.py`) groups the spectral windows of a time-baseline group by TIME per baseline
+- The DATE of a UVFITS row is the middle of its integration, one value for all baselines (`_integration_times`),
+  deliberately not TIME_CENTROID as casacore writes: after averaging that is a weighted mean, different on every
+  baseline. Difmap takes equal dates as one integration: ES116A G2 (2026-12-20) had 20617 instead of 2214, and a
+  self-calibration of 1013+2449 threw away 74 % of the data unless loaded with `observe file,10`. In sets imported
+  from FITS-IDI, TIME_CENTROID is also half an integration later than the time of the UVW (which is TIME).
+- UVFITS export (`solvers/uvfits.py`) groups the spectral windows of a time-baseline group by DATE per baseline
   (`_time_baseline_groups`), deliberately not as casacore: casacore sorts on TIME_CENTROID, which differs between
   spws after time averaging (0.3 s median on V589's splits), its groups broke into 1-2 IFs and it copied the IFs
   after a group's last from the next row - another baseline. 26-28 % of the unflagged samples of every V589 UVFITS

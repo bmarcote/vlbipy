@@ -6,18 +6,22 @@ card by card and byte by byte as casacore writes it, so it is identical to CASA'
 keywords that casacore takes from its measures tables (see below). The rules, all read off
 ``MSFitsOutput.cc`` and checked against ``casatasks.exportuvfits`` on the RSM07 split measurement sets:
 
-* Rows are sorted (stably) by TIME_CENTROID, ANTENNA1, ANTENNA2, FIELD_ID, plus DATA_DESC_ID without
-  ``combinespw``. The random parameters of an output row come from the first sorted row of its group:
-  UU, VV, WW = UVW * (1 / c) in seconds; DATE, DATE = Julian day number and day fraction of TIME_CENTROID;
+* Rows are sorted (stably) by DATE, ANTENNA1, ANTENNA2, FIELD_ID, plus DATA_DESC_ID without ``combinespw``.
+  The random parameters of an output row come from the first sorted row of its group:
+  UU, VV, WW = UVW * (1 / c) in seconds; DATE, DATE = Julian day number and day fraction of the integration;
   BASELINE = 256 * ant1 + ant2 + 0.01 * ARRAY_ID (antennas numbered from 1, or by their names when every
   name is an integer), or SUBARRAY, ANTENNA1, ANTENNA2 when an antenna number exceeds 255; FREQSEL.
+* DATE is the middle of the integration, the same for every baseline (:func:`_integration_times`).
+  **Deliberately not casacore**, which writes the TIME_CENTROID of each row: after time averaging that is a
+  weighted mean, different on every baseline, and Difmap (like any program that takes equal dates as one
+  integration) then finds nearly every baseline alone and its self-calibration flags most of the data.
 * ``combinespw``: the spectral windows become the IFs of one group. A group ("time-baseline-field") holds at
-  most one row per IF of one baseline, whose TIMEs lie within 0.2 INTERVAL (:func:`_time_baseline_groups`).
+  most one row per IF of one baseline and integration (:func:`_time_baseline_groups`).
   With ``padwithflags`` missing IFs are padded with (0, 0, -0.0); without it every group must hold each IF
   exactly once. **Deliberately not casacore**: casacore groups on TIME_CENTROID, which differs between
   spectral windows after time averaging, and then copies the IFs after a group's last one from the next
   row - another baseline's data (26-28 % of the samples of the V589 LBA splits). Where TIME_CENTROID agrees
-  across the spectral windows the output is casacore's.
+  across the spectral windows the output is casacore's, but for DATE.
 * Data (re, im, weight) per IF, channel and correlation, the correlations in FITS Stokes order. The weight is
   WEIGHT_SPECTRUM (WEIGHT / nchan without it); a flagged sample keeps its visibility with weight -w (0 when
   w <= 0); FLAG_ROW makes every weight -|w|. Values pass through float32 additions as in casacore, so -0.0
@@ -128,6 +132,7 @@ def exportuvfits(vis, fitsfile, *, datacolumn: str = "data", multisource: bool =
                 datacolumn, combinespw, padwithflags)
     with Table(vis) as table:
         main = _read_main(table)
+        main["DATE"] = _integration_times(main)
         column = _data_column(datacolumn, table.colnames())
         sub = _read_subtables(table)
         setup = _spectral_setup(sub, main["used_ddids"], combinespw)
@@ -188,7 +193,7 @@ def _read_main(table) -> dict:
         raise UvfitsExportError(f"{table.path}: empty measurement set")
     if nrow > np.iinfo(np.int32).max:
         raise UvfitsExportError(f"{table.path}: too many rows for a FITS file ({nrow})")
-    names = ("TIME", "TIME_CENTROID", "INTERVAL", "ANTENNA1", "ANTENNA2", "ARRAY_ID", "FIELD_ID", "DATA_DESC_ID",
+    names = ("TIME", "INTERVAL", "ANTENNA1", "ANTENNA2", "ARRAY_ID", "FIELD_ID", "DATA_DESC_ID",
              "FLAG_ROW")
     main = {name: np.asarray(table.getcol(name)) for name in names}
     main["UVW"] = np.asarray(table.getcol("UVW"), dtype=np.float64)
@@ -198,10 +203,9 @@ def _read_main(table) -> dict:
         raise NotImplementedError("exportuvfits: several fields (CASA writes a multi-source file)")
     if main["FIELD_ID"][0] != 0:
         raise NotImplementedError("exportuvfits: the only field is not FIELD_ID 0")
-    for name in ("TIME", "TIME_CENTROID"):
-        ref = table.getcolkeywords(name).get("MEASINFO", {}).get("Ref", "UTC")
-        if ref != "UTC":
-            raise NotImplementedError(f"exportuvfits: {name} in {ref}, not UTC")
+    ref = table.getcolkeywords("TIME").get("MEASINFO", {}).get("Ref", "UTC")
+    if ref != "UTC":
+        raise NotImplementedError(f"exportuvfits: TIME in {ref}, not UTC")
     main["DATA_DESC_ID"] = main["DATA_DESC_ID"].astype(np.int64)
     return main
 
@@ -433,9 +437,57 @@ def _weight_spectrum_defined(sources: list, nchan: int, ncorr: int) -> bool:
 
 # -- row layout -----------------------------------------------------------------------------------------------
 
+def _integration_times(main: dict) -> np.ndarray:
+    """The time [MJD s] of the integration each row belongs to: one value for all its baselines and subbands.
+
+    A row covers TIME -/+ INTERVAL / 2. Rows that overlap in time are one integration, and its time is the middle
+    of what they cover together. In a time-averaged measurement set that is the middle of the bin, also for the
+    rows that cover only a part of it (TIME and INTERVAL leave out the flagged end of a bin). On data without
+    averaging it is TIME.
+
+    TIME_CENTROID is not used. It is the mean time of a row weighted by its data weights, so after averaging it is
+    different on every baseline even when nothing is flagged; and in a set imported from FITS-IDI it lies half an
+    integration after TIME (CASA's convention, kept by our import), while the UVW are those at TIME: checked with
+    the Earth's orientation on ES116A, ES123A and RSM07, to 1 ms.
+
+    Rows of one baseline and subband are never given one time: where the overlaps would do that (arrays that
+    observe at the same time with other bins or integration times), the rows keep their TIME.
+    """
+    time = np.asarray(main["TIME"], dtype=np.float64)
+    width = np.asarray(main["INTERVAL"], dtype=np.float64)
+    array = np.asarray(main["ARRAY_ID"])
+    if not time.size:
+        return time.copy()
+    reference = time.min()                     # small numbers keep the sums below exact to nanoseconds
+    middle = time - reference
+    low, high = middle - width / 2.0, middle + width / 2.0
+    order = np.lexsort((low, array))
+    # The end of everything before a row, restarting with every array: the arrays are laid out one after the other.
+    _, number = np.unique(array[order], return_inverse=True)
+    shift = number * (high.max() - low.min() + 1.0)
+    end = np.maximum.accumulate(high[order] + shift)
+    new = np.ones(time.size, dtype=bool)
+    new[1:] = low[order][1:] + shift[1:] >= end[:-1] - 0.1 * width[order][1:]       # rounded times may overlap a bit
+    starts = np.flatnonzero(new)
+    integration = np.empty(time.size, dtype=np.int64)
+    integration[order] = np.cumsum(new) - 1
+    centre = (np.minimum.reduceat(low[order], starts) + np.maximum.reduceat(high[order], starts)) / 2.0
+    out = centre[integration]
+    keys = (main["DATA_DESC_ID"], main["ANTENNA2"], main["ANTENNA1"], integration)
+    by_row = np.lexsort(keys)
+    repeated = np.ones(time.size - 1, dtype=bool)
+    for key in keys:
+        values = np.asarray(key)[by_row]
+        repeated &= values[1:] == values[:-1]
+    clash = np.zeros(starts.size, dtype=bool)
+    clash[integration[by_row][1:][repeated]] = True
+    out[clash[integration]] = middle[clash[integration]]
+    return out + reference
+
+
 def _sorted_rows(main: dict, combinespw: bool) -> np.ndarray:
-    """Row numbers sorted (stably) by TIME_CENTROID, ANTENNA1, ANTENNA2, FIELD_ID (+ DATA_DESC_ID if not combined)."""
-    keys = [main["FIELD_ID"], main["ANTENNA2"], main["ANTENNA1"], main["TIME_CENTROID"]]
+    """Row numbers sorted (stably) by DATE, ANTENNA1, ANTENNA2, FIELD_ID (+ DATA_DESC_ID if not combined)."""
+    keys = [main["FIELD_ID"], main["ANTENNA2"], main["ANTENNA1"], main["DATE"]]
     if not combinespw:
         keys.insert(0, main["DATA_DESC_ID"])
     return np.lexsort(keys)
@@ -444,26 +496,25 @@ def _sorted_rows(main: dict, combinespw: bool) -> np.ndarray:
 def _time_baseline_groups(main: dict, if_of_row: np.ndarray) -> tuple:
     """The time-baseline groups of ``combinespw``: ``(rows, group, ngroups)``.
 
-    A group is the rows of one baseline, field and array whose TIME lies within 0.2 INTERVAL of the row before,
-    at most one row per IF (a repeated IF starts a further group). ``rows`` are the input row numbers sorted by
-    group and IF inside it, ``group`` (same length) their group number. Groups are numbered in time-baseline
-    order: by the TIME_CENTROID of their lowest IF, then ANTENNA1, ANTENNA2 and FIELD_ID.
+    A group is the rows of one baseline, field and array whose DATE (:func:`_integration_times`) lies within 0.2
+    INTERVAL of the row before, at most one row per IF (a repeated IF starts a further group). ``rows`` are the
+    input row numbers sorted by group and IF inside it, ``group`` (same length) their group number. Groups are
+    numbered in time-baseline order: by the DATE of their lowest IF, then ANTENNA1, ANTENNA2 and FIELD_ID.
 
     This is where the writer departs from casacore on purpose. ``MSFitsOutput`` sorts on TIME_CENTROID and
     groups consecutive rows of one baseline; after time averaging, TIME_CENTROID differs between spectral
     windows (by the flagged samples: 0.3 s median on the LBA splits of V589), so the rows of one integration
     interleave with other baselines, its groups break into one or two IFs, and casacore reads the IFs after a
     group's last one from whatever row comes next - another baseline. V589 (2026-12-02): 26-28 % of the
-    unflagged samples of every exported file belonged to another baseline. TIME, the centre of the
-    integration, is the same in every spectral window; on data whose TIME_CENTROID agrees across them the
-    groups, their order and the output are casacore's.
+    unflagged samples of every exported file belonged to another baseline. DATE is the same in every spectral
+    window; on data whose TIME_CENTROID agrees across them the groups and their order are casacore's.
     """
     nrow = if_of_row.size
     if not nrow:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), 0
     ant1, ant2 = np.asarray(main["ANTENNA1"]), np.asarray(main["ANTENNA2"])
     field, array = np.asarray(main["FIELD_ID"]), np.asarray(main["ARRAY_ID"])
-    time = np.asarray(main["TIME"], dtype=np.float64)
+    time = np.asarray(main["DATE"], dtype=np.float64)
     width = np.asarray(main["INTERVAL"], dtype=np.float64)
     order = np.lexsort((if_of_row, time, array, field, ant2, ant1))
     t = time[order]
@@ -486,9 +537,8 @@ def _time_baseline_groups(main: dict, if_of_row: np.ndarray) -> tuple:
     rows, group = order[rows_by_group], local[rows_by_group]
     starts = np.flatnonzero(np.concatenate([[True], group[1:] != group[:-1]]))
     lead = rows[starts]                                          # the lowest IF of each group
-    centroid = np.asarray(main["TIME_CENTROID"], dtype=np.float64)[lead]
     rank = np.empty(starts.size, dtype=np.int64)
-    rank[np.lexsort((field[lead], ant2[lead], ant1[lead], centroid))] = np.arange(starts.size)
+    rank[np.lexsort((field[lead], ant2[lead], ant1[lead], time[lead]))] = np.arange(starts.size)
     group = rank[group]
     resort = np.lexsort((if_of_row[rows], group))
     return rows[resort], group[resort], int(starts.size)
@@ -519,7 +569,7 @@ def _output_rows(main: dict, order: np.ndarray, if_of_row: np.ndarray, nif: int,
 def _random_parameters(main: dict, first: np.ndarray, antnums: np.ndarray, combinespw: bool, setup: dict) -> tuple:
     """``(values (nout, pcount) float32, names, comments)`` of the random parameters of every output row."""
     uvw = main["UVW"][first] * (1.0 / SPEED_OF_LIGHT)
-    jd = np.asarray(main["TIME_CENTROID"], dtype=np.float64)[first] / SECONDS_PER_DAY + JD_OF_MJD0
+    jd = np.asarray(main["DATE"], dtype=np.float64)[first] / SECONDS_PER_DAY + JD_OF_MJD0
     day = np.trunc(jd)
     columns = [uvw[:, 0], uvw[:, 1], uvw[:, 2], day, jd - np.floor(jd)]
     names, comments = ["UU", "VV", "WW", "DATE", "DATE"], ["", "", "", "Day number", "Day fraction"]

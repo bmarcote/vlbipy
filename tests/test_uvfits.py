@@ -83,6 +83,7 @@ def test_rsm07_split_exports_like_casa(tmp_path, monkeypatch):
     pytest.importorskip("casatools")
     casatasks = pytest.importorskip("casatasks")
     from astropy.io import fits
+    from vlbipy.casacore_format.table import Table
     from vlbipy.solvers.uvfits import exportuvfits
     options = {"datacolumn": "data", "multisource": False, "combinespw": True, "padwithflags": True,
                "overwrite": True}
@@ -96,7 +97,16 @@ def test_rsm07_split_exports_like_casa(tmp_path, monkeypatch):
             assert header.pop("RADESYS") == "ICRS"
             assert header["EPOCH"] == 2000.0
         assert list(header.items()) == list(casa[0].header.items())
-        assert np.array_equal(ours[0].data.view(np.uint8), casa[0].data.view(np.uint8))   # data and parameters
+        # Data and parameters, but for DATE: CASA writes TIME_CENTROID, half an integration after the time of the uvw.
+        raw, casa_raw = ours[0].data.view(np.ndarray), casa[0].data.view(np.ndarray)
+        dates = [raw.dtype.names[k] for k, name in enumerate(ours[0].data.parnames) if name.startswith("DATE")]
+        for name in raw.dtype.names:
+            if name not in dates:
+                assert np.array_equal(raw[name], casa_raw[name]), name
+        with Table(SPLIT) as table:
+            offset = np.unique(np.round(table.getcol("TIME_CENTROID") - table.getcol("TIME"), 6))
+        late = sum(casa_raw[name].astype(float) - raw[name].astype(float) for name in dates) * 86400
+        assert offset.size == 1 and np.allclose(late, offset[0], atol=0.02)        # float32 fractions of a day
         for index in range(1, len(casa)):
             assert list(ours[index].header) == list(casa[index].header)
             for card, our_card in zip(casa[index].header.cards, ours[index].header.cards):
@@ -109,14 +119,16 @@ def test_rsm07_split_exports_like_casa(tmp_path, monkeypatch):
 
 
 def _main_with_jittered_centroids(nif=4, times=(100.0, 110.0), baselines=((0, 1), (0, 2), (1, 2)), seed=1):
-    """Rows of a time-averaged split: TIME is the bin centre in every IF, TIME_CENTROID moves per IF (flags)."""
+    """Rows of a time-averaged split: TIME is the bin centre in every IF, TIME_CENTROID moves per IF (weights)."""
+    from vlbipy.solvers.uvfits import _integration_times
     rng = np.random.default_rng(seed)
     rows = [(t, a1, a2, spw) for t in times for a1, a2 in baselines for spw in range(nif)]
     rng.shuffle(rows)
     time, ant1, ant2, spw = (np.array(col) for col in zip(*rows))
-    return {"TIME": time.astype(float), "TIME_CENTROID": time + rng.uniform(-1.5, 1.5, time.size),
-            "INTERVAL": np.full(time.size, 10.0), "ANTENNA1": ant1, "ANTENNA2": ant2,
-            "FIELD_ID": np.zeros(time.size, int), "ARRAY_ID": np.zeros(time.size, int)}, spw
+    main = {"TIME": time.astype(float), "TIME_CENTROID": time + rng.uniform(-1.5, 1.5, time.size),
+            "INTERVAL": np.full(time.size, 10.0), "ANTENNA1": ant1, "ANTENNA2": ant2, "DATA_DESC_ID": spw,
+            "FIELD_ID": np.zeros(time.size, int), "ARRAY_ID": np.zeros(time.size, int)}
+    return main | {"DATE": _integration_times(main)}, spw
 
 
 def test_combinespw_groups_never_mix_baselines():
@@ -132,8 +144,7 @@ def test_combinespw_groups_never_mix_baselines():
         for name in ("ANTENNA1", "ANTENNA2", "TIME"):
             assert np.unique(main[name][out_row]).size == 1, name
         assert lead == out_row[0]
-    lead_time = main["TIME_CENTROID"][first]
-    assert np.all(np.diff(main["TIME"][first]) >= 0) and lead_time.size == 6   # time-baseline order
+    assert np.all(np.diff(main["DATE"][first]) >= 0) and first.size == 6        # time-baseline order
     assert sorted(index.ravel().tolist()) == list(range(main["TIME"].size))     # every row exactly once
 
 
@@ -150,3 +161,43 @@ def test_combinespw_pads_a_missing_if_and_splits_a_repeated_one():
     ifs = np.concatenate([if_of_row, [1]])
     index, _, ngroups = _output_rows(twice, _sorted_rows(twice, True), ifs, 4, True, True)
     assert ngroups == 2 and sorted(index[index >= 0].tolist()) == list(range(ifs.size))
+
+
+def _rows(rows, array=None):
+    """Main-table columns of ``(TIME, INTERVAL, ANTENNA1, ANTENNA2, DATA_DESC_ID)`` rows."""
+    time, interval, ant1, ant2, ddid = (np.array(column) for column in zip(*rows))
+    return {"TIME": 5e9 + time.astype(float), "INTERVAL": interval.astype(float), "ANTENNA1": ant1, "ANTENNA2": ant2,
+            "DATA_DESC_ID": ddid, "ARRAY_ID": np.zeros(time.size, int) if array is None else np.array(array)}
+
+
+def test_every_row_of_a_bin_gets_the_middle_of_the_bin():
+    """ES116A (2026-12-20): with a date per baseline Difmap found 20617 integrations instead of 2214 in one file and
+    its self-calibration flagged 3/4 of the data. Rows that miss a part of the bin must get the date of the bin."""
+    from vlbipy.solvers.uvfits import _integration_times
+    # Bins 0-10 and 10-20 s; then a scan that starts at 33 s and whose last bin has 6 s.
+    rows = [(5, 10, 0, 1, 0), (5, 10, 0, 1, 1), (2, 4, 0, 2, 0), (3, 6, 0, 2, 1), (9, 2, 1, 2, 0),
+            (15, 10, 0, 1, 0), (11, 2, 0, 2, 0), (19, 2, 1, 2, 0),
+            (38, 10, 0, 1, 0), (46, 6, 0, 1, 0), (44, 2, 0, 2, 0)]
+    expected = [5, 5, 5, 5, 5, 15, 15, 15, 38, 46, 46]
+    shuffle = np.random.default_rng(3).permutation(len(rows))
+    dates = _integration_times(_rows([rows[k] for k in shuffle])) - 5e9
+    assert np.allclose(dates, np.array(expected)[shuffle], atol=1e-6)
+    assert np.unique(dates).size == 4                                     # equal to the last bit inside a bin
+
+
+def test_dates_of_data_without_averaging_are_the_times():
+    from vlbipy.solvers.uvfits import _integration_times
+    rows = [(2 * k, 2, a, b, spw) for k in range(5) for a, b in ((0, 1), (0, 2), (1, 2)) for spw in range(2)]
+    main = _rows(rows)
+    assert np.allclose(_integration_times(main), main["TIME"], rtol=0, atol=1e-6)
+
+
+def test_rows_of_one_baseline_never_share_a_date():
+    """Two baselines with other integration times: the 8-s row covers four 2-s rows, which stay apart."""
+    from vlbipy.solvers.uvfits import _integration_times
+    rows = [(4, 8, 0, 1, 0)] + [(1 + 2 * k, 2, 2, 3, 0) for k in range(4)] + [(9, 2, 0, 1, 0), (9, 2, 2, 3, 0)]
+    main = _rows(rows)
+    assert np.allclose(_integration_times(main), main["TIME"], rtol=0, atol=1e-6)
+    # As arrays of their own, each is regular: no row of one changes the dates of the other.
+    main = _rows([(4, 8, 0, 1, 0), (1, 2, 2, 3, 0), (3, 2, 2, 3, 0), (3, 2, 2, 4, 0)], array=[0, 1, 1, 1])
+    assert np.allclose(_integration_times(main) - 5e9, [4, 1, 3, 3], atol=1e-6)
