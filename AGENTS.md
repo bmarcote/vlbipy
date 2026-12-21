@@ -499,7 +499,7 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   backends: `smart_enabled()` False, the pipeline keeps tfcrop / per-baseline outliers). Statistics live in
   difmapy (`difmapy.outliers`, also behind difmapy Shift+S); this side bins the MS (worker jobs over row blocks,
   parallel hands, CORRECTED through the deferred view) and turns masks into `flagdata(mode="list")` commands.
-- Pipeline: `flag.initial` -> stage precal (raw FF+PC, `align_phases`, amplitudes only); `flag.outliers` ->
+- Pipeline: `flag.initial` -> stage precal (raw FF+PC, `align_phases`, complex values); `flag.outliers` ->
   off_source (first pass) + stage phasecal on `phaseref_plan().references` (targets without phase referencing),
   phases tested; steps `flag_smart_phasecal[_reweighted]`; stage target (targets + check sources, amplitudes only
   unless `target_phases`) in `SelfcalNamespace.run_all` before `export.per_source`, or in `_selfcal_then_split`
@@ -507,11 +507,15 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
 - Superseded when enabled: tfcrop (initial) and the per-baseline spike pass of `flag.outliers`. Kept: a-priori,
   autocorr, quack (targets are too faint for the smart pass to see their slews), weak polarizations, band edges,
   off_source (transfers the slew times to faint fields), AI distribution flags.
-- RSM07 (2026-11-11): raw FF 3.7% / PC 1.5% (WB slews at scan starts), corrected PC 2.9%, target 13% (WB still
-  off source at most target scan starts after the old pipeline, HH at low elevation). A second pass on the flagged
-  MS finds 0-0.03%. Floors matter: phases of calibrated data still wander 10-20 deg; a 3-deg tolerance flagged 34%.
-- Raw/target phases are never tested: antenna-coherent phase wander is atmosphere, not a defect, and the antenna
-  statistic is built to find antenna-coherent departures.
+- Every departure is split along the reference (projection: unbiased at low SNR, unlike `|V|-|M|`) and across it,
+  each part with its OWN robust noise (Gaussian MAD per scan, followed over the trend window): raw/phase-referenced
+  phases scatter 1.5-3x the thermal noise (atmosphere), and a shared noise let that hide 3/4 of a 20% amplitude
+  drop (synthetic). So raw data are tested on the complex values (`use_phases=True`, precal stage); targets stay
+  amplitude-only unless `target_phases` (RSM07: a redistribution, not a clear gain). All checks and numbers:
+  `docs/smart_outliers_appendix.md`.
+- RSM07 (separate noises): raw FF 4.1% / PC 3.8%, calibrated PC 4.8% (WB still slewing in bins 1-2 of ~30% of
+  the PC scans: 5%/57% of its amplitude), target 13.6% (amplitude only). A second pass finds <0.06% (target
+  0.25%). Floors matter: on the bright calibrated FF a 3-deg tolerance flagged 34% (DE 66%, HH 52%).
 
 ## Command line and API layout (2026-12-21)
 

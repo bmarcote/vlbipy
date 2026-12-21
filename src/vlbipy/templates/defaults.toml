@@ -121,7 +121,8 @@ scan_floor = 0.2             # nor scan levels within this fraction of the trend
 trend_minutes = 60.0         # half-width of the window the trend and the noise follow (elevation timescale)
 full_scan_fraction = 0.9     # a phase-calibrator scan an antenna loses this much of costs it the target scans
                              # next to it (only with [flagging].phaseref_gaps = false)
-target_phases = false        # test the targets' phases too (only once they are phase self-calibrated)
+target_phases = false        # test the targets' phases too (raw data and calibrators always are; on the RSM07
+                             # target it moved flags around without a clear gain: docs/smart_outliers_appendix.md)
 
 # Initial auto-flagging of the calibrators (per baseline; flags are never extended).
 [flagging.tfcrop]

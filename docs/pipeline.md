@@ -177,8 +177,10 @@ selection). Per source, every baseline, subband, channel block and parallel
 hand is expected to follow a smooth trend in the complex plane: each time bin
 (`timebin`, 15 s, never across scans) is compared with the other bins of its
 scan, each scan with a robust local-linear trend of the source's other scans
-(hour timescale: elevation). Departures are split into an amplitude and a phase
-part; an antenna's fault moves all its baselines together, so the medians of
+(hour timescale: elevation). Departures are split into an amplitude part (the
+projection on the reference) and a phase part, each with its own robust noise,
+so the atmospheric wander of raw phases widens the phase tolerance only; an
+antenna's fault moves all its baselines together, so the medians of
 those parts over its baselines (×√(2n/π)) single out the antenna responsible,
 which is flagged (`antenna_sigma`, 5) over the time and channel range of the
 fault, grown through its rising and decaying edges (`edge_sigma`). A departure
@@ -188,13 +190,14 @@ whole phase-calibrator scan is also flagged in the target scans next to it.
 
 The pipeline runs three passes (`[flagging.smart]`, enabled by default on
 dask-ms): `precal` on the raw fringe finders and phase calibrators (instead of
-tfcrop; amplitudes only, the raw phases are aligned per scan), `phasecal` on
+tfcrop; complex values, the raw phases aligned per scan first), `phasecal` on
 the phase-reference sources after mbd2 (instead of the per-baseline outlier
 pass, which `flag.outliers` then delegates to; the off-source measurement still
 runs first, and again after reweighting), and `target` on the targets and check
 sources with their final calibration, before the split (amplitudes only unless
 `target_phases`). Each pass writes its commands and report to
-`flags/<code>.smart_outliers.<stage>.json`.
+`flags/<code>.smart_outliers.<stage>.json`. The checks behind the model and
+these choices are in the [smart-outlier appendix](smart_outliers_appendix.md).
 
 ### `flag.outliers`
 

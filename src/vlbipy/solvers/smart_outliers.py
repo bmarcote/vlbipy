@@ -366,9 +366,9 @@ def smart_outliers(ms, *, fields: list[str], column: str = "data", settings=None
     column : str
         ``'data'`` (raw) or ``'corrected'`` (a deferred calibration is applied while reading).
     settings : difmapy.outliers.OutlierSettings or dict, optional
-        Model settings (defaults otherwise). A dict without ``align_phases`` / ``use_phases`` aligns the phases of
-        raw data (``column='data'``: not fringe-fitted, they rotate within every scan) and tests their amplitude
-        only (their antenna phases wander until calibrated); corrected data are tested as they are, in full.
+        Model settings (defaults otherwise). A dict without ``align_phases`` aligns the phases of raw data
+        (``column='data'``: not fringe-fitted, they rotate within every scan); without ``use_phases`` the complex
+        values are tested, the phase part with its own noise (which takes up how much raw phases wander).
     timebin : float
         Time bin [s].
     blocks : int
@@ -395,8 +395,8 @@ def smart_outliers(ms, *, fields: list[str], column: str = "data", settings=None
     if not timebin > 0:
         raise ValueError(f"smart_outliers: timebin must be positive, not {timebin}")
     if not isinstance(settings, OutlierSettings):
-        raw = column == "data"
-        settings = OutlierSettings.from_mapping({"align_phases": raw, "use_phases": not raw, **dict(settings or {})})
+        settings = OutlierSettings.from_mapping({"align_phases": column == "data", "use_phases": True,
+                                                 **dict(settings or {})})
     engine = table_engine()
     setup = read_setup(ms, engine=engine)
     layout = read_layout(ms, engine=engine)

@@ -346,13 +346,14 @@ def build_parser(full: bool = False) -> argparse.ArgumentParser:
     opts.add(g, "--field", default="", basic=False, help="smart-outliers: source name(s), comma-separated "
                                                          "(default: every source)")
     opts.add(g, "--column", choices=["data", "corrected"], default="corrected", basic=False,
-             help="smart-outliers: data column (raw 'data': phases aligned, amplitudes tested only)")
+             help="smart-outliers: data column (raw 'data': phases aligned within each scan)")
     opts.add(g, "--sigma", type=float, basic=False, help="smart-outliers: outlier threshold of a visibility "
                                                          "(default 3)")
     opts.add(g, "--antenna-sigma", type=float, dest="antenna_sigma", basic=False,
              help="smart-outliers: threshold of an antenna's combined statistic (default 5)")
     opts.add(g, "--no-phases", action="store_true", dest="no_phases", basic=False,
-             help="smart-outliers: test the amplitudes only (phases not calibrated on the source itself)")
+             help="smart-outliers: test the amplitudes only, as |V|-|M| (default: the complex values, "
+                  "the phases with their own noise)")
     opts.finish()
 
     opts = command("calibrate", usage="vlbipy calibrate [STEP ...] -p CODE [options]")
