@@ -70,9 +70,9 @@ def _prepare(column: ColumnDesc, values, nrow: int):
     if column.dtype == TP_STRING and not column.is_array:
         values = [str(v) for v in values]
     elif column.is_array and not (column.shape and is_direct(column)):
-        if isinstance(values, np.ndarray) and values.dtype != object:
-            values = [values[i] for i in range(len(values))]
-        else:
+        # An array of cells of one shape stays one array: the StandardStMan writer stores it at once.
+        if not (isinstance(values, np.ndarray) and values.dtype != object and values.ndim >= 1
+                and column.dtype != TP_STRING):
             values = list(values)
     else:
         values = np.asarray(values, dtype=SCALAR_DTYPES.get(column.dtype, None) if column.dtype != TP_STRING

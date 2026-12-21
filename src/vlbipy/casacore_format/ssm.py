@@ -263,10 +263,13 @@ class StandardManager:
 
     def _read_indirect(self, column: ColumnDesc, start: int, nrow: int):
         arrays = self._arrays()
-        offsets = []
-        for byte_start, first, count in self._pieces(column.name, start, nrow):
-            offsets.extend(np.frombuffer(self.data, dtype=np.dtype("i8").newbyteorder(self.prefix), count=count,
-                                         offset=byte_start + first * 8).tolist())
+        pieces = [np.frombuffer(self.data, dtype=np.dtype("i8").newbyteorder(self.prefix), count=count,
+                                offset=byte_start + first * 8)
+                  for byte_start, first, count in self._pieces(column.name, start, nrow)]
+        offsets = np.concatenate(pieces).astype(np.int64) if pieces else np.zeros(0, dtype=np.int64)
+        stacked = arrays.read_many(offsets, column.dtype)
+        if stacked is not None:
+            return stacked
         cells = [arrays.read(int(o), column.dtype) if o else None for o in offsets]
         shapes = {c.shape for c in cells if c is not None}
         if len(shapes) == 1 and all(c is not None for c in cells):
@@ -285,7 +288,12 @@ class StandardManager:
         nrow = len(values)
         if column.is_array and not is_direct(column):
             arrays, done = self._arrays(), 0
-            for byte_start, first, count in self._pieces(column.name, start, nrow):
+            pieces = self._pieces(column.name, start, nrow)
+            slots = [np.frombuffer(self.data, dtype=np.dtype("i8").newbyteorder(self.prefix), count=count,
+                                   offset=byte_start + first * 8) for byte_start, first, count in pieces]
+            if slots and arrays.write_many(np.concatenate(slots).astype(np.int64), column.dtype, values):
+                return                                         # every array overwritten where it was
+            for byte_start, first, count in pieces:
                 for k in range(count):
                     at = byte_start + (first + k) * 8
                     (offset,) = struct.unpack_from(self.prefix + "q", self.data, at)
@@ -391,6 +399,10 @@ def write_standard_manager(table_path, seqnr: int, name: str, columns: list[Colu
 
     for column, offset in zip(columns, offsets):
         column_values = values[column.name]
+        pointers_of_rows = None
+        if column.is_array and not is_direct(column) and column.dtype != TP_STRING \
+                and isinstance(column_values, np.ndarray) and column_values.dtype != object:
+            pointers_of_rows = array_file.append_many(column_values, column.dtype)      # every cell at once
         for b in range(ndata):
             first = b * rows_per_bucket
             count = min(rows_per_bucket, nrow - first)
@@ -411,6 +423,8 @@ def write_standard_manager(table_path, seqnr: int, name: str, columns: list[Colu
                     else:
                         sb, so = store_string(data)
                         struct.pack_into(prefix + "iii", target, offset + 12 * k, sb, so, len(data))
+            elif pointers_of_rows is not None:
+                target[offset:offset + 8 * count] = pointers_of_rows[first:first + count].astype(prefix + "i8").tobytes()
             elif column.is_array and not is_direct(column):
                 pointers = []
                 for k in range(count):

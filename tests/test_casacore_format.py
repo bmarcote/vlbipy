@@ -574,3 +574,56 @@ def test_arrays_outside_the_buckets_are_written_in_place(tmp_path, maker):
         assert np.array_equal(table.getcell("NEW", 298), new[0]) and np.array_equal(table.getcell("NEW", 290), new[0])
         assert np.array_equal(table.getcol("FPARAM"), fparam)
         assert np.array_equal(table.getcol("ROW"), np.arange(nrow))
+
+
+@pytest.mark.parametrize("big_endian", [False, True])
+@pytest.mark.parametrize("dtype_code, cells", [
+    ("float", np.arange(40 * 2 * 3, dtype=np.float32).reshape(40, 2, 3)),
+    ("complex", (np.arange(40 * 4) + 1j).astype(np.complex64).reshape(40, 4, 1)),
+    ("bool", (np.arange(40 * 3 * 5) % 3 == 0).reshape(40, 3, 5)),          # 15 bits: cells not byte multiples
+    ("double", np.arange(40, dtype=np.float64))])                          # cells of no axes
+def test_indirect_cells_of_one_shape_are_read_and_written_at_once(tmp_path, big_endian, dtype_code, cells):
+    """Calibration tables keep CPARAM, FLAG, SNR, ... as indirect arrays: 293 k cells of ES116A's autolevel table
+    took 0.9 s a column cell by cell. All at once they must give the same values and the same bytes."""
+    from vlbipy.casacore_format.aipsio import dtype_code_of
+    from vlbipy.casacore_format.arrayfile import ArrayFile, ArrayFileWriter
+    code = dtype_code_of(cells.dtype)
+    one, many = ArrayFileWriter(big_endian), ArrayFileWriter(big_endian)
+    one.append(np.zeros(3, dtype=np.int32), dtype_code_of(np.dtype(np.int32)))     # 12 data bytes: next is padded
+    many.append(np.zeros(3, dtype=np.int32), dtype_code_of(np.dtype(np.int32)))
+    singles = [one.append(cell, code) for cell in cells]
+    offsets = many.append_many(cells, code)
+    assert list(offsets) == singles and one.getvalue() == many.getvalue()
+    path = tmp_path / "table.f0i"
+    path.write_bytes(many.getvalue())
+    arrays = ArrayFile(path, big_endian)
+    stacked = arrays.read_many(offsets, code)
+    assert stacked.dtype.isnative and np.array_equal(stacked, cells)
+    assert np.array_equal(stacked, np.stack([arrays.read(int(o), code) for o in offsets]))
+    assert np.array_equal(arrays.read_many(offsets[::-3], code), cells[::-3])         # gathered, not strided
+    writable = ArrayFile(path, big_endian, writable=True)
+    changed = ~cells[5:9] if cells.dtype == bool else cells[5:9] * 3
+    assert writable.write_many(offsets[5:9], code, changed)
+    writable.flush()
+    expected = cells.copy()
+    expected[5:9] = changed
+    assert np.array_equal(ArrayFile(path, big_endian).read_many(offsets, code), expected)
+
+
+def test_indirect_cells_fall_back_to_one_by_one(tmp_path):
+    """Undefined cells, cells of other shapes, strings and arrays two cells share are left to the per-cell code."""
+    from vlbipy.casacore_format.aipsio import TP_STRING, dtype_code_of
+    from vlbipy.casacore_format.arrayfile import ArrayFile, ArrayFileWriter
+    code = dtype_code_of(np.dtype(np.float32))
+    writer = ArrayFileWriter(False)
+    a, b = writer.append(np.ones((2, 2), np.float32), code), writer.append(np.ones((3, 2), np.float32), code)
+    c = writer.append(np.ones((2, 2), np.float32), code)
+    path = tmp_path / "table.f0i"
+    path.write_bytes(writer.getvalue())
+    arrays = ArrayFile(path, False, writable=True)
+    assert arrays.read_many([a, b], code) is None and arrays.read_many([a, 0], code) is None
+    assert arrays.read_many([a, c], TP_STRING) is None
+    assert not arrays.write_many([a, c], code, np.zeros((2, 3, 2), np.float32))         # another shape
+    arrays.data[c:c + 4] = (2).to_bytes(4, "little")                                   # shared by two cells
+    assert not arrays.write_many([a, c], code, np.zeros((2, 2, 2), np.float32))
+    assert np.array_equal(arrays.read(a, code), np.ones((2, 2)))                        # nothing was changed
