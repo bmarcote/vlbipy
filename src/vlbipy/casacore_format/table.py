@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import copy
 import sys
+from bisect import bisect_left
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
-from .aipsio import TableRef
+from . import flatspectra
+from .aipsio import SCALAR_DTYPES, TableRef
 from .ism import IncrementalManager
 from .ssm import StandardManager
 from .tabledat import (ConcatDat, DataManagerEntry, LockInfo, TableDat, UnsupportedTable, effective_nrow,
@@ -55,6 +57,34 @@ def _runs(rows: np.ndarray, gap: int = 64, span: int = 50_000) -> list:
     return groups
 
 
+class _RowSpans:
+    """Row ranges ``[start, stop)``, kept merged and sorted: which rows a handle has written."""
+
+    def __init__(self) -> None:
+        self.starts: list[int] = []
+        self.stops: list[int] = []
+
+    def __bool__(self) -> bool:
+        return bool(self.starts)
+
+    def add(self, start: int, stop: int) -> None:
+        """Add rows ``[start, stop)``, merged with the ranges they touch."""
+        first = bisect_left(self.starts, start)
+        if first > 0 and self.stops[first - 1] >= start:
+            first -= 1
+        last = first
+        while last < len(self.starts) and self.starts[last] <= stop:
+            start, stop = min(start, self.starts[last]), max(stop, self.stops[last])
+            last += 1
+        self.starts[first:last] = [start]
+        self.stops[first:last] = [stop]
+
+    def overlaps(self, start: int, stop: int) -> bool:
+        """Whether any of rows ``[start, stop)`` is in a range."""
+        index = bisect_left(self.starts, stop) - 1
+        return index >= 0 and self.stops[index] > start
+
+
 class Table:
     """A casacore table on disk.
 
@@ -69,6 +99,10 @@ class Table:
     def __init__(self, path, readonly: bool = True) -> None:
         self.path = Path(path)
         self.readonly = readonly
+        # Spectra recorded as one value per row (:mod:`.flatspectra`): checked at the first read of one; the rows
+        # of the weights this handle wrote since, whose spectra are then read from disk.
+        self._flat: Optional[frozenset] = None
+        self._flat_written = _RowSpans()
         raw = (self.path / "table.dat").read_bytes()
         kind = table_kind(raw)
         self.parts: list[Table] = []
@@ -163,8 +197,44 @@ class Table:
         start, nrow = self._rows(start, nrow)
         if self.parts:
             return self._concat_read(lambda part, s, n: part.getcol(name, s, n), start, nrow)
+        repeated = self._repeated(name, start, nrow)
+        if repeated is not None:
+            return np.array(repeated)
         column = self.dat.column(name)
         return self._manager(column.seqnr).read(column, start, nrow)
+
+    def _repeated(self, name: str, start: int, nrow: int) -> Optional[np.ndarray]:
+        """Spectrum ``name`` (WEIGHT_SPECTRUM, SIGMA_SPECTRUM) of rows ``[start, start + nrow)`` as a read-only view of
+        its per-row column repeated over the channels, when the table records that it holds one value per row
+        (:func:`.flatspectra.flat_spectra`) and this handle has not written those rows of the weights; None
+        otherwise."""
+        partner = flatspectra.PAIRS.get(name)
+        if partner is None or nrow <= 0 or partner not in self.colnames():
+            return None
+        if self._flat is None:
+            self._flat = flatspectra.flat_spectra(self)
+        if name not in self._flat or self._flat_written.overlaps(start, start + nrow):
+            return None
+        cell = self._cell_shape(name, start, nrow)
+        if cell is None or len(cell) != 2:
+            return None
+        per_row = self.getcol(partner, start, nrow)
+        if per_row.shape != (nrow, cell[1]):
+            return None
+        dtype = np.dtype(SCALAR_DTYPES[self.dat.column(name).dtype])
+        return np.broadcast_to(per_row.astype(dtype, copy=False)[:, None, :], (nrow,) + tuple(cell))
+
+    def _cell_shape(self, name: str, start: int, nrow: int) -> Optional[tuple]:
+        """The C-order cell shape shared by rows ``[start, start + nrow)`` of an array column, known without reading
+        them (tiled columns, fixed shapes); None when the rows differ or it is not known."""
+        column = self.dat.column(name)
+        manager = self._manager(column.seqnr)
+        if isinstance(manager, TiledManager):
+            if manager.type_name == "TiledCellStMan":
+                return None
+            shapes = {tuple(manager.cubes[index].shape[:-1][::-1]) for index, _, _, _ in manager.locate(start, nrow)}
+            return shapes.pop() if len(shapes) == 1 else None
+        return tuple(column.shape[::-1]) if column.is_array and column.shape else None
 
     def getrows(self, name: str, rows) -> np.ndarray:
         """The cells of an array or number column at the sorted row numbers ``rows``.
@@ -198,7 +268,9 @@ class Table:
         if self.parts:
             return self._concat_read(lambda part, s, n: part.getcolslice(name, blc, trc, inc, s, n), start, nrow)
         inc = inc or [1] * len(blc)
-        cells = self.getcolview(name, start, nrow)
+        cells = self._repeated(name, start, nrow)
+        if cells is None:
+            cells = self.getcolview(name, start, nrow)
         # As in casacore: a negative blc starts at 0, a negative trc runs to the end of the axis.
         index = (slice(None),) + tuple(slice(max(int(b), 0), (int(t) + 1) if int(t) >= 0 else n, max(int(i), 1))
                                        for b, t, i, n in zip(blc, trc, inc, cells.shape[1:]))
@@ -238,6 +310,12 @@ class Table:
                 if last > first:
                     part.putcol(name, values[first - start:last - start], first - offset)
             return
+        if name in flatspectra.PAIRS or name in flatspectra.PAIRS.values():
+            # These rows' spectra may no longer repeat their weights: read from disk, and the record is dropped
+            # (its writer records it again when it knows).
+            if not self._flat_written:
+                flatspectra.clear(self.path)
+            self._flat_written.add(int(start), int(start) + len(values))
         column = self.dat.column(name)
         manager = self._manager(column.seqnr)
         if isinstance(manager, IncrementalManager):

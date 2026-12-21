@@ -38,6 +38,7 @@ from typing import Optional
 
 import numpy as np
 
+from ..casacore_format import flatspectra
 from ..logging_utils import get_logger
 from .msio import compiled_engine, ms_parts, open_table, table_engine
 from .workers import run_jobs
@@ -150,6 +151,7 @@ def reset_part_job(*, path: str, engine: str, chunk_rows: int, spectra: bool, ze
     try:
         nrow = handle.nrows()
         written = [name for name in SPECTRUM_COLUMNS if name in handle.colnames()] if spectra else []
+        repeating = set(written)            # every row is written: recorded for the native reader if they repeat
         for start in range(0, nrow, chunk_rows):
             count = min(chunk_rows, nrow - start)
             if zero_from == "flag":
@@ -167,12 +169,15 @@ def reset_part_job(*, path: str, engine: str, chunk_rows: int, spectra: bool, ze
             weights = import_weights(recorded, nominal, spectra=spectra)
             for name in ("WEIGHT", "SIGMA", *written):
                 handle.putcol(name, weights[name], start)
+            repeating = {name for name in repeating
+                         if flatspectra.repeats(weights[name], weights[flatspectra.PAIRS[name]])}
             # A correlation without any sample of weight: WEIGHT 0 (CASA's import), or 1 (vlbipy's, whose WEIGHT
             # comes from the median SIGMA_SPECTRUM, 1 where the weight is 0); its samples carry weight 0 either way.
             empty += int((~recorded.any(axis=1)).sum())
             cells += int(weights["WEIGHT"].size)
     finally:
         handle.close()
+    flatspectra.mark(path, repeating)
     return {"rows": nrow, "removed": removed, "spectra": written, "empty": empty, "cells": cells}
 
 

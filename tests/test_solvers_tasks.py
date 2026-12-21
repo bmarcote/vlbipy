@@ -1372,3 +1372,48 @@ def test_flag_snapshot_of_a_step_never_rewrites_a_version_another_step_uses(sim)
     tb.close()
     assert flag_snapshots.snapshot(sim["ms"], "a") == "pipeline_a.2"         # a again, with other flags
     assert flag_snapshots.load_index(sim["ms"])["b"]["version"] == "pipeline_a"
+
+
+@pytest.mark.parametrize("engine", ["native", "casacore"])
+def test_statwt_records_the_spectra_that_repeat_its_weights(sim, monkeypatch, engine):
+    """statwt writes WEIGHT in every channel of WEIGHT_SPECTRUM and rescales SIGMA_SPECTRUM like SIGMA: both then repeat
+    the per-row columns and are recorded for the native reader, which a second statwt reads them from - with the
+    same result as reading them from disk."""
+    from vlbipy.casacore_format import flatspectra
+    from vlbipy.casacore_format.table import Table
+    from vlbipy.solvers.statwt import statwt
+    if engine == "casacore":
+        pytest.importorskip("casacore.tables")
+    monkeypatch.setenv("VLBIPY_TABLE_ENGINE", engine)
+    tb = casatools.table()
+    tb.open(str(sim["ms"]), nomodify=False)
+    tb.addcols({"CORRECTED_DATA": _array("complex", [NCORR, NCHAN]), "WEIGHT_SPECTRUM": _array("float", [NCORR, NCHAN]),
+                "SIGMA_SPECTRUM": _array("float", [NCORR, NCHAN])})
+    tb.putcol("CORRECTED_DATA", np.asfortranarray(sim["data"].T))
+    sigma = np.asarray(tb.getcol("SIGMA")).T.astype(np.float32)
+    tb.putcol("SIGMA_SPECTRUM", np.asfortranarray(np.repeat(sigma[:, None, :], NCHAN, axis=1).T))
+    spectrum = np.ones((len(sigma), NCHAN, NCORR), dtype=np.float32)
+    spectrum[:, 0] = 2.0                                                # does not repeat WEIGHT before
+    tb.putcol("WEIGHT_SPECTRUM", np.asfortranarray(spectrum.T))
+    tb.close()
+    with Table(sim["ms"]) as table:
+        assert flatspectra.flat_spectra(table) == frozenset()
+    statwt(sim["ms"], column="CORRECTED_DATA", workers=2)
+    with Table(sim["ms"]) as table:
+        assert flatspectra.flat_spectra(table) == {"WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"}
+    weight, sigma, weight_spectrum, sigma_spectrum = _columns(sim["ms"], "WEIGHT", "SIGMA", "WEIGHT_SPECTRUM",
+                                                              "SIGMA_SPECTRUM")
+    assert flatspectra.repeats(weight_spectrum, weight) and flatspectra.repeats(sigma_spectrum, sigma)
+    # A copy has new files: its record is not honoured, and its spectra are read from disk.
+    copy = sim["ms"].parent / "copy.ms"
+    shutil.copytree(sim["ms"], copy)
+    with Table(copy) as table:
+        assert flatspectra.flat_spectra(table) == frozenset()
+    for ms in (sim["ms"], copy):
+        statwt(ms, column="CORRECTED_DATA", workers=2)
+    names = ("WEIGHT", "SIGMA", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "FLAG")
+    for name, ours, theirs in zip(names, _columns(sim["ms"], *names), _columns(copy, *names)):
+        np.testing.assert_array_equal(ours, theirs, err_msg=name)
+    with Table(copy) as table:
+        assert flatspectra.flat_spectra(table) == {"WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"}      # every row reweighted
+    workers.close_pool()

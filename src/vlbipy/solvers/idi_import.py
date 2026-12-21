@@ -39,6 +39,7 @@ from typing import Optional
 
 import numpy as np
 
+from ..casacore_format import flatspectra
 from ..logging_utils import get_logger
 from .workers import run_jobs
 
@@ -559,6 +560,9 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
             [resumed["partial_mask"]]
     maps: dict = {}
     saved = _time.monotonic()
+    # The spectra that hold their WEIGHT / SIGMA in every channel of every block (a resumed part cannot tell for the
+    # blocks written before): recorded for the native reader (vlbipy.casacore_format.flatspectra).
+    repeating = set() if done_blocks else {"WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"}
     with Table(Path(path), readonly=False) as out:
         number = 0
         for chunk in chunks:
@@ -579,6 +583,8 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
                                        ant1=index["ant1"][block], ant2=index["ant2"][block])
                 for name in ("DATA", "FLAG", "WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "SIGMA", "WEIGHT"):
                     out.putcol(name, values[name], start)
+                repeating = {name for name in repeating
+                             if flatspectra.repeats(values[name], values[flatspectra.PAIRS[name]])}
                 out.putcol("UVW", np.where(swapped[:, None], -uvw, uvw) * SPEED_OF_LIGHT, start)
                 flag_row[start:start + block.size] = values["FLAG_ROW"]
                 # Push the block to disk and unmap the output: written pages otherwise stay mapped and dirty in
@@ -608,6 +614,7 @@ def write_part_job(*, path: str, tables: list[dict], chunks: list[dict], index: 
              partial_rows=np.concatenate(partial_rows) if partial_rows else np.zeros(0, np.int64),
              partial_mask=np.concatenate(partial_mask) if partial_mask else np.zeros(shape, bool))
     checkpoint.unlink(missing_ok=True)
+    flatspectra.mark(path, repeating)
     return {"rows": nrow, "seconds": _time.perf_counter() - started,
             "resumed_rows": int(resumed["start"]) if resumed else 0}
 

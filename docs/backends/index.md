@@ -59,6 +59,17 @@ difmapy. A normal run imports neither `casatasks` nor `casatools`: no CASA log
 file appears. CASA is loaded only when a step has no native version (see
 [Fall-backs to CASA](#fall-backs-to-casa)), and the log says so.
 
+`WEIGHT_SPECTRUM` and `SIGMA_SPECTRUM` are each as large as half of `DATA`, and
+usually hold one value per row: the row's `WEIGHT` and `SIGMA` in every
+channel. The importer, `statwt` and the weight reset check this as they write
+them and record it in the table (`vlbipy_flat_spectra.json` in each table
+directory). While the record holds, the native reader returns the spectra from
+`WEIGHT` and `SIGMA`: the same values, without reading them from disk (a fringe
+fit of ES116A read its data 30% faster from a cold disk). Any later write to
+the weight columns, by vlbipy, CASA or any other program, ends the record, and
+the spectra are read from disk again until one of those writers records them
+anew.
+
 Imaging and self-calibration always run in difmapy on the per-source split
 measurement sets under this backend: a request for `tclean` or `wsclean`
 (`[imaging] imager`, `--imager`, `obs.clean.tclean()`) is redirected to

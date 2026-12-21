@@ -366,9 +366,13 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
     With ``keep_flags``, the stored FLAG and FLAG_ROW of every chunk whose flags change are returned under
     ``originals`` (``[(start, flag, flag_row)]``), for the flag version (see :func:`statwt`).
     """
+    from ..casacore_format import flatspectra
     from .applycal import corrected_chunks
     stats = {"rows": 0, "flagged_before": 0, "flagged_after": 0, "samples": 0,
              "wsum": 0.0, "wsum2": 0.0, "wcount": 0, "originals": []}
+    # WEIGHT_SPECTRUM is written as WEIGHT in every channel; SIGMA_SPECTRUM keeps repeating SIGMA where it did. The
+    # spectra known to do so in every row afterwards are recorded (:mod:`vlbipy.casacore_format.flatspectra`).
+    flat = {"before": _recorded_flat_spectra(path), "repeats": True, "rows": 0}
     live = set(view["entries_by_field"]) if view is not None else set()
 
     def reweight(start: int, nrow: int, values: np.ndarray, flags: np.ndarray, old: np.ndarray,
@@ -394,11 +398,15 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
             groups = None
         weight, starved = row_weights(values, flags, minsamp, estimator=estimator, rho=rho, inflation=inflation,
                                       groups=groups)
-        handle.putcol("SIGMA", rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight), start)
+        sigma = rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight)
+        if has_sigma_spectrum and sigma_spectrum is None:
+            sigma_spectrum = handle.getcol("SIGMA_SPECTRUM", start, nrow)        # before these rows' weights change
+        handle.putcol("SIGMA", sigma, start)
         if has_sigma_spectrum:
-            if sigma_spectrum is None:
-                sigma_spectrum = handle.getcol("SIGMA_SPECTRUM", start, nrow)
-            handle.putcol("SIGMA_SPECTRUM", rescaled_sigma(sigma_spectrum, old, weight), start)
+            spectrum = rescaled_sigma(sigma_spectrum, old, weight)
+            flat["repeats"] = flat["repeats"] and flatspectra.repeats(spectrum, sigma)
+            handle.putcol("SIGMA_SPECTRUM", spectrum, start)
+        flat["rows"] += nrow
         flags |= starved[:, None, :]
         after = int(np.count_nonzero(flags))
         flag_row = flags.all(axis=(1, 2))
@@ -460,9 +468,28 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
                     handle.putcol("CORRECTED_DATA", vis, start)
                 reweight(start, nrow, vis, flag, old, on_disk=flagged_before if write_corrected else None,
                          sigma_spectrum=sigma if has_sigma_spectrum else None)
+        every_row = flat["rows"] >= handle.nrows()
     finally:
         handle.close()
+    flat_after = set()
+    if has_weight_spectrum and (every_row or "WEIGHT_SPECTRUM" in flat["before"]):
+        flat_after.add("WEIGHT_SPECTRUM")
+    if has_sigma_spectrum and flat["repeats"] and (every_row or "SIGMA_SPECTRUM" in flat["before"]):
+        flat_after.add("SIGMA_SPECTRUM")
+    flatspectra.mark(path, flat_after)
     return stats
+
+
+def _recorded_flat_spectra(path) -> frozenset:
+    """The spectra table part ``path`` records as one value per row (none when the native engine cannot open it)."""
+    from ..casacore_format import flatspectra
+    from ..casacore_format.table import Table
+    from ..casacore_format.tabledat import UnsupportedTable
+    try:
+        with Table(path) as table:
+            return flatspectra.flat_spectra(table)
+    except (OSError, UnsupportedTable):
+        return frozenset()
 
 
 def _save_flags_before(ms, versionname: str, originals_by_part: list) -> None:

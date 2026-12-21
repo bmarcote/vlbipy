@@ -627,3 +627,70 @@ def test_indirect_cells_fall_back_to_one_by_one(tmp_path):
     arrays.data[c:c + 4] = (2).to_bytes(4, "little")                                   # shared by two cells
     assert not arrays.write_many([a, c], code, np.zeros((2, 2, 2), np.float32))
     assert np.array_equal(arrays.read(a, code), np.ones((2, 2)))                        # nothing was changed
+
+
+def _weights_table(path, *, repeat_weight: bool = True):
+    """A table with WEIGHT, SIGMA (nrow, 4) and tiled spectra (nrow, 8, 4); SIGMA_SPECTRUM repeats SIGMA in every
+    channel, WEIGHT_SPECTRUM repeats WEIGHT when ``repeat_weight``."""
+    rng = np.random.default_rng(9)
+    nrow = 120
+    weight = rng.uniform(1, 5, (nrow, 4)).astype(np.float32)
+    sigma = (1 / np.sqrt(weight)).astype(np.float32)
+    spectrum = np.repeat(weight[:, None, :], 8, axis=1)
+    if not repeat_weight:
+        spectrum[7, 3, 1] *= 2
+    values = {"WEIGHT": weight, "SIGMA": sigma, "WEIGHT_SPECTRUM": spectrum,
+              "SIGMA_SPECTRUM": np.repeat(sigma[:, None, :], 8, axis=1), "ROW": np.arange(nrow, dtype=np.int32)}
+    create_table(path, [array_column("WEIGHT", "float", shape=(4,)), array_column("SIGMA", "float", shape=(4,)),
+                        array_column("WEIGHT_SPECTRUM", "float", shape=(8, 4)),
+                        array_column("SIGMA_SPECTRUM", "float", shape=(8, 4)), scalar_column("ROW", "int")],
+                 nrow, values, tiled={"WEIGHT_SPECTRUM": (8, 4), "SIGMA_SPECTRUM": (8, 4)})
+    return values
+
+
+def test_recorded_spectra_are_read_from_the_per_row_weights(tmp_path):
+    """The reweighted ES116A rows hold WEIGHT and SIGMA in every channel: read from them, the spectra are the same
+    values for a hundredth of the bytes; a write of the weights through a handle, by casacore or by anything that
+    changes their files ends it."""
+    import os
+    from vlbipy.casacore_format import flatspectra
+    path = tmp_path / "w.tab"
+    values = _weights_table(path)
+    flatspectra.mark(path, ["WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "DATA"])
+    with Table(path) as table:
+        assert flatspectra.flat_spectra(table) == {"WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"}
+        for name in ("WEIGHT_SPECTRUM", "SIGMA_SPECTRUM"):
+            read = table.getcol(name, 5, 100)
+            assert read.flags.writeable and read.dtype == np.float32 and np.array_equal(read, values[name][5:105])
+            assert np.array_equal(table.getcolslice(name, [1, 0], [6, -1], [2, 3], 3, 50), values[name][3:53, 1:7:2, ::3])
+        manager = table._manager(table.dat.column("WEIGHT_SPECTRUM").seqnr)
+        manager.read = None                                          # the spectra were not read from their files
+        table.getcol("WEIGHT_SPECTRUM", 0, 10)
+    with Table(path, readonly=False) as table:
+        table.getcol("SIGMA_SPECTRUM", 0, 1)
+        table.putcol("WEIGHT", values["WEIGHT"][10:20] * 2, 10)              # WEIGHT_SPECTRUM no longer repeats it
+        assert not (path / flatspectra.MARKER).exists()
+        assert np.array_equal(table.getcol("WEIGHT_SPECTRUM", 0, 30), values["WEIGHT_SPECTRUM"][:30])   # from disk
+        assert np.array_equal(table.getcol("SIGMA_SPECTRUM", 40, 10), values["SIGMA_SPECTRUM"][40:50])
+    with Table(path) as table:
+        assert flatspectra.flat_spectra(table) == frozenset()
+    flatspectra.mark(path, ["SIGMA_SPECTRUM"])
+    sigma_file = path / f"table.f{Table(path).dat.column('SIGMA').seqnr}"
+    with Table(path) as table:
+        assert flatspectra.flat_spectra(table) == {"SIGMA_SPECTRUM"}
+    os.utime(sigma_file, ns=(0, os.stat(sigma_file).st_mtime_ns + 1))         # changed by another program
+    with Table(path) as table:
+        assert flatspectra.flat_spectra(table) == frozenset()
+        assert np.array_equal(table.getcol("SIGMA_SPECTRUM"), values["SIGMA_SPECTRUM"])
+    flatspectra.mark(path, [])
+    assert not (path / flatspectra.MARKER).exists()
+
+
+def test_spectra_repeat_only_when_every_channel_holds_the_per_row_value():
+    from vlbipy.casacore_format.flatspectra import repeats
+    weight = np.arange(12, dtype=np.float32).reshape(3, 4)
+    spectrum = np.repeat(weight[:, None, :], 5, axis=1)
+    assert repeats(spectrum, weight)
+    spectrum[2, 4, 0] = np.nextafter(spectrum[2, 4, 0], np.float32(100))          # the last bit
+    assert not repeats(spectrum, weight) and not repeats(spectrum[:, :, :2], weight)
+    assert not repeats(np.full((3, 5, 4), np.nan, np.float32), np.full((3, 4), np.nan, np.float32))

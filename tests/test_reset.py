@@ -75,6 +75,10 @@ def test_the_reset_gives_the_weights_of_the_native_import(tmp_path, zero_from):
     for name in ("WEIGHT_SPECTRUM", "SIGMA_SPECTRUM", "WEIGHT", "SIGMA"):
         np.testing.assert_array_equal(got[name], block[name], err_msg=name)
     np.testing.assert_array_equal(got["FLAG"], block["FLAG"])
+    # The spectra that hold their WEIGHT / SIGMA in every channel are recorded for the native reader.
+    from vlbipy.casacore_format.flatspectra import PAIRS, flat_spectra, repeats
+    with Table(ms) as table:
+        assert flat_spectra(table) == {name for name in PAIRS if repeats(block[name], block[PAIRS[name]])}
     assert got["WEIGHT_SPECTRUM"][0, 0, 0] == 2 * WIDTH * INTTIM and got["WEIGHT_SPECTRUM"][2, 0, 0] == WIDTH * INTTIM
 
 
