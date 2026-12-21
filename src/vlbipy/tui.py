@@ -30,6 +30,7 @@ try:
     from textual.binding import Binding
     from textual.containers import Horizontal, ItemGrid, Vertical, VerticalScroll
     from textual.screen import ModalScreen
+    from textual.widget import Widget
     from textual.widgets import Button, Footer, Header, Label, Static
 except ImportError:                                    # pragma: no cover - textual is a dependency
     App = None
@@ -346,6 +347,10 @@ if App is not None:
             self.outcome = "finished"                    # or "detached", "stopped"
             self._cards: dict[str, StepCard] = {}
             self._grids: dict[int, ItemGrid] = {}
+            # The widgets the updates change, kept from compose: a timer that fires while the screen is being built
+            # or taken down finds them all the same (queried, they were not there yet under a loaded machine).
+            self._labels: dict[int, Label] = {}
+            self._widgets: dict[str, Widget] = {}
             self._project_shown: Optional[str] = None
             self._last_running: Optional[str] = None
             self._stopping_since: Optional[float] = None
@@ -354,16 +359,23 @@ if App is not None:
         def compose(self) -> ComposeResult:
             yield Header(show_clock=True)
             with Horizontal(id="main"):
-                with VerticalScroll(id="cards"):
+                with self._keep(VerticalScroll(id="cards")):
                     for index, (title, _) in enumerate(SECTIONS):
-                        yield Label(title, classes="section", id=f"section-{index}")
+                        label = self._labels[index] = Label(title, classes="section", id=f"section-{index}")
+                        yield label
                         grid = ItemGrid(min_column_width=38, id=f"grid-{index}")
                         self._grids[index] = grid
                         yield grid
-                yield VerticalScroll(Static(id="info-body"), id="info")
-            yield Static(id="products")
-            yield Static(id="status")
+                info = self._widgets["info-body"] = Static(id="info-body")
+                yield VerticalScroll(info, id="info")
+            yield self._keep(Static(id="products"))
+            yield self._keep(Static(id="status"))
             yield Footer()
+
+        def _keep(self, widget: Widget) -> Widget:
+            """``widget``, kept by its id for the updates."""
+            self._widgets[widget.id] = widget
+            return widget
 
         def on_mount(self) -> None:
             self.refresh_view()
@@ -388,9 +400,9 @@ if App is not None:
                 self._cards.clear()
                 self._project_shown = project.code
             self._draw_cards(project)
-            self.query_one("#info-body", Static).update(info_panel(project))
+            self._widgets["info-body"].update(info_panel(project))
             self._status_line(project)
-            products = self.query_one("#products", Static)
+            products = self._widgets["products"]
             ended = project.finished or (self.process is not None and self.process.poll() is not None)
             if ended:
                 products.update(products_table(project))
@@ -406,14 +418,14 @@ if App is not None:
                 if card.show(step, self.show_all, project.code):
                     shown_in[section] = shown_in.get(section, 0) + 1
             for index in self._grids:
-                self.query_one(f"#section-{index}", Label).display = shown_in.get(index, 0) > 0
+                self._labels[index].display = shown_in.get(index, 0) > 0
                 self._grids[index].display = shown_in.get(index, 0) > 0
             running = project.running_steps()
             if running and self.follow and running[-1].name != self._last_running:
                 self._last_running = running[-1].name
                 card = self._cards.get(running[-1].name)
                 if card is not None:
-                    self.call_after_refresh(self.query_one("#cards").scroll_to_widget, card, animate=False)
+                    self.call_after_refresh(self._widgets["cards"].scroll_to_widget, card, animate=False)
 
         def _mount_in_order(self, project: ProjectView, section: int, card: StepCard) -> None:
             grid = self._grids[section]
@@ -426,7 +438,7 @@ if App is not None:
                 grid.mount(card)
 
         def _status_line(self, project: Optional[ProjectView]) -> None:
-            status = self.query_one("#status", Static)
+            status = self._widgets["status"]
             process_state = None
             if self.process is not None and self.process.poll() is not None:
                 process_state = self.process.returncode
