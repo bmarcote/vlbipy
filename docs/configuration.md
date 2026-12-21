@@ -399,4 +399,5 @@ CLI arguments override the corresponding TOML parameters:
 | `--files` | `[import] files` (every subcommand) |
 | `--replace-tsys` | `[import] replace_tsys = true` (every subcommand) |
 | `--from-step` | *(run control, no TOML equivalent)* |
+| `--to-step` | *(run control, no TOML equivalent)* |
 | `--scratch` | *(run control, no TOML equivalent; `--force` is an alias)* |

@@ -2043,7 +2043,10 @@ class CalTablePlotter:
         polarization for the whole run), which is drawn against frequency."""
         if data["param"].shape[1] > 1:
             return [self._plot_bandpass(data, outfile, stem)]
-        if str(stem).lower().startswith("scalar_bp"):
+        # A level for the whole run: the scalar bandpass, and an amplitude table stamped 0 to 1e12 s
+        # (``ampcal_subband`` without a time behaviour) - a date that far out does not exist.
+        whole_run = data["time"].size and (data["time"].min() <= 0 or data["time"].max() >= 1e11)
+        if str(stem).lower().startswith("scalar_bp") or whole_run:
             return [self._plot_subband_levels(data, outfile, stem)]
         n_pol = data["param"].shape[2]
         times = np.array([mjdsec2datetime(t) for t in data["time"]])

@@ -513,6 +513,22 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
 - Raw/target phases are never tested: antenna-coherent phase wander is atmosphere, not a defect, and the antenna
   statistic is built to find antenna-coherent departures.
 
+## Command line and API layout (2026-12-21)
+
+- `vlbipy -h` lists the commands in groups (`COMMAND_GROUPS`); `vlbipy COMMAND -h` shows only the options that
+  command usually needs, and `--help-all` every one (`_Options.add(..., basic=False)` hides an option from `-h`).
+  An option added to `_project_options` is shared by every project command: decide which commands show it.
+- `run(to_step=...)` / `--to-step`: `VLBIObs._checkpoint` raises `errors.PipelineStopped` (a `BaseException`, so
+  the `except Exception` guards of the steps let it through) after every fan-out call once the step is done in
+  every project, or at a stage end (`ai_flag_distribution`, `split`) when a step the project does not need never
+  ran. `STEP_ORDER` is not the execution order (the a-priori flags run before `ai_prediagnostic`, the
+  self-calibrations before `flag_smart_target` and `split`), so the stop is decided on the recorded status, not
+  on the position in the list.
+- `calibrate.apply()` runs again when `obs.gaintables` changed since it was applied (its inputs are recorded);
+  `obs.calibrate()` is the pipeline's first pass (a_priori, instrumental, apply); `obs.export()` is the UVFITS
+  of every source, made from its split. A command without `--backend`/`--network` uses those of the previous run
+  (`VLBIObs._adopt_saved_setup`), and `vlbipy image -t` names the sources to image without declaring roles.
+
 ## No CASA in a dask-ms run (2026-12-19)
 
 - `DaskMsBackend.__init__` imports no CASA: `tasks` is `NativeFlagTasks(SerialTasks(LazyModule("casatasks")))`, `tools` is

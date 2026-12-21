@@ -22,8 +22,9 @@ pip install -e ".[all]"          # + AIPS (ParselTongue, stub), notebook extras
 vlbipy skills install            # make these skills available to your coding agent (see `vlbipy skills --help`)
 ```
 Python >= 3.12. `~/.casa/data` must exist before casatools is imported (vlbipy creates it). Backends: `casa`
-(default), `dask-ms` (CASA for import/flagging/export, numpy solvers, difmapy imaging; set `[global] backend =
-"dask-ms"` or `--backend dask-ms`), `aips` (stub), `dummy` (synthetic, for tests).
+(default), `dask-ms` (vlbipy's own table reader and writer, numpy solvers, difmapy imaging, no CASA; set
+`[global] backend = "dask-ms"` or `--backend dask-ms`), `aips` (stub), `dummy` (synthetic, for tests). A later
+command on the same project reuses the backend, network and source roles of the previous run (`.project.json`).
 
 ## Project layout
 
@@ -97,19 +98,24 @@ vlbipy -p exp -t TARGET --phasecal PHASECAL --fringe-finder 3C345   # whole pipe
 vlbipy pipeline --list-steps -p exp                                  # steps in order, with their status
 vlbipy pipeline -p exp --from-step fringefit                         # redo from a step onward
 vlbipy pipeline -p exp --from-step fringefit --restore-flags         # ... on the flags that step had last time
+vlbipy pipeline -p exp --to-step apply                               # stop once a step is done
 vlbipy pipeline -p exp --scratch                                     # start over (resets flags and CORRECTED_DATA)
 vlbipy import -p exp                                                 # import and print the summary
-vlbipy calibrate a_priori -p exp                                     # single stages: calibrate, flag, plot, export
+vlbipy calibrate a_priori -p exp                                     # single steps of flag, calibrate (--force: again)
+vlbipy selfcal -p exp; vlbipy image -p exp                           # self-calibration stage; images
+vlbipy export -p exp                                                 # UVFITS of every source (calibrated_data/)
 vlbipy report -p exp --open                                          # rebuild html/ and summary.md
 vlbipy notebook -p exp                                               # the reduction notebook
 vlbipy applycal target.ms selfcal/exp.SRC.phase                      # apply tables to any MS
 vlbipy combine --config campaign.toml -p EXPA EXPB EXPC              # multi-epoch stage
 ```
+`vlbipy COMMAND -h` shows the usual options of a command, `--help-all` every one.
 Python (same object, same state on disk):
 ```python
 from vlbipy import VLBIObs
 obs = VLBIObs("exp", network="EVN", target="TARGET", phasecal="PHASECAL", fringe_finder="3C345")
-obs.run()                                   # or step by step:
+obs.run()                                   # or part of it: obs.run(from_step=..., to_step=...) (obs.steps());
+                                            # or step by step:
 obs.import_data(); print(obs.summary())
 survey = obs.calibrate.scan_snr(); survey.rank_antennas()
 obs.calibrate.a_priori(); obs.flag.apriori(); obs.plot.diagnostics(column="data")

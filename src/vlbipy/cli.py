@@ -1,26 +1,20 @@
 """Command-line interface for vlbipy (thin wrapper over :class:`VLBIObs`).
 
-The CLI exposes one subcommand per pipeline stage, each a thin translation of
-flags into :class:`~vlbipy.vlbiobs.VLBIObs` namespace calls::
+One subcommand per stage, each a thin translation of flags into :class:`~vlbipy.vlbiobs.VLBIObs` calls::
 
-    vlbipy pipeline -p RSM07 --network EVN --target 3C286  # full default pipeline
-    vlbipy pipeline -p EG078B --username EG078B --password ...  # proprietary data (any subcommand)
-    vlbipy pipeline -p EG078B --obsdate 231015                     # archive date (any subcommand)
-    vlbipy import -p RSM07 --obsdate 250916                # download (if needed) + import to MS
-    vlbipy export -p RSM07 --format dask-ms                # export MS to dask-ms (lazy/distributed)
-    vlbipy calibrate bandpass fringefit -p RSM07           # selected cal steps (positional)
-    vlbipy flag aoflagger -p RSM07                         # selected flag steps (positional)
-    vlbipy flag smart-outliers -p RSM07 --field J1848+3219 --column corrected --dry-run  # antenna-based outliers
-    vlbipy image -p RSM07 --target 3C286 --robust 0 2      # imaging
-    vlbipy plot caltables uv_coverage -p RSM07             # diagnostic plots (positional kinds)
-    vlbipy summary -p RSM07                                # import + summary
+    vlbipy pipeline -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345   # the whole reduction
+    vlbipy pipeline -p rsm07 --from-step bandpass --to-step apply                     # part of it
+    vlbipy calibrate fringefit -p rsm07                                               # one step
+    vlbipy export -p rsm07                                                            # UVFITS of every source
 
-``vlbipy -p RSM07 ...`` (no subcommand) behaves as ``vlbipy pipeline ...``;
-``run`` is kept as a hidden alias of ``pipeline``.
+``vlbipy -p rsm07 ...`` (no subcommand) is ``vlbipy pipeline ...``, and ``run`` is another name for ``pipeline``.
+
+The help has two levels: ``vlbipy COMMAND -h`` shows the options most runs need, ``--help-all`` every one.
 """
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 from pathlib import Path
 from typing import Optional
@@ -36,21 +30,62 @@ from .vlbiobs import VLBIObs
 
 logger = get_logger()
 
-#: Calibration sub-steps selectable via ``vlbipy calibrate --steps`` (pipeline order).
-CALIBRATE_STEPS: list[str] = ["a_priori", "initial_calibration", "bandpass", "fringefit", "apply"]
 
-#: Flagging sub-steps selectable via ``vlbipy flag --steps`` (pipeline order).
-FLAG_STEPS: list[str] = ["autocorr", "edges", "quack", "tfcrop", "aoflagger", "smart-outliers"]
+class _Formatter(RichHelpFormatter):
+    """The help of a command: group titles and text as written (``[imaging]`` is not markup)."""
+    group_name_formatter = str
+    help_markup = False
+    text_markup = False
 
-#: Plot kinds selectable via ``vlbipy plot --kinds``.
+
+class _MainFormatter(RawDescriptionRichHelpFormatter):
+    """``vlbipy -h``: the description (the commands and examples) as written."""
+    group_name_formatter = str
+    help_markup = False
+    text_markup = False
+
+#: Steps of ``vlbipy calibrate`` (methods of ``obs.calibrate``), in pipeline order.
+CALIBRATE_STEPS: list[str] = ["a_priori", "scan_snr", "instrumental", "initial_calibration", "fringefit", "bandpass",
+                              "apply", "second_pass", "scalar_bandpass", "reweight", "write_corrected"]
+
+#: Steps of ``vlbipy flag`` (methods of ``obs.flag``; ``smart-outliers`` is ``smart_outliers``), in pipeline order.
+FLAG_STEPS: list[str] = ["apriori", "autocorr", "tsys_excess", "quack", "initial", "tfcrop", "weak_polarizations",
+                         "edges", "aoflagger", "outliers", "smart-outliers", "phaseref_gaps"]
+
+#: Plot kinds of ``vlbipy plot`` (methods of ``obs.plot``).
 PLOT_KINDS: list[str] = ["caltables", "caltable", "tplot", "uv_coverage", "diagnostic", "elevation",
                          "amp_vs_time", "phase_vs_time", "autocorr", "crosscorr", "scan_snr",
                          "scan_diagnostics", "spectrum", "radplot", "timeseries", "corners",
                          "baseline_corner", "subband_phases", "lightcurve", "final_data"]
 
-#: Known subcommand names (used to route the no-subcommand form to ``pipeline``).
-COMMANDS: list[str] = ["pipeline", "import", "calibrate", "flag", "image", "plot", "applycal", "summary", "export",
-                       "report", "ai", "skills", "monitor"]
+#: The subcommands as ``vlbipy -h`` lists them: (group title, [(name, one-line help)]).
+COMMAND_GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("Reduce the data", [
+        ("pipeline", "The whole reduction, or part of it; also called 'run'"),
+        ("import", "Find or download the raw data and import it"),
+        ("flag", "Flagging steps (default: the flagging before calibration)"),
+        ("calibrate", "Calibration steps (default: a-priori, instrumental, apply)"),
+        ("selfcal", "Self-calibrate the calibrators, their gains to the targets"),
+        ("image", "Image the sources (difmapy model fit, components restored)"),
+        ("export", "UVFITS of the calibrated data of every source"),
+    ]),
+    ("Look at the results", [
+        ("summary", "Print the observation summary"),
+        ("plot", "Diagnostic plots of a project, or of any measurement set"),
+        ("report", "Build the HTML overview and summary.md from what is on disk"),
+        ("notebook", "Write the reduction notebook (<code>.ipynb)"),
+        ("monitor", "Follow a run in a terminal display, or look back at one"),
+    ]),
+    ("Other tools", [
+        ("applycal", "Apply calibration tables to any measurement set"),
+        ("combine", "Combine the calibrated epochs of a campaign"),
+        ("ai", "AI diagnostics, distribution flagging and the small model"),
+        ("skills", "VLBI data-reduction skills for coding agents"),
+    ]),
+]
+
+#: Every subcommand name (aliases excluded).
+COMMANDS: list[str] = [name for _, commands in COMMAND_GROUPS for name, _ in commands]
 
 #: Actions of ``vlbipy skills`` (positional; the first is the default).
 SKILLS_ACTIONS: list[str] = ["list", "show", "path", "install"]
@@ -63,6 +98,23 @@ _SELECTORS: dict[str, tuple[str, list[str]]] = {"calibrate": ("steps", CALIBRATE
                                                "flag": ("steps", FLAG_STEPS),
                                                "plot": ("kinds", PLOT_KINDS),
                                                "ai": ("actions", AI_ACTIONS)}
+
+#: Commands whose short help shows the source roles and the network (the others reuse those of the last run).
+_ROLES = {"pipeline", "import", "flag", "calibrate", "combine"}
+
+#: Commands whose short help shows --config.
+_CONFIGURED = _ROLES | {"selfcal", "image", "export", "ai"}
+
+_EXAMPLES = """\
+Examples:
+  vlbipy pipeline -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345
+  vlbipy pipeline -p rsm07 --list-steps      # the steps, and which are done
+  vlbipy pipeline -p rsm07 --to-step apply   # stop once a step is done
+  vlbipy calibrate fringefit -p rsm07        # one step (--force: again)
+  vlbipy export -p rsm07                     # UVFITS of every source
+
+'vlbipy COMMAND -h': the usual options of a command; '--help-all': every one.
+"""
 
 
 def _relocate_selectors(args: argparse.Namespace) -> argparse.Namespace:
@@ -86,58 +138,120 @@ def _relocate_selectors(args: argparse.Namespace) -> argparse.Namespace:
     return args
 
 
-def _common_parser(*, project_required: bool = True) -> argparse.ArgumentParser:
-    """Return a parent parser with the options shared by pipeline subcommands."""
-    p = argparse.ArgumentParser(add_help=False, formatter_class=RichHelpFormatter)
-    p.add_argument("-p", "--project", nargs="+", required=project_required, help="Project code(s)")
-    p.add_argument("-n", "--network", help="VLBI network (e.g. EVN, VLBA, LBA, or a plugin name)")
-    p.add_argument("--backend", help="Backend (dummy|casa|aips); default from config (casa)")
-    p.add_argument("-t", "--target", nargs="+", help="Target source name(s)")
-    p.add_argument("--phasecal", nargs="+", help="Phase calibrator name(s)")
-    p.add_argument("--fringe-finder", nargs="+", dest="fringe_finder", help="Fringe finder name(s)")
-    p.add_argument("--check-source", nargs="+", dest="check_source", help="Check source name(s)")
-    p.add_argument("--refant", help="Preferred reference antenna(s), comma-separated")
-    p.add_argument("--config", help="Path to a TOML config file")
-    p.add_argument("--force", action="store_true", help=argparse.SUPPRESS)  # alias of --scratch (merged)
-    p.add_argument("--no-ionos", dest="ionos", action="store_false", default=None,
-                   help="Do not solve the dispersive (ionospheric) delay in the fringe fit. "
-                        "By default it is solved below 8 GHz ([calibration].ionos_max_ghz), where the "
-                        "ionosphere matters.")
-    p.add_argument("--phaseref-strategy", dest="phaseref_strategy",
-                   choices=("auto", "single", "sequential", "interpolate", "time"),
-                   help="Phase-referencing strategy of [phase_referencing].strategy")
-    p.add_argument("--inverse-phaseref", action="store_true", default=None, dest="inverse_phaseref",
-                   help="Inverse phase referencing: solve the phases on the targets, "
-                        "transfer them to the calibrators")
-    p.add_argument("--callib", action="store_true", default=None,
-                   help="Use CASA cal-library files instead of explicit parallel "
-                        "gaintable/gainfield/interp/spwmap/calwt parameters.")
-    p.add_argument("--scratch", action="store_true",
-                   help="Start over: forget all recorded progress, reset the data "
-                        "(clearcal + unflag) and re-run the steps. Without it the run "
-                        "resumes where it stopped.")
-    p.add_argument("--from-step", dest="from_step", metavar="STEP",
-                   help="Re-run from this step onward, invalidating it and everything after")
-    p.add_argument("--restore-flags", dest="restore_flags", action="store_true",
-                   help="Start from the flags the data had when the first step to run (--from-step, else the "
-                        "first one not done yet) ran before, instead of the flags the previous run left; "
-                        "implied by --scratch (as-imported flags)")
-    # Any subcommand may have to download (the pipeline imports when no data is on disk), so the
-    # archive options are common; the password is never written to .project.json.
-    p.add_argument("--obsdate", help="Observing date (YYMMDD) for the archive download; "
-                                     "auto-resolved from the data or the EVN archive if omitted")
-    p.add_argument("--username", help="Archive username for proprietary data")
-    p.add_argument("--password", help="Archive password for proprietary data")
-    # Likewise the import options: whichever subcommand ends up importing the data uses them.
-    p.add_argument("--files", nargs="+", metavar="FILE",
-                   help="Explicit FITS-IDI file(s) or a glob pattern; skips search/download")
-    p.add_argument("--replace-tsys", action="store_true", default=None, dest="replace_tsys",
-                   help="Use the Tsys/gain curves of the .antab even if the data already carry some. The dask-ms "
-                        "backend loads them into the measurement set, the CASA backend into the FITS-IDI files "
-                        "(only takes effect in the import step: add --force, --scratch or --from-step import_data "
-                        "if the data are already imported)")
-    p.add_argument("-v", "--verbose", action="store_true", help="Verbose (DEBUG) logging")
-    return p
+class _HelpAll(argparse.Action):
+    """``--help-all``: the help of the command (``const``; None for vlbipy itself) with every option shown."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, const=None, help=None):
+        super().__init__(option_strings, dest=dest, default=default, nargs=0, const=const, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        full = build_parser(full=True)
+        if self.const is None:
+            full.print_help()
+            print("\n" + _options_listing(full))
+        else:
+            _subparsers(full)[self.const].print_help()
+        parser.exit()
+
+
+def _subparsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    """The subcommand parsers of ``parser``, by name (aliases included)."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+class _Options:
+    """Adds the options of one subcommand, in groups. An option not in the command's short help (``basic=False``)
+    is hidden from ``-h`` (unless ``full``) and named in the line that points to ``--help-all``."""
+
+    def __init__(self, parser: argparse.ArgumentParser, command: str, full: bool) -> None:
+        self.parser, self.command, self.full = parser, command, full
+        self.hidden: list[str] = []
+        self._groups: dict[str, argparse._ArgumentGroup] = {}
+        parser.add_argument("--help-all", action=_HelpAll, const=command, help="Show every option of this command")
+
+    def add(self, group: str, *flags: str, basic: bool = True, **kwargs) -> argparse.Action:
+        if not basic and not self.full:
+            kwargs["help"] = argparse.SUPPRESS
+            self.hidden.append(flags[-1])
+        if group not in self._groups:
+            self._groups[group] = self.parser.add_argument_group(group)
+        return self._groups[group].add_argument(*flags, **kwargs)
+
+    def finish(self) -> None:
+        """Point to ``--help-all`` when this help leaves options out."""
+        if self.hidden and not self.full:
+            names = f": {', '.join(self.hidden)}" if len(self.hidden) <= 12 else ""
+            self.parser.epilog = f"{len(self.hidden)} more options, shown by 'vlbipy {self.command} --help-all'{names}"
+
+
+def _project_options(opts: _Options, *, project_required: bool = True) -> None:
+    """The options every project command takes: the project and its sources, the raw data, the calibration
+    choices, re-running."""
+    command = opts.command
+    roles = command in _ROLES
+    data = command in ("pipeline", "import")
+    g = "Project and sources"
+    opts.add(g, "-p", "--project", nargs="+", required=project_required, metavar="CODE",
+             help="Project code(s); several make a campaign")
+    opts.add(g, "-n", "--network", basic=roles, help="VLBI network: EVN (default), VLBA, LBA, or a plugin's")
+    opts.add(g, "-t", "--target", nargs="+", metavar="NAME", basic=roles or command == "image",
+             help="Source(s) to image" if command == "image" else "Target source(s)")
+    opts.add(g, "--phasecal", nargs="+", metavar="NAME", basic=roles, help="Phase calibrator(s)")
+    opts.add(g, "--fringe-finder", nargs="+", dest="fringe_finder", metavar="NAME", basic=roles,
+             help="Fringe finder(s)")
+    opts.add(g, "--check-source", nargs="+", dest="check_source", metavar="NAME", basic=roles,
+             help="Check source(s). Roles not given are those of the previous run, or inferred from the data")
+    opts.add(g, "--config", metavar="FILE", basic=command in _CONFIGURED, help="TOML configuration file")
+    # Any subcommand may have to import (the pipeline imports when no data is on disk), so the import options
+    # are common; the password is never written to .project.json.
+    g = "Raw data and archive"
+    opts.add(g, "--files", nargs="+", metavar="FILE", basic=data,
+             help="FITS-IDI file(s) or a glob pattern; default: those in the working directory, else downloaded")
+    opts.add(g, "--obsdate", metavar="YYMMDD", basic=data,
+             help="Observing date for the archive download (found on its own when omitted)")
+    opts.add(g, "--username", basic=data, help="Archive username, for proprietary data")
+    opts.add(g, "--password", basic=data, help="Archive password, for proprietary data (never saved)")
+    opts.add(g, "--replace-tsys", action="store_true", default=None, dest="replace_tsys", basic=False,
+             help="Use the Tsys/gain curves of the .antab even if the data carry some. The dask-ms backend loads "
+                  "them into the measurement set, the CASA backend into the FITS-IDI files (only in the import "
+                  "step: add --from-step import_data if the data are already imported)")
+    g = "Calibration choices"
+    opts.add(g, "--refant", basic=False, metavar="ANT[,ANT]",
+             help="Preferred reference antenna(s), comma-separated (default: ranked from the data)")
+    opts.add(g, "--backend", basic=False, help="Backend (dummy|casa|aips); default from config (casa)")
+    opts.add(g, "--no-ionos", dest="ionos", action="store_false", default=None, basic=False,
+             help="Do not solve the dispersive (ionospheric) delay in the fringe fit. By default it is solved "
+                  "below 8 GHz ([calibration].ionos_max_ghz)")
+    opts.add(g, "--phaseref-strategy", dest="phaseref_strategy", basic=False,
+             choices=("auto", "single", "sequential", "interpolate", "time"),
+             help="Phase-referencing strategy ([phase_referencing].strategy)")
+    opts.add(g, "--inverse-phaseref", action="store_true", default=None, dest="inverse_phaseref", basic=False,
+             help="Inverse phase referencing: solve the phases on the targets, transfer them to the calibrators")
+    opts.add(g, "--callib", action="store_true", default=None, basic=False,
+             help="CASA backend: cal-library files instead of explicit gaintable/gainfield/interp/spwmap/calwt")
+    g = "Run"
+    if command == "pipeline":
+        opts.add(g, "--list-steps", action="store_true",
+                 help="List the steps in order, with those already done (with -p), and exit")
+        opts.add(g, "--from-step", dest="from_step", metavar="STEP",
+                 help="Run again from this step on: it and every step after it are done again")
+        opts.add(g, "--to-step", dest="to_step", metavar="STEP",
+                 help="Stop once this step is done (a later run goes on from there)")
+        opts.add(g, "--scratch", action="store_true",
+                 help="Start over: forget what is done and reset the data (calibration and flags) first. Without "
+                      "it the run goes on where the last one stopped")
+        opts.add(g, "--restore-flags", dest="restore_flags", action="store_true", basic=False,
+                 help="Start from the flags the data had when the first step to run (--from-step, else the first "
+                      "one not done) ran before, instead of those the previous run left; implied by --scratch")
+        opts.add(g, "--force", action="store_true", basic=False, help="The same as --scratch")
+    else:
+        opts.add(g, "--force", action="store_true", basic=command not in ("summary", "plot", "report", "notebook"),
+                 help="Run the steps again even if they are done")
+        opts.add(g, "--scratch", action="store_true", basic=False, help="The same as --force")
+    opts.add(g, "-v", "--verbose", action="store_true", help="Show the debugging messages as well")
 
 
 def _describe_option(action: argparse.Action) -> str:
@@ -153,231 +267,243 @@ def _describe_option(action: argparse.Action) -> str:
     return f"{name} {value}{suffix}"
 
 
-def _options_epilog(sub: argparse._SubParsersAction, common: argparse.ArgumentParser) -> str:
-    """Build an epilog listing, per subcommand, its specific options (introspected).
-
-    Also lists the common options once, so the main --help shows everything each
-    subcommand accepts without having to run '<subcommand> --help'.
-    """
-    common_flags = {s for action in common._actions for s in action.option_strings}
-    lines = ["Options per subcommand (each also accepts the common options below):"]
-    described: set[int] = set()
-    for name, subparser in sub.choices.items():
-        if name not in COMMANDS or id(subparser) in described:
-            continue  # skip hidden aliases (e.g. 'run') and duplicates
-        described.add(id(subparser))
+def _options_listing(parser: argparse.ArgumentParser) -> str:
+    """Every option of every subcommand (``vlbipy --help-all``): those of a project once, then each command's own."""
+    subparsers = _subparsers(parser)
+    shown = lambda action: action.option_strings and not {"--help", "--help-all"} & set(action.option_strings)
+    common = [action for action in subparsers["import"]._actions if shown(action)]
+    common_flags = {action.option_strings[-1] for action in common}
+    lines = ["Options of every command that takes a project (-p):",
+             "  " + ", ".join(_describe_option(action) for action in common), "",
+             "Options of each command (vlbipy COMMAND --help-all describes them):"]
+    for name in COMMANDS:
         parts = []
-        for action in subparser._actions:
+        actions = subparsers[name]._actions
+        project = any("--files" in action.option_strings for action in actions)
+        for action in actions:
             if not action.option_strings and action.dest not in ("help", "command"):
                 choices = ",".join(str(c) for c in action.choices if c) if action.choices else action.dest
                 parts.append(f"[{{{choices}}} ...]")  # positional selector
-            elif action.option_strings and "--help" not in action.option_strings \
-                    and action.option_strings[-1] not in common_flags:
+            elif shown(action) and not (project and action.option_strings[-1] in common_flags):
                 parts.append(_describe_option(action))
-        detail = ", ".join(parts) or "(common options only)"
-        lines.append(f"  {name:<10} {detail}")
-    lines.append("")
-    lines.append("Common options (all subcommands):")
-    common_detail = ", ".join(_describe_option(action) for action in common._actions
-                              if action.option_strings)
-    lines.append(f"  {common_detail}")
-    lines.append("")
-    lines.append("For more information, visit: https://vlbipy.readthedocs.io/")
+        lines.append(f"  {name:<10} {', '.join(parts) or '-'}")
     return "\n".join(lines)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level argument parser with one subparser per pipeline stage."""
-    common = _common_parser()
-    direct_plot_common = _common_parser(project_required=False)
-    parser = argparse.ArgumentParser(
-        prog="vlbipy",
-        description="Backend-agnostic VLBI data reduction suite (API-first).",
-        formatter_class=RawDescriptionRichHelpFormatter,
-    )
+def _main_description() -> str:
+    """``vlbipy -h``: the commands by group, and examples."""
+    lines = ["VLBI data reduction: the whole pipeline in one command, or one stage at a time.", ""]
+    for title, commands in COMMAND_GROUPS:
+        lines.append(f"{title}:")
+        lines += [f"  {name:<10} {text}" for name, text in commands]
+        lines.append("")
+    return "\n".join(lines) + "\n" + _EXAMPLES
+
+
+def build_parser(full: bool = False) -> argparse.ArgumentParser:
+    """The argument parser: one subparser per command. ``full`` shows every option in the help (``--help-all``);
+    otherwise each command's help shows the options most runs need."""
+    parser = argparse.ArgumentParser(prog="vlbipy", usage="vlbipy COMMAND [options]", description=_main_description(),
+                                     formatter_class=_MainFormatter)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}",
-                        help="Show the vlbipy version (from pyproject.toml) and exit")
-    sub = parser.add_subparsers(dest="command", required=True, metavar="{" + ",".join(COMMANDS) + "}")
+                        help="Show the vlbipy version and exit")
+    parser.add_argument("--help-all", action=_HelpAll, help="Show every option of every command")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND", help=argparse.SUPPRESS)
+    helps = {name: text for _, commands in COMMAND_GROUPS for name, text in commands}
 
-    p_pipe = sub.add_parser(
-        "pipeline", parents=[common], formatter_class=RichHelpFormatter, aliases=["run"],
-        help="Run the full default pipeline end to end (the default subcommand)"
-    )
-    p_pipe.add_argument("--summary-only", action="store_true", help="Import and print the summary, then stop")
-    p_pipe.add_argument("--dashboard", action="store_true", help="Build the HTML dashboard and open it in the browser")
-    p_pipe.add_argument("--tui", action="store_true",
-                        help="Follow the run in a terminal display: the steps as cards with their progress, what the "
-                             "observation is, and at the end the files produced. Closing it can leave the run going "
-                             "(`vlbipy monitor` follows it again)")
-    p_pipe.add_argument("--list-steps", action="store_true",
-                        help="List the pipeline steps in order (all valid for --from-step) and exit; "
-                             "with -p it also shows which ones are already done")
+    def command(name: str, description: str = "", usage: str = "", **kwargs) -> _Options:
+        p = sub.add_parser(name, help=helps[name], description=description or helps[name],
+                           usage=usage or f"vlbipy {name} -p CODE [options]",
+                           formatter_class=_Formatter, **kwargs)
+        return _Options(p, name, full)
 
-    sub.add_parser(
-        "import", parents=[common], formatter_class=RichHelpFormatter,
-        help="Download the raw data (if not on disk) and import it into a measurement set"
-    )
+    opts = command("pipeline", aliases=["run"], usage="vlbipy pipeline -p CODE [options]   (or: vlbipy run ...)",
+                   description="The whole reduction: import, flagging, calibration, self-calibration, imaging and "
+                               "the report. It goes on where the last run stopped; --list-steps names the steps "
+                               "--from-step and --to-step take.")
+    _project_options(opts)
+    opts.add("Display", "--tui", action="store_true",
+             help="Follow the run in a terminal display (closing it can leave the run going: vlbipy monitor)")
+    opts.add("Display", "--summary-only", action="store_true", basic=False,
+             help="Import and print the summary, then stop (as vlbipy summary)")
+    opts.add("Display", "--dashboard", action="store_true", basic=False,
+             help="Build the HTML overview and open it in the browser (as vlbipy report --open)")
+    opts.finish()
 
-    p_cal = sub.add_parser(
-        "calibrate", parents=[common], formatter_class=RichHelpFormatter,
-        help="Run calibration (all steps or a selection)"
-    )
-    p_cal.add_argument("steps", nargs="*", default=[], choices=CALIBRATE_STEPS + [[]], metavar="STEP",
-                       help=f"Calibration step(s) to run, in order given. Choices: {', '.join(CALIBRATE_STEPS)}. "
-                            "Default: the full calibration chain")
+    opts = command("import")
+    _project_options(opts)
+    opts.finish()
 
-    p_flag = sub.add_parser(
-        "flag", parents=[common], formatter_class=RichHelpFormatter,
-        help="Run flagging (all steps or a selection)"
-    )
-    p_flag.add_argument("steps", nargs="*", default=[], choices=FLAG_STEPS + [[]], metavar="STEP",
-                        help=f"Flag step(s) to run, in order given. Choices: {', '.join(FLAG_STEPS)}. "
-                             "Default: the default flag chain (autocorr, edges, quack, aoflagger)")
-    p_flag.add_argument("--flagfile", help="Apply flags from an external flag command file")
-    p_flag.add_argument("--field", default="", help="smart-outliers: field name(s), comma-separated (default: every "
-                                                    "source)")
-    p_flag.add_argument("--column", choices=["data", "corrected"], default="corrected",
-                        help="smart-outliers: data column (raw 'data': phases aligned, amplitudes tested only)")
-    p_flag.add_argument("--sigma", type=float, help="smart-outliers: outlier threshold of a visibility (default 3)")
-    p_flag.add_argument("--antenna-sigma", type=float, dest="antenna_sigma",
-                        help="smart-outliers: threshold of an antenna's combined statistic (default 5)")
-    p_flag.add_argument("--no-phases", action="store_true", dest="no_phases",
-                        help="smart-outliers: test the amplitudes only (phases not calibrated on the source itself)")
-    p_flag.add_argument("--dry-run", action="store_true", dest="dry_run",
-                        help="smart-outliers: write the flag commands and report under flags/, apply nothing")
+    opts = command("flag", usage="vlbipy flag [STEP ...] -p CODE [options]")
+    opts.parser.add_argument("steps", nargs="*", default=[], choices=FLAG_STEPS + [[]], metavar="STEP",
+                             help=f"Step(s) to run, in the order given: {', '.join(FLAG_STEPS)}. Default: apriori, "
+                                  "quack, initial")
+    _project_options(opts)
+    g = "Flag files and smart-outliers"
+    opts.add(g, "--flagfile", metavar="FILE", help="Apply the flags of a flag command file")
+    opts.add(g, "--dry-run", action="store_true", dest="dry_run",
+             help="smart-outliers: write the flag commands and the report under flags/, apply nothing")
+    opts.add(g, "--field", default="", basic=False, help="smart-outliers: source name(s), comma-separated "
+                                                         "(default: every source)")
+    opts.add(g, "--column", choices=["data", "corrected"], default="corrected", basic=False,
+             help="smart-outliers: data column (raw 'data': phases aligned, amplitudes tested only)")
+    opts.add(g, "--sigma", type=float, basic=False, help="smart-outliers: outlier threshold of a visibility "
+                                                         "(default 3)")
+    opts.add(g, "--antenna-sigma", type=float, dest="antenna_sigma", basic=False,
+             help="smart-outliers: threshold of an antenna's combined statistic (default 5)")
+    opts.add(g, "--no-phases", action="store_true", dest="no_phases", basic=False,
+             help="smart-outliers: test the amplitudes only (phases not calibrated on the source itself)")
+    opts.finish()
 
-    p_img = sub.add_parser(
-        "image", parents=[common], formatter_class=RichHelpFormatter,
-        help="Image target source(s)"
-    )
-    p_img.add_argument("--robust", nargs="+", type=float, help="Briggs robust value(s); default from config")
-    p_img.add_argument("--imager", choices=["difmap", "wsclean", "tclean"],
-                       help="Imager to use; default [imaging].imager (difmap). The dask-ms backend always "
-                            "uses difmap")
-    p_img.add_argument("--niter", type=int, help="Clean iterations; default from config")
+    opts = command("calibrate", usage="vlbipy calibrate [STEP ...] -p CODE [options]")
+    opts.parser.add_argument("steps", nargs="*", default=[], choices=CALIBRATE_STEPS + [[]], metavar="STEP",
+                             help=f"Step(s) to run, in the order given: {', '.join(CALIBRATE_STEPS)}. Default: "
+                                  "a_priori, instrumental (delays, fringe fit, bandpass, delays again), apply")
+    _project_options(opts)
+    opts.finish()
 
-    p_plot = sub.add_parser(
-        "plot", parents=[direct_plot_common], formatter_class=RichHelpFormatter,
-        help="Produce diagnostic plots"
-    )
-    p_plot.add_argument("kinds", nargs="*", default=[], choices=PLOT_KINDS + [[]], metavar="KIND",
-                        help=f"Plot kind(s) to produce. Choices: {', '.join(PLOT_KINDS)}. "
-                             "Default: the standard diagnostic set")
-    p_plot.add_argument("--ms", metavar="PATH", help="Plot directly from an existing CASA measurement set")
-    p_plot.add_argument("--field", default="", help="CASA field selection for direct-MS plots")
-    p_plot.add_argument("--scans", nargs="+", help="Scan numbers (comma- or space-separated)")
-    p_plot.add_argument("--column", default="corrected", help="Measurement-set data column")
-    p_plot.add_argument("--label", default="", help="Output filename label")
-    p_plot.add_argument("--outdir", help="Output directory passed to direct plot operations")
-    p_plot.add_argument("--caltable", help="Calibration table path for the direct caltable plot kind")
+    opts = command("selfcal", description="Self-calibrate with difmapy: the fringe finders first, whose amplitude "
+                                          "corrections go to every source, then the phase calibrators, whose "
+                                          "amplitude and phase corrections go to their targets; every source is "
+                                          "split again with the result.")
+    _project_options(opts)
+    opts.finish()
 
-    p_apply = sub.add_parser(
-        "applycal", formatter_class=RichHelpFormatter,
-        help="Apply calibration table(s) to any measurement set",
+    opts = command("image", description="Image the sources with difmapy (model fit, all the components restored), "
+                                        "at every robust weighting of [imaging].robust. Default: every source the "
+                                        "pipeline images; -t names the ones to image.")
+    _project_options(opts)
+    opts.add("Imaging", "--robust", nargs="+", type=float, metavar="R",
+             help="Briggs robust value(s); default [imaging].robust")
+    opts.add("Imaging", "--imager", choices=["difmap", "wsclean", "tclean"], basic=False,
+             help="Imager; default [imaging].imager (difmap). The dask-ms backend always uses difmap")
+    opts.add("Imaging", "--niter", type=int, basic=False, help="Clean iterations; default from config")
+    opts.finish()
+
+    opts = command("export", description="UVFITS of the calibrated data of every source, next to its measurement "
+                                         "set in calibrated_data/ (split first when there is none).")
+    _project_options(opts)
+    opts.finish()
+
+    opts = command("summary")
+    _project_options(opts)
+    opts.finish()
+
+    opts = command("plot", usage="vlbipy plot [KIND ...] (-p CODE | --ms PATH) [options]")
+    opts.parser.add_argument("kinds", nargs="*", default=[], choices=PLOT_KINDS + [[]], metavar="KIND",
+                             help=f"Plot kind(s): {', '.join(PLOT_KINDS)}. Default: the standard diagnostic set")
+    _project_options(opts, project_required=False)
+    g = "Any measurement set"
+    opts.add(g, "--ms", metavar="PATH", help="Plot a measurement set directly, without a project")
+    opts.add(g, "--field", default="", basic=False, help="Field selection (--ms)")
+    opts.add(g, "--scans", nargs="+", basic=False, help="Scan numbers, comma- or space-separated (--ms)")
+    opts.add(g, "--column", default="corrected", basic=False, help="Data column (--ms)")
+    opts.add(g, "--label", default="", basic=False, help="Output file name label (--ms)")
+    opts.add(g, "--outdir", basic=False, help="Output directory (--ms)")
+    opts.add(g, "--caltable", basic=False, help="Calibration table, for the caltable kind (--ms)")
+    opts.finish()
+
+    p = sub.add_parser(
+        "applycal", help=helps["applycal"], formatter_class=_Formatter,
+        usage="vlbipy applycal MS CALTABLE ... [options]",
         description="Apply calibration tables to a measurement set, in any order on the command line "
                     "(vlbipy applycal MS TABLE... or vlbipy applycal TABLE... MS). On a set that has "
                     "CORRECTED_DATA the tables are applied on top of it (their corrections multiply what is "
                     "there, flags are added and weights scaled); otherwise to DATA, written to CORRECTED_DATA. "
                     "A table solved on another set (a split, a difmapy self-calibration) is matched by antenna "
                     "name, and --gainfield names are those of the table's fields.")
-    p_apply.add_argument("paths", nargs="+", metavar="MS|CALTABLE",
-                         help="The measurement set and the calibration table(s), in any order")
-    p_apply.add_argument("--callib", metavar="FILE", help="Existing CASA calibration-library file (CASA applycal)")
-    for selection in ("field", "spw", "scan"):
-        p_apply.add_argument(f"--{selection}", default="", help=f"Comma-separated {selection} selection")
+    opts = _Options(p, "applycal", full)
+    p.add_argument("paths", nargs="+", metavar="MS|CALTABLE",
+                   help="The measurement set and the calibration table(s), in any order")
+    g = "Per table (one value is used for every table)"
+    opts.add(g, "--gainfield", nargs="+", help="Gain field(s)")
+    opts.add(g, "--interp", nargs="+", help="Interpolation mode(s)")
+    opts.add(g, "--spwmap", nargs="+", help="Comma-separated SPW mapping(s)")
+    opts.add(g, "--calwt", nargs="+", help="true/false: calibrate the weights")
+    g = "What is corrected"
+    opts.add(g, "--field", default="", help="Comma-separated field selection")
+    for selection in ("spw", "scan"):
+        opts.add(g, f"--{selection}", default="", basic=False, help=f"Comma-separated {selection} selection")
     for selection in ("intent", "timerange", "antenna", "observation"):
-        p_apply.add_argument(f"--{selection}", default="",
-                             help=f"CASA {selection} selection (CASA applycal: needs --from-data on a set "
-                                  "with CORRECTED_DATA)")
-    p_apply.add_argument("--from-data", action="store_true",
-                         help="Apply to DATA even when CORRECTED_DATA exists (replacing it, as CASA's applycal)")
-    p_apply.add_argument("--parang", action="store_true",
-                         help="Apply the parallactic-angle correction (off without it, as in CASA; for data that "
-                              "are not calibrated yet)")
-    p_apply.add_argument("--applymode", help="calflagstrict (default), calflag or calonly")
-    p_apply.add_argument("--flagbackup", action=argparse.BooleanOptionalAction, default=None,
-                         help="Back up flags before applying calibration")
-    p_apply.add_argument("--gainfield", nargs="+", help="Per-table gain field(s); one broadcasts")
-    p_apply.add_argument("--interp", nargs="+", help="Per-table interpolation mode(s); one broadcasts")
-    p_apply.add_argument("--spwmap", nargs="+", help="Per-table comma-separated SPW mappings; one broadcasts")
-    p_apply.add_argument("--calwt", nargs="+", help="Per-table true/false weight calibration; one broadcasts")
-    p_apply.add_argument("-v", "--verbose", action="store_true", help="Verbose (DEBUG) logging")
+        opts.add(g, f"--{selection}", default="", basic=False,
+                 help=f"CASA {selection} selection (CASA applycal: needs --from-data on a set with CORRECTED_DATA)")
+    opts.add(g, "--from-data", action="store_true",
+             help="Apply to DATA even when CORRECTED_DATA exists (replacing it, as CASA's applycal)")
+    opts.add(g, "--parang", action="store_true",
+             help="Apply the parallactic-angle correction (off without it, as in CASA; for data that are not "
+                  "calibrated yet)")
+    g = "CASA"
+    opts.add(g, "--callib", metavar="FILE", basic=False, help="Existing CASA calibration-library file (CASA applycal)")
+    opts.add(g, "--applymode", basic=False, help="calflagstrict (default), calflag or calonly")
+    opts.add(g, "--flagbackup", action=argparse.BooleanOptionalAction, default=None, basic=False,
+             help="Back up the flags before applying")
+    opts.add("Run", "-v", "--verbose", action="store_true", help="Show the debugging messages as well")
+    opts.finish()
 
-    sub.add_parser(
-        "summary", parents=[common], formatter_class=RichHelpFormatter,
-        help="Import the data and print an observation summary"
-    )
+    opts = command("report")
+    _project_options(opts)
+    opts.add("Report", "--open", action="store_true", help="Open the overview in the default browser")
+    opts.finish()
 
-    p_exp = sub.add_parser(
-        "export", parents=[common], formatter_class=RichHelpFormatter,
-        help="Export the calibrated data of every source as UVFITS"
-    )
-    p_exp.add_argument("--format", choices=["uvfits"], default="uvfits", help="Output format (UVFITS)")
+    opts = command("notebook")
+    _project_options(opts)
+    opts.add("Notebook", "--open", action="store_true", help="Launch JupyterLab on the notebook")
+    opts.add("Notebook", "--link", action="store_true",
+             help="Link the plots by relative path instead of embedding them: a small notebook that has to stay in "
+                  "the work directory")
+    opts.finish()
 
-    p_rep = sub.add_parser(
-        "report", parents=[common], formatter_class=RichHelpFormatter,
-        help="Build the HTML dashboard (<work_dir>/html/index.html) from the plots and state on disk"
-    )
-    p_rep.add_argument("--open", action="store_true", help="Open the dashboard in the default browser")
-    p_ai = sub.add_parser(
-        "ai", parents=[common], formatter_class=RichHelpFormatter,
-        help="AI mode: pre-diagnostic of the raw data, Tsys assessment, distribution tests of the calibrated data, "
-             "the expert rules, and the small model (train / predict)"
-    )
-    p_ai.add_argument("actions", nargs="*", choices=AI_ACTIONS + [[]], default=[], metavar="ACTION",
-                      help="prediagnose (raw data + Tsys, needs only the import and the a-priori flags), tsys (the "
-                           "Tsys plan), calibrated (residual antenna gains of the corrected data), flag (distribution "
-                           "flags; with --dry-run only the list), rules (print the rule base), train (fit the model "
-                           "on the shipped + this project's annotated features), predict (model labels for this "
-                           "project's features). Default: prediagnose")
-    p_ai.add_argument("--dry-run", action="store_true", help="ai flag: write the flag list and report, apply nothing")
-    p_ai.add_argument("--features", nargs="*", default=[], help="ai train: extra feature files (JSONL)")
-    p_comb = sub.add_parser(
-        "combine", parents=[common], formatter_class=RichHelpFormatter,
-        help="Combine the calibrated epochs of a campaign (several -p codes): joint phase-calibrator model, "
-             "per-epoch refinement, combined images (<campaign dir>/combined)"
-    )
-    del p_comb
-    p_nb = sub.add_parser(
-        "notebook", parents=[common], formatter_class=RichHelpFormatter,
-        help="Write the interactive Jupyter notebook (<work_dir>/<code>.ipynb) describing the reduction so far"
-    )
-    p_nb.add_argument("--open", action="store_true", help="Launch JupyterLab on the notebook")
-    p_nb.add_argument("--link", action="store_true",
-                      help="Link the plots by relative path instead of embedding them: a small notebook that has "
-                           "to stay in the work directory")
-    p_mon = sub.add_parser(
-        "monitor", formatter_class=RichHelpFormatter,
-        help="Follow a pipeline run in a terminal display (one in progress, or look back at one that ended)",
+    p = sub.add_parser(
+        "monitor", help=helps["monitor"], formatter_class=_Formatter,
+        usage="vlbipy monitor [WORK_DIR ...] [-p CODE ...]",
         description="Shows the steps of the run as cards (progress, warnings, errors), what the observation is "
                     "(network, band, bit rate, sources, antennas and their subbands, phase centres) and the files "
                     "it produced. It reads the working directory, so it follows a run started anywhere.")
-    p_mon.add_argument("work_dirs", nargs="*", metavar="WORK_DIR",
-                       help="Working directory of the project (default: ./CODE for -p CODE, else the current one)")
-    p_mon.add_argument("-p", "--project", nargs="+", default=[], help="Project code(s): their ./CODE directories")
+    opts = _Options(p, "monitor", full)
+    p.add_argument("work_dirs", nargs="*", metavar="WORK_DIR",
+                   help="Working directory of the project (default: ./CODE for -p CODE, else the current one)")
+    opts.add("Project", "-p", "--project", nargs="+", default=[], metavar="CODE",
+             help="Project code(s): their ./CODE directories")
+    opts.finish()
+
+    opts = command("combine")
+    _project_options(opts)
+    opts.finish()
+
+    opts = command("ai", usage="vlbipy ai [ACTION ...] -p CODE [options]")
+    opts.parser.add_argument(
+        "actions", nargs="*", choices=AI_ACTIONS + [[]], default=[], metavar="ACTION",
+        help="prediagnose (raw data + Tsys, needs only the import and the a-priori flags), tsys (the Tsys plan), "
+             "calibrated (residual antenna gains of the corrected data), flag (distribution flags; with --dry-run "
+             "only the list), rules (print the rule base), train (fit the model on the shipped + this project's "
+             "annotated features), predict (model labels for this project's features). Default: prediagnose")
+    _project_options(opts)
+    opts.add("AI", "--dry-run", action="store_true", help="ai flag: write the flag list and report, apply nothing")
+    opts.add("AI", "--features", nargs="*", default=[], basic=False, help="ai train: extra feature files (JSONL)")
+    opts.finish()
+
     from .agent_skills import AGENT_DIRS
-    p_sk = sub.add_parser(
-        "skills", formatter_class=RichHelpFormatter,
-        help="The VLBI data-reduction skills for coding agents (Devin, Claude Code, Codex, Cursor, Copilot): "
-             "list, show, path, install",
+    p = sub.add_parser(
+        "skills", help=helps["skills"], formatter_class=_Formatter,
+        usage="vlbipy skills [list|show|path|install] [NAME ...] [options]",
         description="vlbipy ships agent skills on VLBI data reduction (reduce-vlbi-data, reduce-vlbi-vlbipy, "
                     "reduce-vlbi-casa, reduce-vlbi-aips). 'list' shows them and whether the agent's copy is current; "
                     "'show NAME' prints a SKILL.md; 'path [NAME]' prints where they are; 'install [NAME ...]' copies "
                     "them (or links them, --link) to the agent's skills directory.")
-    p_sk.add_argument("action", nargs="?", default="list", choices=SKILLS_ACTIONS, help="Default: list")
-    p_sk.add_argument("names", nargs="*", metavar="NAME", help="Skill name(s); default: all")
-    p_sk.add_argument("--agent", choices=list(AGENT_DIRS), default="agents",
-                      help="Whose skills directory: agents (~/.agents/skills, the open standard read by Codex, "
-                           "Devin and others; default), devin, claude, cursor, copilot, windsurf")
-    p_sk.add_argument("--project", metavar="DIR",
-                      help="Install into the project DIR (e.g. DIR/.agents/skills) instead of the home directory")
-    p_sk.add_argument("--link", action="store_true",
-                      help="Symbolic links into the installed vlbipy instead of copies (follow an editable install)")
-    p_sk.add_argument("--force", action="store_true",
-                      help="Replace skills of the same name that vlbipy did not install")
-    p_sk.add_argument("-v", "--verbose", action="store_true", help="Verbose (DEBUG) logging")
-
-    parser.epilog = _options_epilog(sub, common)
+    opts = _Options(p, "skills", full)
+    p.add_argument("action", nargs="?", default="list", choices=SKILLS_ACTIONS, help="Default: list")
+    p.add_argument("names", nargs="*", metavar="NAME", help="Skill name(s); default: all")
+    g = "Where"
+    opts.add(g, "--agent", choices=list(AGENT_DIRS), default="agents",
+             help="Whose skills directory: agents (~/.agents/skills, the open standard read by Codex, Devin and "
+                  "others; default), devin, claude, cursor, copilot, windsurf")
+    opts.add(g, "--project", metavar="DIR",
+             help="Install into the project DIR (e.g. DIR/.agents/skills) instead of the home directory")
+    opts.add(g, "--link", action="store_true",
+             help="Symbolic links into the installed vlbipy instead of copies (follow an editable install)")
+    opts.add(g, "--force", action="store_true", help="Replace skills of the same name that vlbipy did not install")
+    opts.add(g, "-v", "--verbose", action="store_true", basic=False, help="Show the debugging messages as well")
+    opts.finish()
     return parser
 
 
@@ -456,7 +582,9 @@ def _build_obs(args: argparse.Namespace) -> VLBIObs:
     if args.callib:
         # --callib opts into the CASA cal-library path; absent leaves config/default.
         overrides.setdefault("calibration", {})["callib"] = True
-    return VLBIObs(args.project, network=args.network, backend=args.backend, target=args.target,
+    # `vlbipy image -t NAME` names the sources to image: the roles stay those of the previous run.
+    target = None if args.command == "image" else args.target
+    return VLBIObs(args.project, network=args.network, backend=args.backend, target=target,
                    phasecal=args.phasecal, fringe_finder=args.fringe_finder,
                    check_source=getattr(args, "check_source", None), refant=refant,
                    phaseref_strategy=getattr(args, "phaseref_strategy", None),
@@ -484,7 +612,8 @@ def format_steps(statuses: Optional[dict] = None) -> str:
 
 def _cmd_list_steps(obs: Optional[VLBIObs]) -> int:
     """Print the pipeline steps (per project with their recorded status when ``obs`` is given)."""
-    note = "Any of these can be given to --from-step: that step and everything after it is re-run."
+    note = ("--from-step STEP runs that step and every step after it again; --to-step STEP stops once it is done. "
+            "Per-source steps (selfcal_*, clean_*) run after all of these.")
     if obs is None:
         print(f"Pipeline steps, in order:\n{format_steps()}\n{note}")
         return 0
@@ -512,9 +641,8 @@ def _cmd_pipeline(obs: VLBIObs, args: argparse.Namespace) -> int:
         obs.import_data(force=args.force)
         print(obs.summary())
         return 0
-    obs.run(force=args.force, scratch=args.scratch,
-            from_step=getattr(args, 'from_step', '') or '',
-            restore_flags=bool(getattr(args, "restore_flags", False) or args.scratch))
+    obs.run(force=args.scratch, scratch=args.scratch, from_step=args.from_step or "", to_step=args.to_step or "",
+            restore_flags=bool(args.restore_flags or args.scratch))
     return 0
 
 
@@ -525,13 +653,19 @@ def _cmd_import(obs: VLBIObs, args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_step(namespace, step: str, force: bool):
+    """``namespace.<step>(force=...)``; ``force`` only for the steps that take it."""
+    method = getattr(namespace, step.replace("-", "_"))
+    logger.info("running step {}", step)
+    return method(force=force) if "force" in inspect.signature(method).parameters else method()
+
+
 def _cmd_calibrate(obs: VLBIObs, args: argparse.Namespace) -> int:
-    """Calibration: the full chain, or only the steps given via --steps."""
+    """Calibration: the first pass (``obs.calibrate()``), or the steps given."""
     obs.import_data(force=False)
     if args.steps:
         for step in args.steps:
-            logger.info("calibrate: running step {}", step)
-            getattr(obs.calibrate, step)(force=args.force)
+            _run_step(obs.calibrate, step, args.force)
     else:
         obs.calibrate(force=args.force)
     return 0
@@ -545,7 +679,6 @@ def _cmd_flag(obs: VLBIObs, args: argparse.Namespace) -> int:
         obs.flag.from_file(args.flagfile, force=args.force)
     if args.steps:
         for step in args.steps:
-            logger.info("flag: running step {}", step)
             if step == "smart-outliers":
                 overrides = {k: v for k, v in (("sigma", args.sigma), ("antenna_sigma", args.antenna_sigma)) if v}
                 if args.no_phases:
@@ -553,17 +686,27 @@ def _cmd_flag(obs: VLBIObs, args: argparse.Namespace) -> int:
                 obs.flag.smart_outliers(args.field or None, stage="manual", column=args.column, dry_run=args.dry_run,
                                         force=True, **overrides)
                 continue
-            getattr(obs.flag, step)(force=args.force)
+            _run_step(obs.flag, step, args.force)
     elif not args.flagfile:
         obs.flag(force=args.force)
     return 0
 
 
+def _cmd_selfcal(obs: VLBIObs, args: argparse.Namespace) -> int:
+    """The self-calibration stage (``obs.selfcal.run_all``)."""
+    obs.import_data(force=False)
+    results = obs.selfcal.run_all(force=args.force)
+    for result in (results if isinstance(results, list) else [results]):
+        for source, outcome in result.items():
+            print(f"{source}: {outcome}")
+    return 0
+
+
 def _cmd_image(obs: VLBIObs, args: argparse.Namespace) -> int:
-    """Imaging: clean each requested target (or all configured targets)."""
+    """Imaging: the sources given with -t, else every source the pipeline images."""
     obs.import_data(force=False)
     robust = args.robust if args.robust else obs.config.get("imaging", {}).get("robust", [0])
-    targets = args.target or [s.name for s in obs.sources.targets]
+    targets = args.target or obs.imaging_sources()
     kwargs = {}
     if args.imager:
         kwargs["imager"] = args.imager
@@ -723,10 +866,11 @@ def _cmd_summary(obs: VLBIObs, args: argparse.Namespace) -> int:
 
 
 def _cmd_export(obs: VLBIObs, args: argparse.Namespace) -> int:
-    """Export the calibrated data of every source as UVFITS."""
+    """UVFITS of the calibrated data of every source."""
     obs.import_data(force=False)  # ensure the data is imported first
     for observation in obs.observations:
-        print(observation.export.uvfits())
+        for path in observation.export().values():
+            print(path)
     return 0
 
 
@@ -855,7 +999,7 @@ def _cmd_skills(args: argparse.Namespace) -> int:
 #: Dispatch table mapping subcommand name -> handler(obs, args) -> exit code.
 #: "run" stays as a hidden alias of "pipeline".
 _HANDLERS = {"pipeline": _cmd_pipeline, "run": _cmd_pipeline, "import": _cmd_import,
-             "calibrate": _cmd_calibrate, "flag": _cmd_flag,
+             "calibrate": _cmd_calibrate, "flag": _cmd_flag, "selfcal": _cmd_selfcal,
              "image": _cmd_image, "plot": _cmd_plot, "applycal": _cmd_applycal,
              "summary": _cmd_summary, "export": _cmd_export, "report": _cmd_report,
              "notebook": _cmd_notebook, "combine": _cmd_combine, "ai": _cmd_ai}
@@ -877,8 +1021,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     from_command_line = argv is None
     argv = list(sys.argv[1:] if argv is None else argv)
     original_argv = list(argv)
+    if not argv:
+        build_parser().print_help()
+        return 0
     # Default form: `vlbipy -p CODE ...` (no subcommand) is treated as `vlbipy pipeline ...`.
-    if argv and argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version"):
+    if argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--help-all", "--version"):
         argv.insert(0, "pipeline")
 
     # `--list-steps` needs no project: without one, print the plain list before -p is required.
@@ -887,8 +1034,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     parser = build_parser()
     args = _relocate_selectors(parser.parse_args(argv))
-    # --scratch resets and re-runs: the former --force flag aliases it (not every subcommand has it)
-    args.force = getattr(args, "force", False) or getattr(args, "scratch", False)
+    # One flag of two names: --scratch for the pipeline (start over), --force for a step (run it again).
+    args.force = args.scratch = getattr(args, "force", False) or getattr(args, "scratch", False)
     _validate_args(parser, args)
     configure_logging("DEBUG" if getattr(args, "verbose", False) else "INFO")
     capture_python_warnings()                  # library warnings go to the run log, not the terminal

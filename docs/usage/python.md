@@ -6,11 +6,15 @@ an object, so you can look at the result before deciding the next move.
 ```python
 from vlbipy import VLBIObs
 
-obs = VLBIObs("rsm07", network="EVN", work_dir="rsm07",
+obs = VLBIObs("rsm07", network="EVN", backend="dask-ms", work_dir="rsm07",
               target="3C395", phasecal="J1848+3219", fringe_finder="3C345")
 obs.import_data()
 print(obs.summary())
 ```
+
+A later session needs only the project and the directory: the backend, the
+network and the source roles are those of the previous run
+(`VLBIObs("rsm07", work_dir="rsm07")`).
 
 ```
 Observation rsm07 (EVN, backend=casa)
@@ -41,25 +45,40 @@ survey.dead_antennas()      # nothing usable
 obs.plot.scan_snr()         # the scan x antenna SNR matrix
 ```
 
+## The pipeline, or part of it
+
+```python
+obs.run()                                       # the whole reduction (it goes on where the last run stopped)
+obs.run(to_step="a_priori")                     # stop once a step is done
+obs.run(from_step="bandpass", to_step="apply")  # do a step and the ones after it again, up to another
+```
+
+`print(obs.steps())` lists the step names in order, with those already done (as `vlbipy run --list-steps`).
+
 ## Calibrating step by step
 
 ```python
-obs.calibrate.a_priori()            # Tsys + gain curve, de-spiked, plotted
 obs.flag.apriori()                  # .uvflg + autocorrelations
+obs.calibrate.a_priori()            # Tsys + gain curve, de-spiked, plotted
+obs.flag.quack()                    # slewing time (configured or measured)
+obs.flag.initial()                  # first automatic flagging of the calibrators
 
 antennas, scans = obs["rsm07"].calibrate.select_calibration_data()
-obs.calibrate.instrumental()        # SBD -> bandpass -> SBD, on that selection
+obs.calibrate.instrumental()        # SBD -> fringe fit -> bandpass -> SBD -> fringe fit, on that selection
 obs.flag.edges()                    # band edges, measured from the bandpass
-obs.calibrate.apply(force=True)
-obs.calibrate.fringefit()           # global fringe fit
-obs.calibrate.apply(force=True)
+obs.calibrate.apply()
 ```
 
-Each returns its `CalTable`, and `obs.gaintables` is the chain built so far:
+`obs.calibrate()` runs `a_priori`, `instrumental` and `apply` in one call, and
+`obs.flag()` runs `apriori`, `quack` and `initial`. A step that is done already
+is skipped (`force=True` runs it again); `apply()` applies again whenever the
+chain changed since it was last applied.
+
+Each returns its `CalTable`(s), and `obs.gaintables` is the chain built so far:
 
 ```python
 [t.cal_type for t in obs.gaintables]
-# ['tsys', 'gc', 'bpass', 'sbd2', 'mbd']
+# ['tsys', 'gc', 'tec', 'autolevel', 'sbd', 'mbd', 'bpass', 'sbd2', 'mbd2']
 ```
 
 ## Looking at the data
@@ -84,14 +103,21 @@ spec["spectra"]["JB"].shape          # (n_spw, n_chan, n_pol)
 
 ```python
 obs.flag.outliers(dry_run=True)     # measure before committing
-obs.flag.quack()                    # slewing time (configured or measured); normally run before the solves
+obs.flag.outliers()
 obs.calibrate.second_pass()         # re-solve on the clean data
 obs.calibrate.scalar_bandpass()     # level the subbands
+obs.calibrate.apply()
 obs.calibrate.reweight()            # statwt; then flag again and re-solve
 obs.flag.statistics()               # per-antenna flagged fractions
-obs.calibrate.apply(force=True)
-obs.export.per_source()             # per-source MS + UVFITS
+
+obs.selfcal.run_all()               # the calibrators with difmapy, their gains to the targets; every source split
+obs.clean("3C395")                  # images at every robust weighting of [imaging].robust
+obs.export()                        # UVFITS of every source, next to its split in calibrated_data/
 ```
+
+`obs.selfcal()` self-calibrates one source (the fringe finder by default),
+`obs.export.per_source()` splits every source again after a change of the
+calibration, and `obs.export("3C395")` writes the UVFITS of one source.
 
 ## Discoverability
 

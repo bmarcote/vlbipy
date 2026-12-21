@@ -13,10 +13,10 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator, Optional, Union
-from .errors import CampaignError, ConfigError, StaleCalibrationError
-from .config import _deep_merge, kwargs_to_overrides, load_config
+from .errors import CampaignError, ConfigError, PipelineStopped, StaleCalibrationError, StepError
+from .config import _deep_merge, _read_toml, kwargs_to_overrides, load_config
 from .logging_utils import get_logger, headline, run_logs, warnings
-from .observation import Observation
+from .observation import STEP_ORDER, Observation
 from .results import ImageSet
 
 logger = get_logger()
@@ -38,10 +38,11 @@ class _Fanout:
     and ``repr`` lists the available operations.
     """
 
-    def __init__(self, children: list, parallel: bool = False, on_failure=None) -> None:
+    def __init__(self, children: list, parallel: bool = False, on_failure=None, after=None) -> None:
         self._children = children
         self._parallel = parallel
         self._on_failure = on_failure
+        self._after = after
 
     def _each(self, call) -> list:
         """``[call(child) for child in children]``, in parallel threads when this fan-out allows it.
@@ -72,6 +73,9 @@ class _Fanout:
                 raise first
             for owner, (_, error) in zip(owners, failed):
                 on_failure(owner, error)
+        after = object.__getattribute__(self, "_after")
+        if after is not None:
+            after()
         return [value for ok, value in outcomes if ok]
 
     def __call__(self, *args, **kwargs):
@@ -181,6 +185,7 @@ class VLBIObs:
 
         base_work = Path(work_dir) if work_dir else None
         self._adopt_saved_sources(codes, base_work)
+        self._adopt_saved_setup(codes, base_work, config, merged_overrides)
         self._observations: list[Observation] = []
         for code in codes:
             obs_work = (base_work / code) if base_work and len(codes) > 1 else base_work
@@ -198,6 +203,8 @@ class VLBIObs:
 
     #: Class default for runners built without ``__init__`` (the epoch subprocess): failures propagate.
     _isolating = False
+    #: Inside :meth:`run`: the step it ends after (``to_step``), checked by :meth:`_checkpoint`.
+    _to_step = ""
 
     def _save_project(self, codes: list[str], base_work) -> None:
         """Persist the project codes and the fully-merged configuration next to the products.
@@ -237,13 +244,7 @@ class VLBIObs:
         if any(self.config.get("sources", {}).get(key) for key in
                ("fringe_finders", "phase_calibrators", "targets", "check_sources")):
             return
-        path = self._project_root(codes, base_work) / self.PROJECT_FILENAME
-        try:
-            saved = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return
-        if list(saved.get("projects") or []) != list(codes):
-            return
+        saved = self._saved_project(codes, base_work)
         sources = (saved.get("config") or {}).get("sources") or {}
         if not any(sources.get(key) for key in ("fringe_finders", "phase_calibrators", "targets", "check_sources")):
             return
@@ -252,6 +253,30 @@ class VLBIObs:
             self.config["phase_referencing"] = saved["config"]["phase_referencing"]
         logger.info("no source roles given: using those of the previous run ({})",
                     ", ".join(f"{key} {', '.join(value)}" for key, value in sources.items() if value))
+
+    def _saved_project(self, codes: list[str], base_work) -> dict:
+        """The ``.project.json`` of the previous run of the same projects, or ``{}``."""
+        path = self._project_root(codes, base_work) / self.PROJECT_FILENAME
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return saved if list(saved.get("projects") or []) == list(codes) else {}
+
+    def _adopt_saved_setup(self, codes: list[str], base_work, config, overrides: dict) -> None:
+        """Keep the backend and the network of the previous run of the same projects when neither the arguments
+        nor the user's configuration name them: its data on disk were made by that backend (``vlbipy export -p
+        CODE`` after a ``--backend dask-ms`` run would otherwise go to the default one)."""
+        user = _read_toml(Path(config)) if isinstance(config, (str, Path)) else (config or {})
+        given = {**(user.get("global") or {}), **(overrides.get("global") or {})}
+        previous = ((self._saved_project(codes, base_work).get("config") or {}).get("global") or {})
+        adopted = []
+        for key in ("backend", "observatory"):
+            if not given.get(key) and previous.get(key) and previous[key] != self.config["global"].get(key):
+                self.config["global"][key] = previous[key]
+                adopted.append(f"{key} {previous[key]}")
+        if adopted:
+            logger.info("as in the previous run: {}", ", ".join(adopted))
 
     @classmethod
     def load(cls, work_dir) -> "VLBIObs":
@@ -304,7 +329,8 @@ class VLBIObs:
     def _fanout(self, namespace: str, parallel: bool = False) -> _Fanout:
         """A fan-out of ``namespace`` over the observations still in the run (see :meth:`_drop_failed`)."""
         return _Fanout([getattr(o, namespace) for o in self._observations], parallel=parallel,
-                       on_failure=self._drop_failed if self._isolating else None)
+                       on_failure=self._drop_failed if self._isolating else None,
+                       after=self._checkpoint if self._to_step else None)
 
     def _drop_failed(self, obs: Observation, error: Exception) -> None:
         """Leave a failed project out of the rest of :meth:`run`; the others carry on to the end.
@@ -335,6 +361,23 @@ class VLBIObs:
                 if not self._isolating:
                     raise
                 self._drop_failed(obs, exc)
+        self._checkpoint()
+
+    def _checkpoint(self, stage_end: str = "") -> None:
+        """End :meth:`run` here when its ``to_step`` is done in every project still running.
+
+        Called after every step of the run. ``stage_end``, the last step of a stage just finished, ends it as
+        well when ``to_step`` comes no later in :data:`~vlbipy.observation.STEP_ORDER`: a step a project does
+        not need (no flag file, AOFlagger off) never runs, and the run must not go on past it.
+        """
+        stop = self._to_step
+        if not stop or not self._observations:
+            return
+        if all(obs._state.status(stop) == "done" for obs in self._observations):
+            raise PipelineStopped(stop)
+        if stage_end and STEP_ORDER.index(stop) <= STEP_ORDER.index(stage_end):
+            logger.info("{} did not run (not needed here); the run stops at the end of {}", stop, stage_end)
+            raise PipelineStopped(stop)
 
     # -- fan-out namespaces (pre-merge, per project) --
     @property
@@ -467,11 +510,6 @@ class VLBIObs:
         return self.per_project("snr_survey")
 
     @property
-    def data(self):
-        """Lazy dask-ms datasets (dask-ms backend only)."""
-        return self.per_project("data")
-
-    @property
     def observations(self) -> list[Observation]:
         """The list of per-project observations."""
         return list(self._observations)
@@ -526,9 +564,9 @@ class VLBIObs:
             self._image_phase_centres(observation)
         return report
 
-    def run(self, *, force: bool = False, scratch: bool = False, from_step: str = "",
+    def run(self, *, force: bool = False, scratch: bool = False, from_step: str = "", to_step: str = "",
             restore_flags: bool = False) -> dict:
-        """Run the full default pipeline end to end.
+        """Run the full default pipeline end to end (or up to ``to_step``).
 
         Resumes from the last completed step by default: progress is recorded in
         ``<work_dir>/.pipeline_state.json``, so an interrupted run continues
@@ -546,6 +584,11 @@ class VLBIObs:
             Start over — forget all progress and reset the data itself.
         from_step : str
             Re-run from this step onward (see ``observation.STEP_ORDER``).
+        to_step : str
+            Stop once this step is done (a name of ``observation.STEP_ORDER``); a later run resumes after it.
+            The steps of a stage that runs as one piece are done together (``instrumental``: the delays, the
+            fringe fit and the bandpass), and a campaign's epochs are self-calibrated, split and imaged in
+            one stage.
         restore_flags : bool
             Start from the flags the data had when that step (``from_step``, else the first one not done) ran
             before, not from those the previous run left (:mod:`vlbipy.flag_snapshots`). ``scratch`` implies it.
@@ -553,16 +596,29 @@ class VLBIObs:
         Returns
         -------
         dict
-            Mapping of target source name -> produced image(s).
+            Mapping of target source name -> produced image(s) (empty when the run stopped at ``to_step``).
         """
-        self._isolating, self._failed = True, {}
+        for name in (from_step, to_step):
+            if name and name not in STEP_ORDER:
+                raise StepError(name, f"unknown step {name!r}; known steps: {', '.join(STEP_ORDER)}")
+        if from_step and to_step and STEP_ORDER.index(to_step) < STEP_ORDER.index(from_step):
+            raise StepError(to_step, f"to_step {to_step!r} comes before from_step {from_step!r}")
+        self._isolating, self._failed, self._to_step = True, {}, to_step
+        stopped = None
         try:
             images = self._run_steps(force=force, scratch=scratch, from_step=from_step,
                                      restore_flags=restore_flags)
+        except PipelineStopped as stop:
+            images, stopped = {}, stop.step
         finally:
-            self._isolating = False
+            self._isolating, self._to_step = False, ""
             self._observations = self._observations + [obs for obs, _ in self._failed.values()]
-        for obs, _ in self._failed.values():
+        if stopped:
+            try:
+                self.report()                                          # summary.md and the overview so far
+            except Exception as exc:  # noqa: BLE001 - the report is best effort
+                logger.warning("report failed: {}", exc)
+        for obs, _ in ([] if stopped else self._failed.values()):
             try:
                 obs.report()                                           # its summary.md says how far it got
             except Exception as exc:  # noqa: BLE001 - the report of a failed project is best effort
@@ -570,7 +626,9 @@ class VLBIObs:
         summary = warnings.summary()
         logs = ", ".join(str(path) for path in run_logs()) or "the run log"
         failed = ", ".join(self._failed)
-        headline("run finished{}: {} warning(s){}; details in {} and summary.md",
+        headline("run {}{}: {} warning(s){}; details in {} and summary.md",
+                 f"stopped after {stopped}, as asked (a run without to_step goes on from there)" if stopped
+                 else "finished",
                  f" for {', '.join(o.project_code for o in self._observations if o.project_code not in self._failed)}"
                  f"; {failed} FAILED" if failed else "",
                  len(summary), " (see below)" if summary else "", logs)
@@ -606,6 +664,8 @@ class VLBIObs:
             try:
                 view._calibrate(force=force)
                 return view, None
+            except PipelineStopped as stop:         # to_step: after the failures of the others are recorded
+                return view, stop
             except Exception as exc:  # noqa: BLE001 - the other projects go on
                 return view, exc
 
@@ -613,6 +673,8 @@ class VLBIObs:
             outcomes = list(pool.map(calibrate_one, observations))
         still: list[Observation] = []
         logged = set()                               # a view logs the failures it carries on after (band splits)
+        stopped = [error for _, error in outcomes if isinstance(error, PipelineStopped)]
+        outcomes = [(view, None if isinstance(error, PipelineStopped) else error) for view, error in outcomes]
         for view, error in outcomes:
             if error is None:
                 logged.update(view._failed)
@@ -638,6 +700,8 @@ class VLBIObs:
             headline("{} failed and {} left out; {} carr{} on", ", ".join(self._failed),
                      "is" if len(self._failed) == 1 else "are", ", ".join(o.project_code for o in self._observations),
                      "ies" if len(self._observations) == 1 else "y")
+        if stopped:
+            raise stopped[0]
 
     def _calibrate(self, *, force: bool) -> None:
         """Steps 1-15 over the projects of this campaign (or of one project's view of it), step by step."""
@@ -696,6 +760,7 @@ class VLBIObs:
         self._each_project(lambda obs: obs.ai.flag_distribution(force=force)
                            if obs.ai.enabled and obs.config.get("ai", {}).get("flag_distribution", True) else None)
         self._survey_all_sources()                                      # final calibrated SNR coverage
+        self._checkpoint(stage_end="ai_flag_distribution")
 
     def _run_steps(self, *, force: bool, scratch: bool, from_step: str, restore_flags: bool = False) -> dict:
         """The steps of :meth:`run`, over the projects still running."""
@@ -714,6 +779,9 @@ class VLBIObs:
         # Steps 1-15: every project calibrates on its own, side by side (:meth:`_calibrate_projects`).
         self._calibrate_projects(force=force)
         if self._per_epoch_products:
+            if self._to_step:
+                logger.info("to_step {}: the epochs of a campaign are self-calibrated, split and imaged in one stage, "
+                            "which runs whole", self._to_step)
             images = self._finish_campaign(force=force)
         else:
             if len(self._observations) > 1:
@@ -728,6 +796,7 @@ class VLBIObs:
             else:
                 self.flag.statistics()                                     # step 20 (report)
                 self._selfcal_then_split(force=force)                      # steps 17a and 16
+            self._checkpoint(stage_end="split")
             self._calibrated_diagnostics()                                 # step 15
             images = self._image_all(force=force)                          # step 17b
             self._final_plots()                                            # step 18
@@ -1163,6 +1232,16 @@ class VLBIObs:
     def summary(self) -> str:
         """Return a combined human-readable summary of all observations."""
         return "\n\n".join(o.summary() for o in self._observations)
+
+    def steps(self) -> str:
+        """The pipeline steps in order, with their status in every project: the names ``run(from_step=...,
+        to_step=...)`` takes (``vlbipy run --list-steps``)."""
+        width = max(len(step) for step in STEP_ORDER)
+        lines = [f"{'':3s}  {'step':<{width}}  " + "  ".join(o.project_code for o in self._observations)]
+        for number, step in enumerate(STEP_ORDER, start=1):
+            statuses = "  ".join(f"{o.state.status(step) or '-':<{len(o.project_code)}}" for o in self._observations)
+            lines.append(f"{number:3d}  {step:<{width}}  {statuses}".rstrip())
+        return "\n".join(lines)
 
     @property
     def state(self) -> dict:

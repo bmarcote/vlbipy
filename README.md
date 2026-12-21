@@ -50,23 +50,27 @@ vlbipy pipeline -p rsm07 -n EVN -t 3C395 --phasecal J1848+3219 --fringe-finder 3
 # `vlbipy monitor rsm07` follows a run started anywhere, or looks back at one
 vlbipy pipeline -p rsm07 -n EVN -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345 --tui
 
-# Or run individual stages
+# Or run individual stages (the roles and the backend are those of the previous run)
 vlbipy import -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345
-vlbipy calibrate a_priori instrumental fringefit -p rsm07 ...
-vlbipy flag apriori quack -p rsm07 ...
-vlbipy plot corner spectrum -p rsm07 ...
-vlbipy export -p rsm07 ...
+vlbipy flag apriori quack -p rsm07
+vlbipy calibrate a_priori instrumental apply -p rsm07
+vlbipy plot corners spectrum -p rsm07
+vlbipy selfcal -p rsm07
+vlbipy image -p rsm07
+vlbipy export -p rsm07
 
 # Just the summary
 vlbipy summary -p rsm07
 
-# Resume, or redo from a step
-vlbipy pipeline -p rsm07 ... --from-step bandpass
-vlbipy pipeline -p rsm07 ... --scratch
+# Part of the pipeline: up to a step, from a step, or both
+vlbipy pipeline -p rsm07 --list-steps
+vlbipy pipeline -p rsm07 --to-step a_priori
+vlbipy pipeline -p rsm07 --from-step bandpass --to-step apply
+vlbipy pipeline -p rsm07 --scratch
 ```
 
-See `vlbipy --help` for every subcommand and option (`import`, `calibrate`,
-`flag`, `image`, `plot`, `summary`, `export`, `pipeline`).
+`vlbipy --help` lists the commands; `vlbipy COMMAND -h` shows the options most
+runs need, and `vlbipy COMMAND --help-all` every one.
 
 ### Python API
 

@@ -38,6 +38,18 @@ class SourceNotFoundError(Exception):
     """Raised when a requested source name or role cannot be resolved."""
 
 
+class PipelineStopped(BaseException):
+    """Ends :meth:`vlbipy.VLBIObs.run` once the step given as ``to_step`` is done.
+
+    A ``BaseException``, as ``KeyboardInterrupt``: the handlers that keep a failing step from ending the run
+    (``except Exception``) let it through.
+    """
+
+    def __init__(self, step: str) -> None:
+        self.step = step
+        super().__init__(f"stopped after {step}")
+
+
 class StepError(Exception):
     """Raised when a pipeline step fails.
 

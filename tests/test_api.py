@@ -53,8 +53,9 @@ def test_calibrate_chain_records_gaintables():
     obs.import_data()
     obs.calibrate()
     types = [t.cal_type for t in obs["RSM07"].gaintables]
-    assert types[:5] == ["tsys", "gc", "sbd", "bpass", "mbd"]
-    for step in ("a_priori", "initial_calibration", "bandpass", "fringefit", "apply"):
+    assert types[:6] == ["tsys", "gc", "sbd", "mbd", "bpass", "sbd2"]      # the first pass, then the refined MBD
+    for step in ("a_priori", "initial_calibration", "fringefit", "bandpass", "initial_calibration_sbd2",
+                 "fringefit_mbd2", "apply"):
         assert obs["RSM07"].state.status(step) == "done"
 
 
@@ -421,3 +422,72 @@ def test_campaign_projects_can_still_go_step_by_step(tmp_path):
     seen = _threads_of_steps(camp)
     camp.run()
     assert not any(name.startswith("vlbipy-project") for names in seen.values() for name in names)
+
+
+# -- part of the pipeline, and the steps one by one --
+
+def test_run_stops_once_to_step_is_done_and_goes_on_from_there():
+    obs = make_single()
+    assert obs.run(to_step="a_priori") == {}
+    state = obs["RSM07"].state
+    assert state.status("a_priori") == "done" and state.status("fringefit") is None
+    images = obs.run()                                       # the next run goes on after a_priori
+    assert "3C286" in images and state.status("fringefit") == "done"
+
+
+def test_run_from_and_to_a_step():
+    obs = make_single()
+    obs.run()
+    state = obs["RSM07"].state
+    obs.run(from_step="bandpass", to_step="apply")
+    assert state.status("apply") == "done"
+    assert state.status("second_pass") is None and not any(s.startswith("clean_") for s in state.completed())
+
+
+def test_to_step_of_a_campaign_stops_every_project():
+    camp = make_campaign()
+    camp.run(to_step="apply")
+    for obs in camp:
+        assert obs.state.status("apply") == "done" and obs.state.status("second_pass") is None
+
+
+def test_run_rejects_an_unknown_or_backwards_step_range():
+    from vlbipy.errors import StepError
+    obs = make_single()
+    with pytest.raises(StepError, match="unknown step"):
+        obs.run(to_step="fringe_fit")
+    with pytest.raises(StepError, match="comes before"):
+        obs.run(from_step="apply", to_step="bandpass")
+
+
+def test_apply_runs_again_when_the_chain_changed():
+    obs = make_single()
+    obs.import_data()
+    calls = []
+    backend = obs["RSM07"]._backend
+    original = backend.calibrate.apply
+    backend.calibrate.apply = lambda *a, **k: calls.append(len(a[2])) or original(*a, **k)
+    obs.calibrate.a_priori()
+    obs.calibrate.apply()
+    obs.calibrate.apply()                                    # nothing new: skipped
+    obs.calibrate.bandpass()
+    obs.calibrate.apply()                                    # a new table: applied again
+    assert len(calls) == 2 and calls[1] == calls[0] + 1
+
+
+def test_export_writes_every_source():
+    obs = make_single()
+    obs.run()
+    products = obs.export()
+    assert set(products) == set(obs["RSM07"].metadata.source_names)
+    assert all(path.endswith(".uvfits") for path in products.values())
+    assert obs.export("3C286") == products["3C286"]
+
+
+def test_steps_lists_the_step_names_with_their_status():
+    obs = make_single()
+    obs.run(to_step="a_priori")
+    lines = obs.steps().splitlines()
+    assert "RSM07" in lines[0]
+    rows = {line.split()[1]: line.split()[2] for line in lines[1:]}
+    assert rows["a_priori"] == "done" and rows["fringefit"] == "-"

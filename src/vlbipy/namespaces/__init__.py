@@ -486,11 +486,11 @@ class CalibrateNamespace(Namespace):
     """Calibration: a-priori, single-band delay, bandpass, global fringe fit, apply."""
 
     def __call__(self, *, force: bool = False) -> list[CalTable]:
-        """Run the full default calibration chain in order."""
+        """The pipeline's first calibration pass: a-priori amplitudes, :meth:`instrumental` (delays, fringe fit,
+        bandpass, delays again), apply. The pipeline flags in between and solves again on the cleaner data:
+        ``obs.run(to_step=...)`` runs it up to any step."""
         self.a_priori(force=force)
-        self.initial_calibration(force=force)
-        self.bandpass(force=force)
-        self.fringefit(force=force)
+        self.instrumental(force=force)
         self.apply(force=force)
         return self._obs.gaintables
 
@@ -2001,12 +2001,19 @@ class CalibrateNamespace(Namespace):
     def apply(self, *, force: bool = False, field: str = "", defer: bool = False) -> None:
         """Apply the accumulated calibration tables to every source (or one ``field``).
 
+        Skipped when done already, unless ``force`` or the chain (``obs.gaintables``) changed since.
+
         ``defer=True`` lets a backend that can (dask-ms) record the application without writing
         CORRECTED_DATA: the calibration flags are written, and the readers of the corrected data apply the
         tables while they read DATA (see :mod:`vlbipy.solvers.corrected`); :meth:`write_corrected` writes the
         column. Other backends apply as usual.
         """
-        if not self._obs._state.should_run("apply", force=force):
+        state = self._obs._state
+        chain = [table.path for table in self._obs.gaintables]
+        if not force and state.status("apply") == "done" and state.inputs("apply") != chain:
+            logger.info("apply: the calibration chain changed since it was last applied; applying it again")
+            force = True
+        if not state.should_run("apply", force=force):
             return
         # Empty selection = every observed source field: the targets need the
         # calibration too, and anything left uncorrected would silently be imaged
@@ -2017,7 +2024,7 @@ class CalibrateNamespace(Namespace):
         self._backend.calibrate.apply(
             self._code, field, self.transfer_chain(),
             callib=cal_cfg.get("callib", False), **options)
-        self._obs._state.mark_complete("apply")
+        state.mark_complete("apply", inputs=chain)
         if not field:
             self.plot_sbd_stages("after")
 
@@ -4464,18 +4471,31 @@ class SelfcalNamespace(Namespace):
 
 
 class ExportNamespace(Namespace):
-    """Split/export per-source products (UVFITS, measurement set)."""
+    """The calibrated data of every source: a measurement set of its own (the split) and a UVFITS copy of it."""
 
-    def __call__(self, source: TargetLike = None, **kwargs) -> str:
-        """Default export: per-source UVFITS."""
-        return self.uvfits(source, **kwargs)
+    def __call__(self, source: TargetLike = None, **kwargs) -> Union[str, dict[str, str]]:
+        """UVFITS of the calibrated data of ``source``, or of every source with data (``{source: path}``)."""
+        if source is not None:
+            return self.uvfits(source, **kwargs)
+        obs = self._obs
+        products: dict[str, str] = {}
+        for name in (obs.metadata.source_names if obs.metadata else obs.sources.names):
+            try:
+                products[name] = self.uvfits(name, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - one source must not lose the others
+                warnings.anomaly(f"{self._code}: could not export {name} to UVFITS: {exc}")
+        return products
 
-    def uvfits(self, source: TargetLike = None, *, time_average: str = "", channel_average: int = 1,
-               **kwargs) -> str:
-        """Export a source to UVFITS."""
+    def uvfits(self, source: TargetLike = None, **kwargs) -> str:
+        """UVFITS of the calibrated data of a source (default: the first target), next to its split.
+
+        The split (``calibrated_data/<code>_<source>.ms``, averaged as ``[export]`` says) is made first when
+        there is none; ``per_source(force=True)`` makes them again after a change of the calibration.
+        """
         src = self._resolve_source_name(source)
-        return self._backend.export.uvfits(self._code, src, time_average=time_average,
-                                           channel_average=channel_average, **kwargs)
+        if self._backend.requires_data_files:
+            kwargs.setdefault("split_ms", self._obs.clean.split_ms(src))
+        return self._backend.export.uvfits(self._code, src, **kwargs)
 
     def ms(self, source: TargetLike = None, **kwargs) -> str:
         """Split a source into its own measurement set."""
@@ -4564,14 +4584,15 @@ class ExportNamespace(Namespace):
         Returns
         -------
         dict
-            Mapping source name -> path of the split measurement set. Sources
-            that fail to split are reported as warnings and omitted, so one bad
-            field does not lose the rest.
+            Mapping source name -> path of the split measurement set (those already there when the step is
+            done). Sources that fail to split are reported as warnings and omitted, so one bad field does not
+            lose the rest.
         """
         obs = self._obs
-        if not obs._state.should_run("split", force=force):
-            return {}
         names = obs.metadata.source_names if obs.metadata else obs.sources.names
+        if not obs._state.should_run("split", force=force):
+            done = {name: Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{name}.ms" for name in names}
+            return {name: str(path) for name, path in done.items() if path.is_dir()}
         if sources:
             names = [n for n in names if n in set(sources)]
         roles = {s.name: s.source_type.value for s in obs.sources}

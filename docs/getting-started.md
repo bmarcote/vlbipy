@@ -87,21 +87,30 @@ recorded in `<work_dir>/.pipeline_state.json`, so a repeated run resumes
 rather than redoing finished steps:
 
 ```bash
-# Re-run the bandpass step and everything after it
-vlbipy pipeline -p rsm07 ... --from-step bandpass
+# The steps, in order, and which ones are done
+vlbipy pipeline -p rsm07 --list-steps
+
+# Stop once a step is done; the next run goes on from there
+vlbipy pipeline -p rsm07 ... --to-step a_priori
+
+# Re-run the bandpass step and everything after it (up to apply)
+vlbipy pipeline -p rsm07 ... --from-step bandpass --to-step apply
 
 # Forget all progress and start over
 vlbipy pipeline -p rsm07 ... --scratch
 ```
 
 Or run stages one at a time — the normal way to drive a reduction
-interactively (see [Command line](usage/cli.md)):
+interactively (see [Command line](usage/cli.md)); after the import, the source
+roles and the backend are those of the previous run:
 
 ```bash
 vlbipy import -p rsm07 -t 3C395 --phasecal J1848+3219 --fringe-finder 3C345
-vlbipy calibrate -p rsm07 ...
-vlbipy flag -p rsm07 ...
-vlbipy export -p rsm07 ...
+vlbipy flag -p rsm07
+vlbipy calibrate -p rsm07
+vlbipy selfcal -p rsm07
+vlbipy image -p rsm07
+vlbipy export -p rsm07
 ```
 
 ### 2. Using a TOML config file

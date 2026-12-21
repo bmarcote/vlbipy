@@ -68,6 +68,7 @@ repeating work:
 ```bash
 vlbipy run -p rsm07 ...                        # continue where it stopped
 vlbipy run -p rsm07 ... --from-step fringefit  # redo from a step onward
+vlbipy run -p rsm07 ... --to-step apply        # stop once a step is done
 vlbipy run -p rsm07 ... --scratch              # start over, reset the data
 ```
 

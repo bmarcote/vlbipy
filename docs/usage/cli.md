@@ -1,7 +1,8 @@
 # Command line
 
-The CLI runs one stage at a time, so you can inspect the products before going
-on. Every subcommand takes the same project and source arguments.
+The CLI runs the whole pipeline, part of it, or one stage at a time, so you can
+inspect the products before going on. Every subcommand takes the same project
+and source arguments.
 
 ```bash
 vlbipy <command> -p <project> [-t TARGET] [--phasecal NAME] [--fringe-finder NAME] [--check-source NAME]
@@ -9,16 +10,33 @@ vlbipy <command> -p <project> [-t TARGET] [--phasecal NAME] [--fringe-finder NAM
 
 | Command | Purpose |
 |---|---|
-| `run` | the whole pipeline (see [Full pipeline](pipeline.md)) |
+| `pipeline` (or `run`) | the whole pipeline, or part of it (see [below](#controlling-what-re-runs) and [Full pipeline](pipeline.md)) |
 | `import` | download / import raw data and read metadata |
-| `calibrate` | run calibration steps, or one named step |
-| `flag` | run flagging modes |
+| `flag` | flagging steps: `apriori`, `autocorr`, `tsys_excess`, `quack`, `initial`, `tfcrop`, `weak_polarizations`, `edges`, `aoflagger`, `outliers`, `smart-outliers`, `phaseref_gaps` |
+| `calibrate` | calibration steps: `a_priori`, `scan_snr`, `instrumental`, `initial_calibration`, `fringefit`, `bandpass`, `apply`, `second_pass`, `scalar_bandpass`, `reweight`, `write_corrected` |
+| `selfcal` | the self-calibration stage: the calibrators with difmapy, their gains to the targets |
+| `image` | image the sources (`-t` names some) |
+| `export` | UVFITS of the calibrated data of every source, next to its measurement set in `calibrated_data/` |
+| `summary` | print the observation summary |
 | `plot` | produce diagnostic plots |
-| `export` | split per source and export |
-| `applycal` | apply calibration tables to any measurement set (see [below](#applying-tables-to-any-measurement-set)) |
 | `report` | rebuild the HTML report and `summary.md` from the products on disk (see [below](#the-report)) |
 | `notebook` | write the reduction notebook `<work_dir>/<code>.ipynb` (see [below](#the-reduction-notebook)) |
 | `monitor` | follow a run in a terminal display, or look back at one (see [below](#following-a-run-in-the-terminal)) |
+| `applycal` | apply calibration tables to any measurement set (see [below](#applying-tables-to-any-measurement-set)) |
+| `combine` | combine the calibrated epochs of a campaign |
+| `ai` | the AI mode (see [AI mode](ai.md)) |
+| `skills` | the agent skills (see [Agents](agents.md)) |
+
+The help has two levels. `vlbipy -h` lists the commands; `vlbipy COMMAND -h`
+shows the options most runs need and names the others, which
+`vlbipy COMMAND --help-all` describes (`vlbipy --help-all` lists those of
+every command).
+
+A command that is not given a backend, network or source roles uses those of
+the previous run of the project (`.project.json`): after
+`vlbipy run -p rsm07 --backend dask-ms ...`, `vlbipy export -p rsm07` works on
+the same data. `vlbipy image -t NAME` only names the sources to image: the
+roles stay as they were.
 
 `vlbipy --version` prints the installed version, which is the `version` written
 in `pyproject.toml`.
@@ -39,7 +57,7 @@ The import options `--files` (explicit FITS-IDI files or a glob pattern) and
 `--replace-tsys` (use the `.antab` even when the data carry Tsys/GC tables already)
 are common to every subcommand too, as `[import] files` and `replace_tsys`.
 They act only when the data are imported: on a project already imported, add
-`--force` or `--from-step import_data`.
+`--from-step import_data`.
 
 ```bash
 vlbipy pipeline -p eg078b --replace-tsys --from-step import_data
@@ -52,23 +70,31 @@ vlbipy pipeline -p eg078b --replace-tsys --from-step import_data
 #    fetches .antab / .uvflg, imports, and prints the observation summary.
 vlbipy import -p rsm07 -t 3C395 --phasecal 'J1848+3219' --fringe-finder '3C345'
 
-# 2. A-priori amplitude calibration (Tsys + gain curve), de-spiked and plotted.
-vlbipy calibrate a_priori -p rsm07 ...
+# 2. Observatory flags plus autocorrelations, then the a-priori amplitude
+#    calibration (Tsys + gain curve), de-spiked and plotted.
+vlbipy flag apriori -p rsm07
+vlbipy calibrate a_priori -p rsm07
 
-# 3. Observatory flags plus autocorrelations.
-vlbipy flag apriori -p rsm07 ...
+# 3. Instrumental calibration: antenna/scan selection, then SBD -> fringe fit ->
+#    bandpass -> SBD -> fringe fit; the band edges; apply.
+vlbipy calibrate instrumental -p rsm07
+vlbipy flag edges -p rsm07
+vlbipy calibrate apply -p rsm07
 
-# 4. Instrumental calibration: antenna/scan selection, SBD -> bandpass -> SBD.
-vlbipy calibrate instrumental -p rsm07 ...
-
-# 5. Global fringe fit and apply.
-vlbipy calibrate fringefit -p rsm07 ...
-vlbipy calibrate apply -p rsm07 ...
-
-# 6. Diagnostics, then the calibrated products.
-vlbipy plot corner spectrum -p rsm07 ...
-vlbipy export -p rsm07 ...
+# 4. Diagnostics, self-calibration, images, and the calibrated data as UVFITS.
+vlbipy plot corners spectrum -p rsm07
+vlbipy selfcal -p rsm07
+vlbipy image -p rsm07
+vlbipy export -p rsm07
 ```
+
+After the first command the source roles and the backend come from the
+previous run, so the later ones need only `-p`. A step that is done already is
+skipped (`--force` runs it again); `calibrate apply` applies again whenever the
+calibration chain changed since it was last applied. The pipeline does more
+between these steps (flagging on the calibrated data, a second and third
+calibration pass, new weights): `vlbipy run --to-step STEP` runs it up to any
+step.
 
 ## Applying tables to any measurement set
 
@@ -104,11 +130,22 @@ vlbipy applycal sbd.K bpass.B target.ms --interp linear nearest,linear --gainfie
 Steps already recorded as complete are skipped:
 
 ```bash
---scratch              # re-run: forget all progress, reset the data and run again
---from-step bandpass   # invalidate that step and everything after it
---restore-flags        # start from the flags the first step to run had last time (implied by --scratch)
---force                # kept for compatibility: same as --scratch
+vlbipy run -p rsm07 --list-steps                             # the steps in order, and which ones are done
+vlbipy run -p rsm07 --to-step a_priori                       # stop once a_priori is done
+vlbipy run -p rsm07                                          # go on from there to the end
+vlbipy run -p rsm07 --from-step bandpass --to-step apply     # do bandpass and the steps after it again, up to apply
+vlbipy run -p rsm07 --scratch                                # forget all progress, reset the data and run again
 ```
+
+`--from-step` invalidates that step and everything after it. `--to-step` stops
+once its step is done; the steps a stage runs as one piece end together (the
+instrumental calibration: the delays, the fringe fit and the bandpass), and a
+step the project does not need stops the run at the end of its stage. The
+per-source steps (self-calibration, imaging) come after every step of the list:
+`--to-step split` stops before imaging. `--restore-flags` starts from the flags
+the first step to run had last time (implied by `--scratch`); `--force` on the
+pipeline is the same as `--scratch`, and on a single step (`vlbipy calibrate
+fringefit --force`) it runs that step again.
 
 Flags only accumulate, so `--from-step` alone re-runs on the flags the previous run's later steps left. Every step
 keeps the flags it starts from as a CASA flag version (`<ms>.flagversions/flags.pipeline_<step>`, written only when

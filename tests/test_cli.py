@@ -416,3 +416,75 @@ def test_report_builds_the_dashboard_of_every_project_of_a_campaign(monkeypatch)
                           campaign_report=lambda: None)
     assert cli._cmd_report(obs, SimpleNamespace(open=False)) == 0
     assert built == ["e1a", "e1b"]
+
+
+def test_short_help_hides_the_rarely_needed_options_and_help_all_shows_them(capsys):
+    """`vlbipy COMMAND -h` shows what most runs need and names the rest; --help-all shows every option."""
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["pipeline", "-h"])
+    short = capsys.readouterr().out
+    for option in ("--project", "--target", "--from-step", "--to-step", "--scratch", "--list-steps"):
+        assert option in short
+    assert "--help-all" in short and "--phaseref-strategy" in short.split("more options", 1)[1]
+    assert "Phase-referencing strategy" not in short
+    with pytest.raises(SystemExit):
+        main(["pipeline", "--help-all"])
+    assert "Phase-referencing strategy" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["--help"])
+    top = capsys.readouterr().out
+    assert "Reduce the data" in top and "--phaseref-strategy" not in top
+
+
+def test_every_documented_step_command_parses():
+    assert parse(["calibrate", "instrumental", "second_pass", "-p", "RSM07"]).steps == ["instrumental",
+                                                                                      "second_pass"]
+    assert parse(["flag", "-p", "RSM07", "apriori", "outliers"]).steps == ["apriori", "outliers"]
+    assert parse(["pipeline", "-p", "RSM07", "--from-step", "bandpass", "--to-step", "apply"]).to_step == "apply"
+    assert parse(["selfcal", "-p", "RSM07"]).command == "selfcal"
+    assert parse(["run", "-p", "RSM07"]).command == "run"
+
+
+def test_a_step_runs_with_force_only_when_it_takes_it():
+    from vlbipy.cli import _run_step
+    calls = []
+
+    class Namespace:
+        def with_force(self, *, force=False):
+            calls.append(("with_force", force))
+
+        def without_force(self):
+            calls.append(("without_force",))
+
+        def smart_outliers(self, *, force=False):
+            calls.append(("smart_outliers", force))
+    for step in ("with_force", "without_force", "smart-outliers"):
+        _run_step(Namespace(), step, True)
+    assert calls == [("with_force", True), ("without_force",), ("smart_outliers", True)]
+
+
+def test_image_sources_do_not_replace_the_saved_roles(tmp_path):
+    """`vlbipy image -t NAME` names what to image; the roles stay those the previous run saved."""
+    import json
+
+    from vlbipy.cli import _build_obs
+    sources = {"fringe_finders": ["FF"], "phase_calibrators": ["PC"], "targets": ["SRC"], "check_sources": []}
+    (tmp_path / ".project.json").write_text(json.dumps({"projects": ["TS01"], "config": {"sources": sources}}))
+    args = parse(["image", "-p", "TS01", "--backend", "dummy", "-t", "PC", "--config", _dummy_config(tmp_path)])
+    obs = _build_obs(args)
+    assert args.target == ["PC"] and obs.config["sources"]["targets"] == ["SRC"]
+    assert obs.config["sources"]["phase_calibrators"] == ["PC"]
+
+
+def test_a_later_command_keeps_the_backend_and_network_of_the_previous_run(tmp_path):
+    """`vlbipy export -p CODE` after a `--backend dask-ms` run works on that run's data, not the default backend."""
+    import json
+
+    from vlbipy.cli import _build_obs
+    saved = {"global": {"backend": "dummy", "observatory": "VLBA"}, "sources": {"targets": ["SRC"]}}
+    (tmp_path / ".project.json").write_text(json.dumps({"projects": ["TS01"], "config": saved}))
+    config = _dummy_config(tmp_path)
+    obs = _build_obs(parse(["export", "-p", "TS01", "--config", config]))
+    assert (obs.config["global"]["backend"], obs.config["global"]["observatory"]) == ("dummy", "VLBA")
+    given = _build_obs(parse(["export", "-p", "TS01", "-n", "EVN", "--backend", "dummy", "--config", config]))
+    assert given.config["global"]["observatory"] == "EVN"
