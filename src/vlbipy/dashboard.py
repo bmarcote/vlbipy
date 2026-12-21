@@ -41,16 +41,6 @@ PAGES: list[tuple[str, str]] = [("index", "Overview"), ("diagnostics", "Diagnost
 SNR_CHIP_CLASSES: list[tuple[float, str]] = [(FRINGE_DETECTION_SNR, "snr-bad"), (6.0, "snr-low"), (10.0, "snr-mid"),
                                              (math.inf, "snr-good")]
 
-#: Why a (scan, antenna) chip carries no SNR: state -> (css class, tooltip text). ``snr`` is
-#: coloured by :func:`snr_class` instead and is deliberately absent from this map.
-SCAN_CHIP_STATES: dict[str, tuple[str, str]] = {
-    "absent": ("snr-absent", "not in this scan"),
-    "refant": ("snr-ref", "reference antenna (no SNR of its own)"),
-    "nodata": ("snr-nodata", "no data (fully flagged)"),
-    "nofringe": ("snr-nofringe", "no fringe solution"),
-    "unsurveyed": ("snr-none", "scan not surveyed"),
-}
-
 #: Cells of the scan overview grid coloured by fringe SNR: (upper bound, css class).
 SCAN_CELL_CLASSES: list[tuple[float, str]] = [(FRINGE_DETECTION_SNR, "sg-bad"), (10.0, "sg-mid"), (math.inf, "sg-good")]
 #: Cells of the scan overview grid without an SNR: state -> (css class, tooltip text). An antenna that is not in the

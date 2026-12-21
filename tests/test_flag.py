@@ -310,7 +310,6 @@ def test_row_amplitudes_average_the_unflagged_samples(ms):
 # Backend wiring
 # ----------------------------------------------------------------------------------------------------------------
 def test_native_summary_matches_the_taql_summary(ms, monkeypatch):
-    pytest.importorskip("daskms")
     from vlbipy.backends.casa import CasaFlagOps
     from vlbipy.backends.dask_ms import DaskMsBackend
     backend = DaskMsBackend(str(Path(ms).parent))
@@ -394,7 +393,6 @@ def test_record_apriori_keeps_flags_of_an_earlier_run_out(ms):
 
 
 def test_native_summary_matches_the_taql_summary_with_a_priori_flags(ms, monkeypatch):
-    pytest.importorskip("daskms")
     from vlbipy.backends.casa import CasaFlagOps
     from vlbipy.backends.dask_ms import DaskMsBackend
     _with_apriori_flags(ms)
@@ -411,7 +409,6 @@ def test_native_summary_matches_the_taql_summary_with_a_priori_flags(ms, monkeyp
 
 
 def test_flagdata_falls_back_to_casa_for_what_it_cannot_do_natively(ms, monkeypatch):
-    pytest.importorskip("daskms")
     from vlbipy.backends.dask_ms import NativeFlagTasks
     calls = []
 

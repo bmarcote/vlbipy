@@ -324,11 +324,6 @@ class DataOps(BackendComponent):
         """Return a scan/field listing of the imported data (optionally written to a file)."""
         raise self._unsupported("listobs")
 
-    def datasets(self, project_code: str) -> list:
-        """Return the visibilities as lazy datasets (dask-ms style backends only)."""
-        raise self._unsupported("datasets", "only dataset-oriented backends expose visibilities")
-
-
 class CalibrationOps(BackendComponent):
     """Solve for and apply calibration.
 

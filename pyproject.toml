@@ -22,7 +22,6 @@ dependencies = [
     "nbformat",
     # The terminal display of a run (vlbipy pipeline --tui, vlbipy monitor).
     "textual",
-    "tomli; python_version < '3.11'",
     "casatools",
     "casatasks"
 ]
@@ -30,15 +29,12 @@ dependencies = [
 [project.optional-dependencies]
 # CASA is part of the core install; the extra keeps `pip install "vlbipy[casa]"` valid.
 casa = ["casatools", "casatasks"]
-# dask-ms (0.2.32) writes zarr stores with the zarr 2 API (zarr.convenience, gone in zarr 3) and
-# pins zarr<3 / numcodecs<0.16 through its own [zarr] extra. Repeated here so that an upgrade of
-# the environment (pip/uv --upgrade) cannot pull zarr 3 in and break xds_to_zarr.
-daskms = ["dask-ms[xarray,zarr]", "zarr>=2.18,<3", "numcodecs>=0.13,<0.16", "difmapy", "numba"]
+# The dask-ms backend (named after a library it no longer uses): difmapy images, numba speeds the calibration up.
+daskms = ["difmapy", "numba"]
 aips = ["parseltongue"]
 difmap = ["difmapy"]
 notebook = ["ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
-all = ["casatools", "casatasks", "parseltongue", "dask-ms[xarray,zarr]", "zarr>=2.18,<3",
-       "numcodecs>=0.13,<0.16", "difmapy", "numba",
+all = ["casatools", "casatasks", "parseltongue", "difmapy", "numba",
        "ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
 dev = ["pytest", "ruff"]
 

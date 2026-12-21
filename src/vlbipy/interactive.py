@@ -157,7 +157,6 @@ def caltable_flagger(path: str, *, param: int = 0, title: str = ""):
     widgets, go = _widgets()
     data = read_caltable(path)
     values, flag = data["values"], data["flag"]
-    npar = values.shape[0]
     channel = values.shape[1] // 2
     times = mjd_seconds_to_datetime(data["time"])
     fig = go.FigureWidget()

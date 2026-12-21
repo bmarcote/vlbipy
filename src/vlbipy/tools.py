@@ -90,14 +90,6 @@ def natsort_key(text: str):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", str(text))]
 
 
-def chunkert(counter: int, max_length: int, increment: int):
-    """Yield ``(start, n)`` chunks covering ``[counter, max_length)`` in steps of ``increment``."""
-    while counter < max_length:
-        this_increment = min(increment, max_length - counter)
-        yield (counter, this_increment)
-        counter += this_increment
-
-
 def space_available_gb(path: Union[str, Path]) -> float:
     """Return the available disk space (in GB) on the filesystem containing ``path``."""
     results = os.statvfs(str(path))

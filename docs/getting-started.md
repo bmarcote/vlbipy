@@ -49,16 +49,8 @@ measurement sets under this backend: a request for `tclean` or `wsclean`
 (`[imaging] imager`, `--imager`, `obs.clean.tclean()`) is redirected to
 difmapy with a log message. difmapy is installed by the `daskms` extra.
 
-python-casacore (pulled in by dask-ms) is used for table I/O when it works on
-the machine; otherwise `casatools.table` is used automatically
-(python-casacore is broken on some macOS builds).
-
-The zarr store (`<code>.zarr`) is optional and is not written at import. It
-is a read-only snapshot of the data for lazy access (`obs.data`), and is
-enough on its own to rebuild the report and metadata after the measurement
-set has been deleted. Produce it with
-`vlbipy export -p CODE --format dask-ms`, or set `zarr_store = true` under
-`[import]` in the configuration.
+The backend reads and writes the measurement set and the calibration tables
+with vlbipy's own code; despite its name, it does not use the dask-ms library.
 
 See [Backends](backends/index.md#the-dask-ms-backend) for timings, the
 agreement with CASA and the configuration.

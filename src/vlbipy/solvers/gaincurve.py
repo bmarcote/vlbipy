@@ -62,7 +62,6 @@ logger = get_logger()
 VISCAL = "EPowerCurve"
 #: Polynomial coefficients per polarization in an EPowerCurve table (``EPowerCurve::nPar() / 2``).
 NCOEF = 8
-NPAR = 2 * NCOEF
 ZA_TYPES = ("POWER(ZA)", "VOLTAGE(ZA)")
 EL_TYPES = ("POWER(EL)", "VOLTAGE(EL)")
 _ITRF = {"MEASINFO": {"Ref": "ITRF", "type": "position"}, "QuantumUnits": np.array(["m", "m", "m"])}

@@ -244,7 +244,6 @@ def test_backend_option_takes_daskms_without_advertising_it(capsys):
 def test_daskms_backend_is_its_own_backend():
     """The dask-ms backend is registered apart from the CASA one and replaces its calibration engine."""
     pytest.importorskip("casatools")
-    pytest.importorskip("daskms")
     from vlbipy.backends.casa import CasaBackend, CasaCalibrationOps
     from vlbipy.backends.dask_ms import DaskMsBackend, DaskMsCalibrationOps
     assert DaskMsBackend.kind == "dask-ms" and CasaBackend.kind == "casa"

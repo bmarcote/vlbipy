@@ -310,11 +310,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser(
         "export", parents=[common], formatter_class=RichHelpFormatter,
-        help="Export the imported data to another format (dask-ms zarr store, UVFITS)"
+        help="Export the calibrated data of every source as UVFITS"
     )
-    p_exp.add_argument("--format", choices=["daskms", "dask-ms", "uvfits"], default="daskms",
-                       help="Output format; default daskms (lazy zarr store, distributed-ready)")
-    p_exp.add_argument("--output", help="Output path; default <work_dir>/<code>.zarr")
+    p_exp.add_argument("--format", choices=["uvfits"], default="uvfits", help="Output format (UVFITS)")
 
     p_rep = sub.add_parser(
         "report", parents=[common], formatter_class=RichHelpFormatter,
@@ -725,30 +723,10 @@ def _cmd_summary(obs: VLBIObs, args: argparse.Namespace) -> int:
 
 
 def _cmd_export(obs: VLBIObs, args: argparse.Namespace) -> int:
-    """Export the imported data: dask-ms zarr store (default) or per-source UVFITS."""
-    from pathlib import Path
-
+    """Export the calibrated data of every source as UVFITS."""
     obs.import_data(force=False)  # ensure the data is imported first
-    if args.format == "uvfits":
-        for observation in obs.observations:
-            print(observation.export.uvfits())
-        return 0
-
-    # dask-ms zarr store: converted from the measurement set unless it already exists.
-    from .backends.dask_ms import ms_to_daskms
     for observation in obs.observations:
-        backend = observation._backend
-        if not hasattr(backend, "ms_path"):
-            logger.error("the {} backend has no measurement set to convert; "
-                         "use --backend casa or dask-ms", backend.kind)
-            return 1
-        store = Path(args.output) if args.output else Path(observation.work_dir) / \
-            f"{observation.project_code}.zarr"
-        if store.is_dir():
-            logger.info("dask-ms store {} already exists", store)
-        else:
-            ms_to_daskms(backend.ms_path(observation.project_code), store)
-        print(store)
+        print(observation.export.uvfits())
     return 0
 
 

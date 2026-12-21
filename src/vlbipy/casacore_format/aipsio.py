@@ -110,17 +110,8 @@ class AipsReader:
         self.pos += size
         return value
 
-    def u8(self) -> int:
-        return self._unpack("B", 1)
-
     def bool(self) -> bool:
         return bool(self._unpack("B", 1) & 1)
-
-    def i16(self) -> int:
-        return self._unpack("h", 2)
-
-    def u16(self) -> int:
-        return self._unpack("H", 2)
 
     def i32(self) -> int:
         return self._unpack("i", 4)
@@ -133,12 +124,6 @@ class AipsReader:
 
     def u64(self) -> int:
         return self._unpack("Q", 8)
-
-    def f32(self) -> float:
-        return self._unpack("f", 4)
-
-    def f64(self) -> float:
-        return self._unpack("d", 8)
 
     def string(self) -> str:
         n = self.u32()
@@ -189,12 +174,6 @@ class AipsReader:
             raise AipsIOError(f"expected AipsIO object {expected!r}, found {kind!r} at offset {begin}")
         self._ends.append(begin + length)
         return kind, version
-
-    def peek_type(self) -> str:
-        """The type of the next object, without entering it."""
-        pos = self.pos + (4 if not self._ends else 0)
-        n = struct.unpack_from(self._prefix + "I", self.data, pos + 4)[0]
-        return bytes(self.data[pos + 8:pos + 8 + n]).decode()
 
     def end(self) -> None:
         """Leave the current object (anything not read is skipped)."""
@@ -315,17 +294,8 @@ class AipsWriter:
     def _pack(self, fmt: str, value) -> None:
         self.buffer += struct.pack(self._prefix + fmt, value)
 
-    def u8(self, value: int) -> None:
-        self._pack("B", value)
-
     def bool(self, value: bool) -> None:
         self._pack("B", 1 if value else 0)
-
-    def i16(self, value: int) -> None:
-        self._pack("h", value)
-
-    def u16(self, value: int) -> None:
-        self._pack("H", value)
 
     def i32(self, value: int) -> None:
         self._pack("i", value)
@@ -338,12 +308,6 @@ class AipsWriter:
 
     def u64(self, value: int) -> None:
         self._pack("Q", value)
-
-    def f32(self, value: float) -> None:
-        self._pack("f", value)
-
-    def f64(self, value: float) -> None:
-        self._pack("d", value)
 
     def string(self, value: str) -> None:
         data = str(value).encode("utf-8")

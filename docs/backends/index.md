@@ -73,7 +73,8 @@ anew.
 Imaging and self-calibration always run in difmapy on the per-source split
 measurement sets under this backend: a request for `tclean` or `wsclean`
 (`[imaging] imager`, `--imager`, `obs.clean.tclean()`) is redirected to
-difmapy with a log message. difmapy is installed by the `daskms` extra.
+difmapy with a log message. difmapy is installed by the `daskms` extra, with
+numba for the calibration loops.
 
 ```toml
 [global]
@@ -209,16 +210,12 @@ The engine lives in `vlbipy.solvers`:
 | `VLBIPY_SYSTEMD_SCOPE=0` (environment) | On Linux with systemd, does not start the command line in a memory-limited `systemd-run --user --scope`. |
 | `VLBIPY_THREADS=N` (environment) | Threads a job uses for its array work. Default: its share of the cores (the cores divided by the jobs running at once). |
 | `VLBIPY_NUMBA=0` (environment) | Uses numpy for the calibration loops even when numba is installed. |
-| `VLBIPY_TABLE_ENGINE=casacore` or `VLBIPY_TABLE_ENGINE=casatools` (environment) | Forces the table I/O library. The dask-ms backend reads and writes tables natively (`native`). For a table the native code cannot handle (a column in an unusual storage manager, as in some measurement sets CASA wrote), and outside this backend, python-casacore (pulled in by dask-ms) is used when it works on the machine, otherwise `casatools.table` is used automatically (python-casacore is broken on some macOS builds). |
+| `VLBIPY_TABLE_ENGINE=casacore` or `VLBIPY_TABLE_ENGINE=casatools` (environment) | Forces the table I/O library. The dask-ms backend reads and writes tables natively (`native`). For a table the native code cannot handle (a column in an unusual storage manager, as in some measurement sets CASA wrote), and outside this backend, python-casacore is used when it is installed and works on the machine, otherwise `casatools.table` is used automatically (python-casacore is broken on some macOS builds). |
 | `[import] mms` | `true` (default) imports to a Multi-MS, which lets `applycal` run in parallel over its sub-MSs. |
-| `[import] zarr_store` | `true` also writes the zarr store `<code>.zarr` (default `false`). |
 
-The zarr store is optional and is no longer written at import. It is a
-read-only snapshot for lazy access (`obs.data`), and is enough on its own to
-rebuild the report and metadata after the measurement set has been deleted.
-Besides `[import] zarr_store = true`, it is produced by
-`vlbipy export -p CODE --format dask-ms`. The measurement set is always kept;
-the former `[import] keep_ms` key no longer exists.
+The measurement set is the only copy of the data: the former `[import] keep_ms`
+and `[import] zarr_store` keys no longer exist. Despite its name, the backend
+does not use the dask-ms library.
 
 ### Performance
 

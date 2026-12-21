@@ -54,7 +54,6 @@ reset_existing = true        # clearcal + unflag an existing MS so a previous at
                              # does not carry over (flags otherwise only accumulate)
 unflag_existing = true       # part of the reset: clear all flags (re-applied by flag.apriori)
 backup_flags = true          # save a restorable flag version before unflagging
-zarr_store = false           # dask-ms backend: also write <code>.zarr (lazy access; report without the MS)
 
 [flagging]
 tsys_excess_factor = 4.0      # flag an antenna on the targets while its measured Tsys exceeds this many times

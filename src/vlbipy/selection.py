@@ -156,37 +156,6 @@ def detected_scan_count(survey: ScanSNRSurvey, antenna: str, min_snr: float = DE
                       if survey.snr[pol][row][column] == survey.snr[pol][row][column]))
 
 
-def detected_antennas_per_scan(survey: ScanSNRSurvey, antennas: list[str],
-                               min_snr: float = DEFAULT_MIN_SNR) -> dict[int, set[str]]:
-    """Return ``{scan_number: {antennas detected above min_snr}}`` restricted to ``antennas``.
-
-    An antenna counts as detected in a scan when it clears ``min_snr`` in *every*
-    polarization that has a solution there — a one-handed detection is not a
-    usable basis for an instrumental-delay solution.
-    """
-    wanted = set(antennas)
-    detected: dict[int, set[str]] = {}
-    for index, scan in enumerate(survey.scan_numbers):
-        found = set()
-        reference = set(survey.refant_names)
-        for column, name in enumerate(survey.antennas):
-            if name not in wanted:
-                continue
-            if name in reference:
-                # Every solution in the scan is referenced to it, so if the scan
-                # produced anything at all the reference antenna was detected.
-                if any(survey.snr[pol][index][c] == survey.snr[pol][index][c]
-                       for pol in survey.polarizations for c in range(len(survey.antennas))):
-                    found.add(name)
-                continue
-            values = [survey.snr[pol][index][column] for pol in survey.polarizations]
-            usable = [v for v in values if v == v]  # drop nan
-            if usable and min(usable) >= min_snr:
-                found.add(name)
-        detected[scan] = found
-    return detected
-
-
 def detected_hands_per_scan(survey: ScanSNRSurvey, antennas: list[str],
                             min_snr: float = DEFAULT_MIN_SNR) -> dict[int, set[tuple[str, str]]]:
     """Return ``{scan_number: {(antenna, polarization) detected above min_snr}}`` restricted to ``antennas``.

@@ -206,10 +206,6 @@ def coverage(ms, field: str, antennas: list[str], *, engine: Optional[str] = Non
     return out
 
 
-#: Mean over standard deviation of the amplitude of complex Gaussian noise (Rayleigh): sqrt(pi / (4 - pi)).
-RAYLEIGH_RATIO = float(np.sqrt(np.pi / (4.0 - np.pi)))
-
-
 #: Where the delay spectrum of correlator noise can peak, over its mean (``1 + 2 sum |rho_k|``: correlated neighbouring
 #: channels, rho1 ~ 0.5, give ~2; taken generously, since the raw data's correlation is not measured here).
 NOISE_SPECTRUM_SHAPE = 2.5

@@ -46,24 +46,6 @@ MODEL_CHUNK = 1 << 20
 SCAN_JITTER_MAX = 0.2
 
 
-def _running_complex_median(values: np.ndarray, half: int) -> tuple[np.ndarray, np.ndarray]:
-    """Running median of the real and imaginary parts (nan-aware), window ``2 * half + 1`` without the point itself.
-
-    Returns the medians and how many points each one used.
-    """
-    n = values.size
-    out = np.full(n, np.nan + 0j)
-    used = np.zeros(n, dtype=np.int64)
-    for i in range(n):
-        lo, hi = max(0, i - half), min(n, i + half + 1)
-        window = np.r_[values[lo:i], values[i + 1:hi]]          # leave the point itself out
-        window = window[np.isfinite(window)]
-        if window.size >= 2:
-            out[i] = np.median(window.real) + 1j * np.median(window.imag)
-            used[i] = window.size
-    return out, used
-
-
 def _nanmedian_rows(values: np.ndarray) -> np.ndarray:
     """``np.nanmedian(values, axis=1)`` for a 2-D array with few columns, without numpy's masked-array path
     (several full copies of the input): NaNs sort last, so the median is read at the middle of each row's

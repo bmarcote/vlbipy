@@ -84,8 +84,6 @@ def polarization_color(label: str, index: int = 0) -> str:
     """
     return POLARIZATION_COLORS.get(str(label).upper(),
                                    POL_FALLBACK_COLORS[index % len(POL_FALLBACK_COLORS)])
-#: Linestyle per polarization (used where color encodes the subband).
-POL_LINESTYLES = ("-", "--", ":", "-.")
 #: Polarization display names (circular basis, the VLBI standard).
 POL_LABELS = ("R", "L", "P3", "P4")
 
@@ -936,7 +934,6 @@ def plot_baseline_corner(spectra: dict, plot_dir: Union[str, Path], project_code
         return plot_dir / f"{project_code}.corner.{quantity}.png"
 
     n = len(antennas)
-    index = {name: i for i, name in enumerate(antennas)}
     freqs = np.asarray(spectra.get("frequencies_ghz") or [], dtype=float)
     times = np.asarray(spectra.get("times") or [], dtype=float)
     hours = (times - times.min()) / 3600.0 if times.size else np.array([0.0])
@@ -1856,15 +1853,6 @@ class CalTablePlotter:
         for j in range(len(present), nrows * ncols):
             axes[j // ncols][j % ncols].set_visible(False)
         return fig, axis_of
-
-    def _legend_handles(self, n_spw: int, n_pol: int) -> list[Line2D]:
-        """Figure-level legend for subband-colored plots (polarization = linestyle)."""
-        handles = [Line2D([], [], color=SUBBAND_COLORS[s % len(SUBBAND_COLORS)], lw=2,
-                          label=f"subband {s}") for s in range(min(n_spw, len(SUBBAND_COLORS)))]
-        if n_pol > 1:
-            handles += [Line2D([], [], color="0.3", lw=1.5, ls=POL_LINESTYLES[p % len(POL_LINESTYLES)],
-                               label=POL_LABELS[p % len(POL_LABELS)]) for p in range(n_pol)]
-        return handles
 
     def _pol_legend_handles(self, n_pol: int) -> list[Line2D]:
         """Figure-level legend for polarization-colored plots (gain curve, fringe)."""

@@ -660,11 +660,6 @@ class Observation:
         return self._metadata.scans if self._metadata else []
 
     @property
-    def data(self) -> list:
-        """The imported visibilities as lazy dask-ms datasets (dask-ms backend only)."""
-        return self._backend.data.datasets(self.project_code)
-
-    @property
     def state(self) -> StepState:
         """The step-state tracker."""
         return self._state

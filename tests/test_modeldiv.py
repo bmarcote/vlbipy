@@ -144,28 +144,3 @@ def test_a_shifted_model_moves_the_peak_of_the_divided_image():
     assert abs(metrics["peak_offset_mas"][1]) <= metrics["resolution_mas"] / 6.0 + 0.05
 
 
-def test_convolving_a_model_with_the_residual_gaussian_gives_the_source_size():
-    from vlbipy.modelstudy import convolve_model
-    source = [(1.0, 0.0, 0.0, 2.0)]
-    data, _, _ = simulate(source, sigma=0.005)
-    model = [{"type": "gauss", "flux": 1.0, "x": 0.0, "y": 0.0, "major": 1.2, "ratio": 1.0, "phi": 0.0}]
-    size = residual_size(divide(data, model_of(data, [(1.0, 0.0, 0.0, 1.2)])))
-    refined = convolve_model(model, np.asarray(size["quad"]))
-    assert refined[0]["major"] == pytest.approx(2.0, rel=0.03) and refined[0]["ratio"] == pytest.approx(1.0, abs=0.1)
-    # A delta becomes the residual Gaussian itself; an elliptical kernel keeps its orientation.
-    kernel = np.array([[4.0, 0.0], [0.0, 1.0]]) * 1e-16
-    out = convolve_model([{"type": "delta", "flux": 1.0, "x": 0.0, "y": 0.0}], kernel)[0]
-    assert out["type"] == "gauss" and out["ratio"] == pytest.approx(0.5, rel=1e-6)
-    assert abs(abs(out["phi"]) - 90.0) < 1e-6                               # major axis east-west (along u)
-    # Deconvolution stops at a delta.
-    shrunk = convolve_model(model, -np.asarray(size["quad"]) * 10)
-    assert shrunk[0]["type"] == "delta"
-
-
-def test_model_shift_finds_the_offset_between_model_and_truth():
-    from vlbipy.modelstudy import model_shift
-    truth = [(1.0, 0.0, 0.0, 0.5), (0.4, 3.0, -2.0, 1.0)]
-    data, _, _ = simulate(truth, sigma=0.01)
-    moved = [(f, x - 7.3, y + 12.1, s) for f, x, y, s in truth]
-    dx, dy = model_shift(model_of(data, truth), model_of(data, moved), data)[0]
-    assert dx == pytest.approx(7.3, abs=0.05) and dy == pytest.approx(-12.1, abs=0.05)

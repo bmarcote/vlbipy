@@ -614,11 +614,6 @@ def write_notebook(obs, path: Optional[str] = None, embed: bool = True) -> Path:
     return target
 
 
-def write_campaign_notebooks(campaign, embed: bool = True) -> list[Path]:
-    """One notebook per observation of a :class:`~vlbipy.vlbiobs.VLBIObs` (``embed``: see :func:`write_notebook`)."""
-    return [write_notebook(o, embed=embed) for o in campaign.observations if o._backend.requires_data_files]
-
-
 def notebook_summary(path) -> dict:
     """Small JSON summary of a written notebook (for tests and the dashboard): cells, steps, plots, embedded."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))

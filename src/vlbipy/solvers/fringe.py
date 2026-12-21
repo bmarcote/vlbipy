@@ -28,8 +28,6 @@ REFANT_SNR_SENTINEL = 999.0
 #: Threads scipy.fft may use per transform (-1 = all cores); worker processes run with 1.
 FFT_WORKERS = int(os.environ.get("VLBIPY_FFT_WORKERS", "-1"))
 TWO_PI = 2.0 * np.pi
-# Parameter order inside FPARAM blocks: phi0 [rad], tau [ns], rate [s/s], disp [CASA units].
-PARAM_NAMES = ("phase", "delay_ns", "rate", "disp")
 
 
 # ----------------------------------------------------------------------------------------------------------------

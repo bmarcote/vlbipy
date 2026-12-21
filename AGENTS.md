@@ -3,8 +3,7 @@
 ## Build & test
 
 - Editable install in `/home/marcote/.venv` (`uv pip install -e .`); `difmapy` is the sibling checkout.
-- `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests -q` (zarr's auto-loaded pytest plugin breaks start-up
-  with an older numpy). The AI mode has its own synthetic-data tests in `tests/test_ai.py`. On the macOS machine use
+- `python -m pytest tests -q`. The AI mode has its own synthetic-data tests in `tests/test_ai.py`. On the macOS machine use
   `~/.venvs/venv313/bin/python` (the repo's `venv/` has a casacore built against a missing Homebrew library).
 - Tests never reach the network: `tests/conftest.py` makes `tools.download_file`/`fetch_url_text` fail for http(s).
 - `vlbipy -p EB104G ...` uses `./EB104G` as its work dir. Raw files (FITS-IDI, `.antab`, `.uvflg`) are looked
@@ -175,8 +174,8 @@ wrong, copy the reviewed rows to `data/ai/CODE.features.jsonl` and run `vlbipy a
 
 ## Judging calibrator models by model division (2026-12-18)
 
-`modeldiv.py` (metrics), `modelstudy.py` (candidates, cross-validation, synthetic truth); `python -m vlbipy.modelstudy
-SPLIT.ms --out DIR`. Tested on ES116A (1013+2449, 4C39.25), ES123A (3C286, 3C454.3, J1832-2039): real splits plus 25
+`modeldiv.py` (metrics). The study itself (`modelstudy.py`: candidates, cross-validation, synthetic truth;
+`python -m vlbipy.modelstudy SPLIT.ms --out DIR`) was removed on 2026-12-21 once answered: it is in git at cc22b11. Tested on ES116A (1013+2449, 4C39.25), ES123A (3C286, 3C454.3, J1832-2039): real splits plus 25
 synthetic cases per seed (each split's coverage, weights and noise with a known structure: its own CLEAN or Gaussian
 model, gains, random or static non-closing errors), where the damage a model does is known (`induced_errors`: the
 amplitude, flux-scale and phase errors a self-cal against it hands on).
@@ -519,7 +518,8 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
 - `DaskMsBackend.__init__` imports no CASA: `tasks` is `NativeFlagTasks(SerialTasks(LazyModule("casatasks")))`, `tools` is
   `compat.NativeTools`, and it calls `set_default_engine("native")` (workers inherit it). This wiring existed (408f6e8,
   348749f) and was lost in 922b145 ("dummy to drop"). `tests/test_daskms.py::test_the_backend_works_with_no_casa_installed`
-  runs the backend with casatools / casatasks / casacore blocked: keep it passing.
+  runs the backend with casatools / casatasks / casacore blocked and checks dask-ms is never imported: keep it passing. The dask-ms library is
+  not used at all (the zarr store and `obs.data` were removed on 2026-12-21); the name of the backend stays.
 - New code reads tables with `msio.open_table` (row-major) or `msio.table_tool()` (casatools-like), never
   `import casatools` / `casacore.tables`. Metadata: hook `_ms_summary`; rows of the solve window: hook `_usable_rows`.
 - Small tables (calibration tables) are edited natively by rewriting them (`writer.edit_table`; `compat.table`

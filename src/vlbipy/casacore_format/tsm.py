@@ -166,11 +166,6 @@ class TiledManager:
             row += count
         return pieces
 
-    def cell_shape(self, row: int) -> tuple:
-        """The cell shape of ``row`` in row-major (C) order, e.g. ``(nchan, ncorr)``."""
-        cube_index, _, _, _ = self.locate(row, 1)[0]
-        return tuple(self.cubes[cube_index].shape[:-1][::-1])
-
     # -- data access --
     def _map(self, file_seqnr: int) -> np.ndarray:
         """The whole ``_TSM<k>`` file as a uint8 memory map (read-only unless opened writable)."""

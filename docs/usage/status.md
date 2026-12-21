@@ -63,11 +63,11 @@ antennas, 4 × 64 channels) on the CASA backend unless noted.
 
 | | CASA | dask-ms | AIPS | dummy |
 |---|---|---|---|---|
-| Import & metadata | yes | via CASA; lazy data access: yes (MS or zarr store) | stub | synthetic |
-| Calibration | yes | fringe fit, bandpass, gain, applycal: yes (numpy, parallel); the rest via CASA | stub | synthetic |
-| Flagging | yes | via CASA | stub | synthetic |
+| Import & metadata | yes | yes (native) | stub | synthetic |
+| Calibration | yes | yes (native, parallel; a few options via CASA) | stub | synthetic |
+| Flagging | yes | yes (native) | stub | synthetic |
 | Imaging | — | yes (difmapy, always) | stub | synthetic |
-| Export | yes | via CASA | stub | synthetic |
+| Export | yes | yes (native split, UVFITS) | stub | synthetic |
 
 `dask-ms` is the CASA backend with the calibration engine replaced; see
 [Backends](../backends/index.md#the-dask-ms-backend).

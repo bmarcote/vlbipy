@@ -55,9 +55,6 @@ LONG_SCAN_SEC = 300.0
 SHORT_SOLINT = "2min"
 #: CLEAN stops (and undoes its last batch) when the residual rms grows by more than this fraction.
 DIVERGENCE_TOLERANCE = 0.02
-#: ... and does not stop on the residual-peak criterion while a batch still lowers the residual rms by more
-#: than this fraction: the rms is then still made of the sidelobes of flux that has not been cleaned.
-RMS_CONVERGENCE = 0.01
 #: Pixels per resolution element in the wide dirty map searched for a target. difmap grids only |u|, |v| below
 #: 1/(4 cell) x (1 - 8/npix) (difmap-core ``uv_limits``), so a cell of resolution/3 dropped every baseline longer
 #: than ~0.7 of the longest, and all of the data when they lie on one baseline (RSM06B: EF-WB only -> "no data

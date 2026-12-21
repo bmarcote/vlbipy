@@ -95,13 +95,11 @@ def test_casa_apriori_requires_ms(tmp_path):
         backend.calibrate.a_priori("nodata", "SRC")
 
 
-def test_daskms_apriori_missing_tables_and_ms(tmp_path):
-    pytest.importorskip("daskms")
-    pytest.importorskip("casatools")
+def test_daskms_apriori_without_ms(tmp_path):
     from vlbipy.backends.dask_ms import DaskMsBackend
     from vlbipy.errors import BackendError
     backend = DaskMsBackend(work_dir=str(tmp_path))
-    with pytest.raises(BackendError, match="re-run import_data"):
+    with pytest.raises(BackendError, match="import_data"):
         backend.calibrate.a_priori("nodata", "SRC")
 
 

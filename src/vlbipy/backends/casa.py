@@ -94,9 +94,6 @@ def _no_data(exc: Exception) -> bool:
 #: Parallel-hand polarization pairs, by correlation basis.
 _PARALLEL_HANDS = {Stokes.RR: "RR", Stokes.LL: "LL", Stokes.XX: "XX", Stokes.YY: "YY"}
 
-#: Re-exported for backwards compatibility; the ordering now lives in vlbipy.selection.
-from ..selection import REFANT_PRIORITY  # noqa: E402,F401
-
 #: TaQL condition selecting the rows any flagging statistic is measured over. Autocorrelations
 #: are never imaged, so flagging them says nothing about data quality.
 _OBSERVABLE_ROWS = "ANTENNA1 != ANTENNA2"
@@ -5566,7 +5563,7 @@ class CasaCalibrationOps(CalibrationOps):
         back per solution interval instead.
 
         The order is: antennas the caller asked for, then the built-in
-        :data:`REFANT_PRIORITY` list, then everything else by scan coverage.
+        :data:`vlbipy.selection.REFANT_PRIORITY` list, then everything else by scan coverage.
         Dish size is deliberately not the primary key — DISH_DIAMETER is often 0
         in FITS-IDI-derived measurement sets.
 

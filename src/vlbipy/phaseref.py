@@ -104,9 +104,6 @@ from .models import CalTable
 
 logger = get_logger()
 
-#: Keys of ``[phase_referencing]`` that are settings, not target names of the target -> calibrator map.
-SETTING_KEYS = ("inverse", "strategy", "brightness_ratio", "order", "max_extrapolation", "max_gap", "rates",
-                "differential_window", "max_separation")
 STRATEGIES = ("auto", "sequential", "interpolate", "time")
 RATE_MODES = ("connect", "extrapolate")
 #: Settings that only change how the solutions reach the receivers, not how the references are solved: a plan
@@ -187,11 +184,6 @@ class PhaseRefSettings:
                 "order": list(self.order), "max_extrapolation": self.max_extrapolation, "max_gap": self.max_gap,
                 "rates": self.rates, "differential_window": self.differential_window,
                 "max_separation": self.max_separation}
-
-
-def target_map(section: Optional[dict]) -> dict:
-    """The target -> calibrator(s) entries of a ``[phase_referencing]`` section (the settings left out)."""
-    return {key: value for key, value in (section or {}).items() if key not in SETTING_KEYS}
 
 
 @dataclass

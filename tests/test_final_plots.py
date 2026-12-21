@@ -66,7 +66,6 @@ def test_scan_diagnostics_returns_autocorr_and_spectrum_paths():
     assert any(f".raw_scan{first}.autocorr.png" in p for p in paths)
     assert any(f".raw_scan{first}.spectrum" in p for p in paths)
     assert all("/plots/raw/" in p for p in paths)
-    assert obs.plot.raw_stokes() == paths                  # backwards-compatible alias
 
 
 # -- reference antenna per scan --

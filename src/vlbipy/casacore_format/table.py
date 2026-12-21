@@ -15,7 +15,6 @@ casacore and this module write the same table at the same time.
 from __future__ import annotations
 
 import copy
-import sys
 from bisect import bisect_left
 from pathlib import Path
 from typing import Optional
@@ -549,15 +548,3 @@ def is_table(path) -> bool:
     return (Path(path) / "table.dat").is_file()
 
 
-def can_open(path) -> bool:
-    """True when this module can read the table at ``path`` (every data manager in it is supported)."""
-    try:
-        Table(path)
-    except (UnsupportedTable, OSError, ValueError):
-        return False
-    return True
-
-
-def table_endian_default() -> bool:
-    """Byte order for new tables: the machine's (casacore's default, ``table.endianformat=local``)."""
-    return sys.byteorder == "big"

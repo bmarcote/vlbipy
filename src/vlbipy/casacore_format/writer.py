@@ -16,7 +16,7 @@ from typing import Optional
 
 import numpy as np
 
-from .aipsio import SCALAR_DTYPES, TP_BOOL, TP_STRING, TableRef, dtype_code_of
+from .aipsio import SCALAR_DTYPES, TP_BOOL, TP_STRING, TableRef
 from .ssm import is_direct, write_standard_manager
 from .tabledat import (OPTION_DIRECT, OPTION_FIXED_SHAPE, ColumnDesc, DataManagerEntry, LockInfo, TableDat,
                        write_lock_info, write_table_dat)
@@ -229,12 +229,6 @@ def copy_table(source, dest, *, keywords: Optional[dict] = None) -> Path:
     readme = "\n".join(lines[3:]) if len(lines) > 3 else ""
     own.update(keywords or {})
     return create_table(dest, columns, nrow, values, keywords=own, info=(table_type, sub_type), readme=readme)
-
-
-def numpy_value_type(array) -> int:
-    """The casacore data type of a numpy array's elements (strings -> String)."""
-    array = np.asarray(array)
-    return TP_STRING if array.dtype.kind in "USO" else dtype_code_of(array.dtype)
 
 
 __all__ = ["create_table", "copy_table", "scalar_column", "array_column", "write_table_info", "TP_BOOL"]

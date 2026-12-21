@@ -74,7 +74,8 @@ class _Selection:
         return _reverse(_promote(self._table.getrows(columnname, self._rows)))
 
     def rows_first(self, columnname: str) -> np.ndarray:
-        """The column as stored, ``(nrow, nchan, ncorr)`` and in its own type: no copy into casatools' order."""
+        """The column as stored, ``(nrow, nchan, ncorr)`` and in its own type: no copy into casatools' order.
+        Not in casatools: difmapy's MS reader uses it when it is there (``difmapy.io.tables.rows_first``)."""
         return self._table.getrows(columnname, self._rows)
 
     def close(self) -> bool:
@@ -119,18 +120,12 @@ class table:  # noqa: N801 - mirrors casatools.table
     def done(self) -> bool:
         return self.close()
 
-    def isopened(self) -> bool:
-        return self._table is not None or self._casa is not None
-
     def flush(self) -> bool:
         if self._table is not None:
             self._table.flush()
         elif self._casa is not None:
             self._casa.flush()
         return True
-
-    def unlock(self) -> bool:
-        return self.flush()
 
     def lock(self, write: bool = True, nattempts: int = 0) -> bool:
         return True
@@ -169,9 +164,6 @@ class table:  # noqa: N801 - mirrors casatools.table
         if self._casa is not None:
             return self._casa.getkeywords()
         return {key: _keyword(value) for key, value in self._table.getkeywords().items()}
-
-    def keywordnames(self) -> list:
-        return list(self.getkeywords())
 
     def getkeyword(self, keyword):
         return self.getkeywords()[keyword]
@@ -316,7 +308,8 @@ class table:  # noqa: N801 - mirrors casatools.table
 
     def new_like(self, dest: str, nrow: int, values: dict, cells: dict, drop=()) -> bool:
         """Write at ``dest`` a measurement set like the open one with ``nrow`` new rows
-        (:func:`~vlbipy.casacore_format.writer.create_ms_like`; values rows first; not in casatools)."""
+        (:func:`~vlbipy.casacore_format.writer.create_ms_like`; values rows first; not in casatools: difmapy's
+        ``save_averaged_ms`` uses it when it is there)."""
         from .writer import create_ms_like
         self.flush()
         create_ms_like(self._path, dest, nrow, values, cells, drop=drop)
@@ -481,7 +474,8 @@ class NativeTools:
     ``image``, ...) is casatools', imported the first time one is asked for."""
 
     table = table
-    #: Tables may be read from several threads at once (each with its own ``table()``); casatools' may not.
+    #: Tables may be read from several threads at once (each with its own ``table()``); casatools' may not. difmapy,
+    #: which reads through these tools when casatools is missing, checks it.
     parallel_reads = True
 
     def __init__(self, casatools=None) -> None:

@@ -19,12 +19,7 @@ freely on the same working directory. A request the fast engine does not cover
 (a cal library, ``bandtype='BPOLY'``, ...) falls back to the CASA task with a
 warning.
 
-The visibilities are also exposed as lazy dask-ms datasets (``get_data``), from
-the measurement set or, when one was written, from a *dask-ms zarr store*
-(``<code>.zarr``: main table partitioned by FIELD_ID/DATA_DESC_ID plus all
-subtables). The store is optional (``[import].zarr_store`` or ``vlbipy export``)
-and read-only as far as the pipeline is concerned; it is enough on its own to
-rebuild the metadata after the measurement set has been deleted.
+The name is historical: the dask-ms library is not used. The measurement set is the only copy of the data.
 
 Every table (measurement set, calibration tables) is read and written by :mod:`vlbipy.casacore_format`, with no
 casacore library in the process: creating the backend makes ``native`` the default table engine
@@ -33,7 +28,6 @@ casacore library in the process: creating the backend makes ``native`` the defau
 at that moment, with a line in the log, and only then does a CASA log file appear.
 
 """
-import importlib.util
 import re
 import shutil
 import threading
@@ -46,7 +40,7 @@ import numpy as np
 from ..casacore_format.compat import LazyModule, NativeTools
 from ..errors import BackendError
 from ..logging_utils import get_logger, warnings
-from ..models import Antenna, FreqSetup, ObsMetadata, Scan, Stokes
+from ..models import CalTable, ObsMetadata
 from ..solvers.msio import set_default_engine, table_engine
 from ..tools import space_available_gb
 from .base import Backend
@@ -64,185 +58,8 @@ _CASA_LOCK = CASA_LOCK
 #: job lists and subtables held together in the main process got it killed by the kernel (out of memory).
 _NATIVE_IMPORT_LOCK = threading.Lock()
 
-#: Main-table columns that can never be stored (variable shape / index-only).
-_SKIP_MAIN_COLUMNS = {"FLAG_CATEGORY"}
-
-#: Default number of main-table rows per dask/zarr chunk (~100 MB of DATA for 64ch x 4pol).
+#: Main-table rows read at once by the per-scan reads (~100 MB of DATA for 64ch x 4pol).
 _DEFAULT_CHUNK_ROWS = 50_000
-
-#: Standard dask-ms dimension names for well-known main-table columns. All other
-#: columns get per-column dimension names ("<column>-1", ...) exactly like dask-ms
-#: does, so columns with equal rank but different shapes never conflict.
-_DIMS_BY_COLUMN = {
-    "UVW": ("row", "uvw"),
-    "WEIGHT": ("row", "corr"), "SIGMA": ("row", "corr"),
-    "DATA": ("row", "chan", "corr"), "FLAG": ("row", "chan", "corr"),
-    "MODEL_DATA": ("row", "chan", "corr"), "CORRECTED_DATA": ("row", "chan", "corr"),
-    "WEIGHT_SPECTRUM": ("row", "chan", "corr"), "SIGMA_SPECTRUM": ("row", "chan", "corr"),
-}
-
-#: casacore column valueType -> numpy dtype (casatools getcol upcasts, so we cast back).
-_VALUETYPE_DTYPES = {"complex": np.complex64, "dcomplex": np.complex128, "float": np.float32,
-                     "double": np.float64, "int": np.int32, "uint": np.uint32,
-                     "short": np.int16, "boolean": np.bool_}
-
-
-def _column_dims(name: str, ndim: int) -> tuple[str, ...]:
-    """Return the dimension names for a column: standard names for known columns,
-    per-column names otherwise (avoids same-rank shape conflicts within a Dataset)."""
-    dims = _DIMS_BY_COLUMN.get(name)
-    if dims is not None and len(dims) == ndim:
-        return dims
-    return ("row",) + tuple(f"{name}-{i}" for i in range(1, ndim))
-
-
-def _zero_pad_cells(cells: list, dtype) -> np.ndarray:
-    """Stack variably-shaped row cells into one array, zero-padding to the max shape.
-
-    ``cells`` may contain None for undefined rows (stored as all-zero rows).
-    Used for columns like GAIN_CURVE.GAIN whose per-row shape follows NUM_POLY.
-    """
-    shapes = [cell.shape for cell in cells if cell is not None]
-    if not shapes:
-        raise ValueError("no readable cells to pad")
-    ndim = max(len(s) for s in shapes)
-    max_shape = tuple(max(s[i] if i < len(s) else 1 for s in shapes) for i in range(ndim))
-    out = np.zeros((len(cells),) + max_shape, dtype=dtype)
-    for i, cell in enumerate(cells):
-        if cell is not None:
-            region = tuple(slice(0, n) for n in cell.shape)
-            out[(i,) + region] = cell
-    return out
-
-
-def _read_rows(path: str, column: str, rows: np.ndarray) -> np.ndarray:
-    """The cells of ``column`` at the (sorted) row indices ``rows`` of a table, row-major and in the on-disk type."""
-    from ..casacore_format.table import Table
-    with Table(path) as table:
-        return table.getrows(column, rows)
-
-
-def _table_to_dataset(path: str, rows: Optional[np.ndarray] = None, chunk_rows: int = _DEFAULT_CHUNK_ROWS,
-                      attrs: Optional[dict] = None, skip: set = frozenset(), lazy: bool = True):
-    """Build a dask-ms Dataset of the rows ``rows`` (None: all) of one (sub)table, read natively.
-
-    With ``lazy=True`` (main table) columns become delayed chunked reads. With
-    ``lazy=False`` (subtables, which are small) columns are read fully up front,
-    so any read failure surfaces here instead of inside a later dask compute.
-
-    Columns whose first cell is undefined (e.g. HISTORY.APP_PARAMS) are skipped
-    (debug log). Columns with variable row shapes (e.g. GAIN_CURVE.GAIN, whose shape
-    follows NUM_POLY) are zero-padded to the maximum shape so no data is lost.
-    Returns None for an empty selection.
-    """
-    import dask
-    import dask.array as da
-    from daskms import Dataset
-
-    from ..casacore_format.table import Table
-
-    table_name = Path(path).name
-    probes, eager = {}, {}
-    with Table(path) as table:
-        rows = np.arange(table.nrows()) if rows is None else np.asarray(rows)
-        if rows.size == 0:
-            return None
-        for name in table.colnames():
-            if name in skip:
-                continue
-            first = table.getcol(name, int(rows[0]), 1)
-            if not len(first) or first[0] is None:
-                logger.debug("skipping column {} of {}: its first cell is undefined", name, table_name)
-                continue
-            if lazy:
-                probes[name] = np.asarray(first)
-                continue
-            values = table.getcol(name)
-            if isinstance(values, list) and not isinstance(values[0], str):
-                cells = [None if cell is None else np.asarray(cell) for cell in values]
-                if cells[0].dtype == object:                                        # strings
-                    cells = [None if cell is None else cell.astype(str) for cell in cells]
-                try:
-                    values = _zero_pad_cells(cells, np.result_type(*{c.dtype for c in cells if c is not None}))
-                except ValueError:
-                    logger.debug("skipping column {} of {}: no readable cells", name, table_name)
-                    continue
-                logger.debug("{}: column {} has variable row shapes; zero-padded to {}", table_name, name,
-                             values.shape[1:])
-            eager[name] = np.asarray(values)[rows]
-
-    data_vars = {}
-    if not lazy:
-        for name, values in eager.items():
-            data_vars[name] = (_column_dims(name, values.ndim), da.from_array(values, chunks=values.shape))
-        return Dataset(data_vars, attrs=attrs or {}) if data_vars else None
-
-    pieces = [rows[start:start + chunk_rows] for start in range(0, rows.size, chunk_rows)]
-    for name, probe in probes.items():
-        blocks = [da.from_delayed(dask.delayed(_read_rows)(path, name, piece),
-                                  shape=(piece.size,) + probe.shape[1:], dtype=probe.dtype) for piece in pieces]
-        data_vars[name] = (_column_dims(name, probe.ndim), da.concatenate(blocks, axis=0))
-    return Dataset(data_vars, attrs=attrs or {})
-
-
-def _main_datasets(ms: Path, chunk_rows: int = _DEFAULT_CHUNK_ROWS) -> list:
-    """The main table as lazy dask-ms datasets, one per (FIELD_ID, DATA_DESC_ID) as ``xds_from_ms`` gives them."""
-    from ..casacore_format.table import Table
-    with Table(ms) as table:
-        fields, ddids = (np.asarray(table.getcol(name)) for name in ("FIELD_ID", "DATA_DESC_ID"))
-    pairs = sorted(set(zip(fields.tolist(), ddids.tolist())))
-    logger.info("  {} partitions (FIELD_ID x DATA_DESC_ID), {} rows", len(pairs), len(fields))
-    datasets = [_table_to_dataset(str(ms), np.flatnonzero((fields == field_id) & (ddids == ddid)), chunk_rows,
-                                  attrs={"FIELD_ID": int(field_id), "DATA_DESC_ID": int(ddid)},
-                                  skip=_SKIP_MAIN_COLUMNS)
-                for field_id, ddid in pairs]
-    return [dataset for dataset in datasets if dataset is not None]
-
-
-def _list_subtables(ms: Path) -> list[str]:
-    """Return the names of the subtables present in a measurement set directory."""
-    return sorted(p.name for p in ms.iterdir() if p.is_dir() and (p / "table.dat").is_file())
-
-
-def ms_to_daskms(ms, store, chunk_rows: int = _DEFAULT_CHUNK_ROWS) -> Path:
-    """Convert a measurement set to a dask-ms zarr store (main table + subtables).
-
-    Parameters
-    ----------
-    ms : str or pathlib.Path
-        The input measurement set.
-    store : str or pathlib.Path
-        Output zarr store path (created; must not exist).
-    chunk_rows : int
-        Main-table rows per chunk.
-
-    Returns
-    -------
-    pathlib.Path
-        The store path.
-    """
-    import dask
-    from daskms.experimental.zarr import xds_to_zarr
-
-    ms, store = Path(ms), Path(store)
-    if not ms.is_dir():
-        raise BackendError(f"measurement set not found: {ms}")
-    logger.info("converting {} -> dask-ms store {}", ms.name, store.name)
-    dask.compute(xds_to_zarr(_main_datasets(ms, chunk_rows), str(store)))
-    # Subtables are converted one by one (they are small and read up front), so a bad table skips just that
-    # table, with its partial directory removed, instead of aborting the whole conversion.
-    for name in _list_subtables(ms):
-        try:
-            sub = _table_to_dataset(str(ms / name), lazy=False)
-            if sub is not None:
-                dask.compute(xds_to_zarr([sub], f"{store}::{name}"))
-        except Exception as exc:  # noqa: BLE001 - optional subtables must not abort conversion
-            warnings.warn(f"could not convert subtable {name}: {exc}")
-            shutil.rmtree(store / name, ignore_errors=True)  # drop any partial write
-
-    logger.info("dask-ms store written: {}", store)
-    return store
-
 
 class DaskMsPlotReads:
     """Parallel replacements of the CASA readers behind the slow diagnostic plots (see
@@ -450,10 +267,6 @@ class DaskMsPlotReads:
 
     # For readers that go through the ``ms`` tool (CASA) rather than the native ones, which correct DATA as
     # they read it: a deferred calibration (vlbipy.solvers.corrected) is written first.
-    def _corrected_written(self, project_code: str, column: str) -> None:
-        if column == "corrected":
-            self.backend.calibrate.ensure_corrected(project_code)
-
     def _selected_scans(self, meta: ObsMetadata, field: str, scans: Optional[list]) -> tuple[list, list]:
         """The field names and scan numbers a ``field``/``scans`` selection of the CASA readers covers."""
         wanted = [f for f in field.split(",") if f]
@@ -574,7 +387,7 @@ class DaskMsPlotReads:
 
 
 class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
-    """CASA data operations plus lazy dask-ms access and the optional zarr store."""
+    """The CASA data operations, done natively."""
 
     #: The native importer (:mod:`vlbipy.solvers.idi_import`) writes per-channel weights: a reset rebuilds them.
     IMPORT_WRITES_SPECTRA = True
@@ -585,15 +398,14 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                 and not unfinished_marker(self.work_dir, project_code).exists())
 
     def is_imported(self, project_code: str) -> bool:
-        """Return True if the measurement set or, failing that, the dask-ms store exists."""
-        return self._has_ms(project_code) or self.backend.store_path(project_code).is_dir()
+        """Return True if the measurement set exists and is complete."""
+        return self._has_ms(project_code)
 
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False, mms: bool = True,
-                    zarr_store: bool = False, workers: Optional[int] = None, antab: Optional[dict] = None,
-                    prefer=(), keep=(), **kwargs) -> None:
-        """Import FITS-IDI files natively (:func:`vlbipy.solvers.idi_import.import_fitsidi`) and optionally
-        convert the measurement set to a dask-ms store.
+                    workers: Optional[int] = None, antab: Optional[dict] = None, prefer=(), keep=(),
+                    **kwargs) -> None:
+        """Import FITS-IDI files natively (:func:`vlbipy.solvers.idi_import.import_fitsidi`).
 
         The native import writes the Multi-MS itself (the parts land in ``SUBMSS/`` as the worker
         processes write them), so no CASA task runs at all; a file the native importer does not cover —
@@ -604,7 +416,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         Parameters
         ----------
         project_code : str
-            Project code (names the MS and the store).
+            Project code (names the MS).
         source_names : list of str
             Passed through to the CASA import (the native one needs no source list).
         scan_gap : int
@@ -612,13 +424,10 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         files : list of str
             The FITS-IDI files, in order.
         delete : bool
-            Redo the MS (and the store) if they exist.
+            Redo the MS if it exists.
         mms : bool
             Write a Multi-MS (default). Its parts are what the calibration application parallelises over, so
             a plain MS makes that step several times slower.
-        zarr_store : bool
-            Also write ``<code>.zarr`` (``[import].zarr_store``): a compact copy for lazy access and for
-            rebuilding the report after the MS is gone. The pipeline itself never reads it.
         workers : int
             Worker processes writing the parts (native import only).
         antab : dict
@@ -628,11 +437,6 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             of the project; the others get one each (:func:`vlbipy.solvers.phase_centres.divide_rows`).
         """
         from ..solvers.phase_centres import remove_sets
-        store = self.backend.store_path(project_code)
-        if store.is_dir() and not self._has_ms(project_code) and not delete:
-            logger.info("dask-ms store {} already exists and there is no measurement set; skipping import", store)
-            return
-        kwargs.pop("keep_ms", None)  # legacy option: the measurement set is always kept now
         target = self.work_dir / f"{project_code}.mms"
         plain_ms = self.work_dir / f"{project_code}.ms"
         remove_unfinished(self.work_dir, project_code)                  # of a CASA import (a fall-back, or its backend)
@@ -663,11 +467,6 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                                     delete=delete, mms=mms, prefer=prefer, keep=keep, **kwargs)
         if antab:
             self.load_antab(project_code, **antab)
-        if store.is_dir() and delete:
-            logger.warning("removing existing dask-ms store {}", store)
-            shutil.rmtree(store)
-        if zarr_store and not store.is_dir():
-            ms_to_daskms(self.backend.ms_path(project_code), store)
 
     def load_antab(self, project_code: str, antab: str, *, replace: bool = True, fill_bands: bool = False) -> None:
         """Write the Tsys and gain curves of ``antab`` into the SYSCAL and GAIN_CURVE subtables
@@ -715,36 +514,6 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             except RuntimeError as exc:
                 logger.warning("could not save the as-imported flags of {} ({})", written.name, exc)
 
-    # -- data access --
-    def _store_datasets(self, project_code: str) -> list:
-        """Return the main-table partitions of the zarr store as lazy dask-ms datasets."""
-        from daskms.experimental.zarr import xds_from_zarr
-        store = self.backend.store_path(project_code)
-        if not store.is_dir():
-            raise BackendError(f"dask-ms store not found: {store} (run import_data first)")
-        return xds_from_zarr(str(store))
-
-    def datasets(self, project_code: str) -> list:
-        """Return the visibilities as lazy dask-ms datasets: from the zarr store when there is one, else the MS.
-
-        The store is a snapshot taken at import or export time; the measurement set carries the current flags
-        and the corrected data, so read it (delete or re-export the store) when those matter.
-        """
-        if self.backend.store_path(project_code).is_dir():
-            return self._store_datasets(project_code)
-        ms = self.backend.ms_path(project_code)
-        if not ms.is_dir():
-            raise BackendError(f"data not found for {project_code}: neither a dask-ms store nor a measurement "
-                               "set exists (run import_data first)")
-        return _main_datasets(Path(ms))
-
-    # -- metadata --
-    def get_metadata(self, project_code: str, source_names: list[str], observatory: str) -> ObsMetadata:
-        """Read the observation metadata from the measurement set, or from the store when the MS is gone."""
-        if self._has_ms(project_code):
-            return super().get_metadata(project_code, source_names, observatory)
-        return self._metadata_from_store(project_code)
-
     def _ms_summary(self, ms: Path) -> dict:
         """What CASA's msmetadata reports, read natively (:func:`vlbipy.solvers.ms_metadata.ms_summary`)."""
         from ..solvers.ms_metadata import ms_summary
@@ -764,123 +533,6 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             if not ddids:
                 logger.warning("antenna {} has no observable data in any subband", name)
         return result
-
-    def _metadata_from_store(self, project_code: str) -> ObsMetadata:
-        """Read the full observation metadata from the zarr store (no measurement set needed)."""
-        import dask
-        import datetime as dt
-
-        antenna_table = self.backend.get_table(project_code, "ANTENNA")
-        antenna_names = [str(n) for n in antenna_table.NAME.values]
-        stations = [str(s) for s in antenna_table.STATION.values]
-        diameters = np.asarray(antenna_table.DISH_DIAMETER.values, dtype=float)
-        positions = np.asarray(antenna_table.POSITION.values, dtype=float)
-        mounts = ([str(m) for m in antenna_table.MOUNT.values]
-                  if hasattr(antenna_table, "MOUNT") else [])
-
-        field_table = self.backend.get_table(project_code, "FIELD")
-        field_names = [str(n) for n in field_table.NAME.values]
-        phase_dir = np.asarray(field_table.PHASE_DIR.values, dtype=float).reshape(len(field_names), -1)
-        source_coords = {name: (float(np.degrees(phase_dir[i, 0]) % 360.0),
-                                float(np.degrees(phase_dir[i, 1])))
-                         for i, name in enumerate(field_names)}
-
-        spw = self.backend.get_table(project_code, "SPECTRAL_WINDOW")
-        chan_freq = np.asarray(spw.CHAN_FREQ.values, dtype=float)
-        freq = FreqSetup(ref_freq=float((chan_freq.min() + chan_freq.max()) / 2.0),
-                         total_bandwidth=float(np.sum(np.asarray(spw.TOTAL_BANDWIDTH.values))),
-                         n_subbands=int(chan_freq.shape[0]), n_channels=int(chan_freq.shape[1]),
-                         channel_width=float(abs(np.asarray(spw.CHAN_WIDTH.values).flat[0])),
-                         polarizations=[])
-        try:
-            corr_types = np.asarray(
-                self.backend.get_table(project_code, "POLARIZATION").CORR_TYPE.values)[0]
-            freq.polarizations = [Stokes(int(c)) for c in corr_types if 0 <= int(c) <= 12]
-        except Exception as exc:  # noqa: BLE001 - optional table; metadata proceeds without it
-            logger.debug("no POLARIZATION information in the store: {}", exc)
-
-        time_range = (0.0, 0.0)
-        obs_date = None
-        try:
-            obs_table = self.backend.get_table(project_code, "OBSERVATION")
-            time_range = tuple(float(v) for v in np.asarray(obs_table.TIME_RANGE.values)[0][:2])
-            obs_date = (dt.datetime(1858, 11, 17) + dt.timedelta(seconds=time_range[0])).date()
-        except Exception as exc:  # noqa: BLE001 - optional table; metadata proceeds without it
-            logger.debug("no OBSERVATION information in the store: {}", exc)
-
-        # Scans from the main-table partitions (small columns only; computed lazily).
-        per_scan: dict[int, dict] = {}
-        observed_fields: set[int] = set()
-        for dataset in self._store_datasets(project_code):
-            field_id = int(dataset.attrs.get("FIELD_ID", 0))
-            observed_fields.add(field_id)
-            scan_no, time, ant1, ant2 = dask.compute(dataset.SCAN_NUMBER.data, dataset.TIME.data,
-                                                     dataset.ANTENNA1.data, dataset.ANTENNA2.data)
-            spw_id = int(dataset.attrs.get("DATA_DESC_ID", 0))
-            for scan in np.unique(scan_no):
-                rows = scan_no == scan
-                entry = per_scan.setdefault(int(scan), {
-                    "source": field_names[field_id] if field_id < len(field_names) else "",
-                    "t0": np.inf, "t1": -np.inf, "ants": set(), "spws": set()})
-                entry["t0"] = min(entry["t0"], float(time[rows].min()))
-                entry["t1"] = max(entry["t1"], float(time[rows].max()))
-                entry["ants"].update(int(a) for a in np.unique(ant1[rows]))
-                entry["ants"].update(int(a) for a in np.unique(ant2[rows]))
-                entry["spws"].add(spw_id)
-
-        observed: set[str] = set()
-        scan_counts: dict[str, int] = {}
-        scans = []
-        for number in sorted(per_scan):
-            entry = per_scan[number]
-            ants = sorted(antenna_names[i] for i in entry["ants"] if i < len(antenna_names))
-            observed.update(ants)
-            for ant in ants:
-                scan_counts[ant] = scan_counts.get(ant, 0) + 1
-            scans.append(Scan(scan_number=number, source=entry["source"], time_start=entry["t0"],
-                              time_end=entry["t1"], antennas=ants,
-                              subbands=tuple(sorted(entry["spws"]))))
-
-        # The FIELD table lists every scheduled source; keep only those with actual data
-        # (a store partition only exists for FIELD_IDs that have rows).
-        source_ids = {field_names[i]: i for i in sorted(observed_fields) if i < len(field_names)}
-        source_names = list(source_ids)
-        source_coords = {name: source_coords[name] for name in source_names if name in source_coords}
-        if len(source_names) < len(field_names):
-            logger.info("FIELD table lists {} sources but only {} have data; keeping those",
-                        len(field_names), len(source_names))
-
-        antennas = {name: Antenna(name=name, fullname=stations[i] if i < len(stations) else "",
-                                  diameter=float(diameters[i]) if i < len(diameters) else 0.0,
-                                  position=tuple(positions[i]) if i < len(positions) else (0.0, 0.0, 0.0),
-                                  observed=name in observed,
-                                  mount=mounts[i] if i < len(mounts) else "",
-                                  n_scans=scan_counts.get(name, 0))
-                    for i, name in enumerate(antenna_names)}
-        meta = ObsMetadata(project_code=project_code, obs_date=obs_date, time_range=time_range,
-                           antennas=antennas, scans=scans, freq_setup=freq,
-                           source_names=source_names, source_coords=source_coords,
-                           source_ids=source_ids)
-        logger.info("metadata from {}: {} antennas ({} observed), {} scans, {} sources, {:.3f} GHz",
-                    self.backend.store_path(project_code).name, len(antennas), len(observed),
-                    len(scans), len(source_names), freq.freq_ghz)
-        return meta
-
-    # -- inspection --
-    def listobs(self, project_code: str, listfile: Optional[str] = None) -> dict:
-        """Return the scan listing: CASA's listobs when the MS exists, else one built from the store."""
-        if self._has_ms(project_code):
-            return super().listobs(project_code, listfile)
-        meta = self._metadata_from_store(project_code)
-        listing = {f"scan_{s.scan_number}": {"source": s.source, "time_start": s.time_start,
-                                             "time_end": s.time_end, "antennas": s.antennas}
-                   for s in meta.scans}
-        if listfile:
-            lines = [f"{s.scan_number:4d}  {s.source:16s} {s.time_start:.1f} - {s.time_end:.1f}  "
-                     f"({', '.join(s.antennas)})" for s in meta.scans]
-            Path(listfile).write_text("\n".join(lines) + "\n")
-            logger.info("listobs written to {}", listfile)
-        return listing
 
 
 def _original_gain_curve(ms: Path, backup: Path) -> Optional[Path]:
@@ -1145,33 +797,17 @@ class DaskMsCalibrationOps(CasaCalibrationOps):
         Runs gencal on the measurement set like the CASA backend — except the ionospheric table, which
         CASA gets wrong (its F Jones sign doubles the dispersive delay), so it is computed natively by
         :func:`vlbipy.solvers.tec.tec` from IONEX maps cached under ``<work_dir>/ionex``.
-        When only a dask-ms store is left, tables generated earlier are registered as they are; without
-        them the step cannot run.
         """
-        from ..models import CalTable
         from .casa import APRIORI_TABLE_SPECS
         tec_path = self.backend.caldir() / f"{project_code}{APRIORI_TABLE_SPECS['tec'][0]}"
-        if self.backend.ms_path(project_code).is_dir():
-            tables = super().a_priori(project_code, field, needs_eop=needs_eop, eop_file=eop_file,
-                                      needs_tec=False, **kwargs)
-            if needs_tec:
-                tables.append(self._tec_table(project_code, field, tec_path))
-            return tables
-        paths = self.backend.apriori_table_paths(project_code, needs_eop)
+        tables = super().a_priori(project_code, field, needs_eop=needs_eop, eop_file=eop_file, needs_tec=False,
+                                  **kwargs)
         if needs_tec:
-            paths["tec"] = tec_path
-        if all(path.is_dir() for path in paths.values()):
-            logger.info("a_priori: no measurement set; using the existing a-priori caltables")
-            return [CalTable(cal_type=cal_type, path=str(path), field=field,
-                             interp=APRIORI_TABLE_SPECS[cal_type][1])
-                    for cal_type, path in paths.items()]
-        missing = ", ".join(t for t, p in paths.items() if not p.is_dir())
-        raise BackendError(f"{project_code}: a-priori caltables missing ({missing}) and there is no measurement "
-                           "set; re-run import_data(force=True) to regenerate them")
+            tables.append(self._tec_table(project_code, field, tec_path))
+        return tables
 
     def _tec_table(self, project_code: str, field: str, tec_path: "Path") -> "CalTable":
         """Write (or reuse) the ionospheric Fringe Jones table and return it as a CalTable."""
-        from ..models import CalTable
         from ..solvers.tec import tec
         from .casa import APRIORI_TABLE_SPECS
         ionex_dir = Path(self.work_dir) / "ionex"
@@ -1656,9 +1292,6 @@ class DaskMsBackend(CasaBackend):
     export_ops = DaskMsExportOps
 
     def __init__(self, work_dir: str = ".") -> None:
-        if importlib.util.find_spec("daskms") is None:
-            raise BackendError("the dask-ms backend requires dask-ms: "
-                               "pip install vlbipy[daskms]")
         # CASA is loaded only if a step needs one of its tasks or tools (CasaBackend.__init__ would load it now).
         self._casa_log_redirected = False
         self.tasks = NativeFlagTasks(SerialTasks(LazyModule("casatasks", on_import=self._casa_loaded)))
@@ -1672,15 +1305,3 @@ class DaskMsBackend(CasaBackend):
         if not self._casa_log_redirected:
             self._casa_log_redirected = True
             self.redirect_casa_log()
-
-    def store_path(self, project_code: str) -> Path:
-        """Return the zarr-store path for a project (work_dir/<code>.zarr)."""
-        return self.work_dir / f"{project_code}.zarr"
-
-    def get_table(self, project_code: str, table: str):
-        """Return one subtable of the zarr store (e.g. ``"ANTENNA"``) as a dask-ms dataset."""
-        from daskms.experimental.zarr import xds_from_zarr
-        datasets = xds_from_zarr(f"{self.store_path(project_code)}::{table}")
-        if not datasets:
-            raise BackendError(f"subtable {table} not present in {self.store_path(project_code)}")
-        return datasets[0]

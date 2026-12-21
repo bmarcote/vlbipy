@@ -263,7 +263,6 @@ class ProjectView:
         self.exit_code: Optional[int] = None
         self.argv: list[str] = []
         self.last_message = ""
-        self.last_warning = ""
         self.n_warnings = 0
         self.live = False                            # events seen for this run
         self._latest = ""                            # the step that started last (for a warning raised between steps)
@@ -291,7 +290,7 @@ class ProjectView:
             self._reset_steps()
             self.live, self.started, self.ended, self.exit_code = True, t, None, None
             self.pid, self.argv = event.get("pid"), list(event.get("argv") or [])
-            self.last_message, self.last_warning, self.n_warnings, self._latest = "", "", 0, ""
+            self.last_message, self.n_warnings, self._latest = "", 0, ""
             if event.get("work_dir") and self.work_dir is None:
                 self.work_dir = Path(event["work_dir"])
         elif ev == "step_start" and name:
@@ -323,7 +322,6 @@ class ProjectView:
             step = self.steps.get(name or self._latest)
             if level in ("WARNING", "ERROR", "CRITICAL"):
                 self.n_warnings += 1
-                self.last_warning = message
                 if step is not None and message not in step.warnings:
                     step.warnings.append(message)
             else:

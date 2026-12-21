@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 
@@ -198,6 +197,3 @@ def matrix(rows: list[dict], stage: str) -> tuple[np.ndarray, list[str], list[di
     return X, [r["label"] for r in chosen], chosen
 
 
-def stage_of(row_stage: Optional[str]) -> str:
-    """Feature set of a row stage (``ai_flag_distribution`` rows use the ``calibrated`` features)."""
-    return row_stage if row_stage in FEATURES else "calibrated"

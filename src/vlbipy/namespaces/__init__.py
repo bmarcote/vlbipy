@@ -136,7 +136,6 @@ class ImportDataNamespace(Namespace):
             kwargs.setdefault("keep", [s.name for s in obs.sources.calibrators])
             self._backend.data.import_data(self._code, obs.sources.names, scan_gap=scan_gap,
                                            files=file_list, delete=force,
-                                           zarr_store=imp_cfg.get("zarr_store", False),
                                            mms=imp_cfg.get("mms", True),
                                            needs_eop=obs._observatory_handler.needs_eop, **kwargs)
             inputs = list(file_list)
@@ -1464,7 +1463,6 @@ class CalibrateNamespace(Namespace):
             delete_version(ms, before_ai)  # saved again when the flagging is redone
             logger.info("model pass: restored the flags from before the AI distribution flagging ({})", before_ai)
         report = write_component_models(ms, models)
-        obs._model_written = dict(models)
         self.second_pass(force=True, step="model_pass")
         obs.flag.edges(force=True, step="flag_edges_final")
         self.scalar_bandpass(force=True)
@@ -3378,10 +3376,6 @@ class PlotNamespace(Namespace):
             stale.unlink(missing_ok=True)
         logger.info("antenna_diagnostics: {} figure(s) for {} antenna(s)", len(written), len(antennas))
         return written
-
-    def raw_stokes(self, **kwargs) -> list[str]:
-        """Backwards-compatible alias of :meth:`scan_diagnostics` on the raw data."""
-        return self.scan_diagnostics(column="data", label=kwargs.get("label", "raw"))
 
     def radplot(self, *, sources: Optional[list] = None, all_sources: bool = False, column: str = "corrected",
                 time_bin: Optional[float] = None, label: str = "", with_model: bool = False,
