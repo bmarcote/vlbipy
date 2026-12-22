@@ -265,6 +265,22 @@ the gap; when no subband was recorded by every antenna, further subbands are
 added until each antenna appears. A resumed run whose raw diagnostics were
 made before this figure existed adds it once.
 
+### `selfcal.target`
+
+Self-calibration of a bright target on itself, at the end of the
+self-calibration stage (`[selfcal].targets = "auto"`, the default). A target
+qualifies when its signal-to-noise in one scan exceeds `target_min_snr` (20) on
+three quarters of its long baselines, those beyond half of the longest: a source
+the long baselines resolve out stays phase-referenced, however bright it is on
+the short ones. The phases are solved per scan, then within the scans, then one
+amplitude per antenna and subband (`target_amplitude`), against a model fitted to
+the closures, and kept only when the dynamic range rises and the
+closures fit no worse. The table is applied to that target only. Positions stay
+those of the phase-referenced image, kept as
+`images/<code>_<source>.phaseref.fits`. `true` tries every target, `false` none;
+`obs.selfcal.target("NAME")` does one by hand. Check sources are never
+self-calibrated on themselves.
+
 ### `export.per_source`
 
 Splits the calibrated data per source and writes UVFITS alongside each MS —

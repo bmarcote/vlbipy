@@ -202,9 +202,15 @@ class SourceEpoch:
         return min(values) if values else None
 
     def position(self) -> Optional[dict]:
-        """Position of the brightest component: ``ra_deg``, ``dec_deg`` and the formal errors (mas)."""
-        index = self.brightest()
-        positions = self.model.get("positions") or []
+        """Position of the brightest component: ``ra_deg``, ``dec_deg`` and the formal errors (mas).
+
+        Of a target self-calibrated on itself, that in its phase-referenced image: self-calibration ties the phases
+        to its model, not to the phase calibrator."""
+        own = ((self.search.get("self_calibration") or {}).get("phase_referenced") or {}).get("model") or {}
+        model = own if own.get("positions") else self.model
+        fluxes = [float(c.get("flux", 0.0) or 0.0) for c in model.get("components") or []]
+        index = int(np.argmax(fluxes)) if fluxes else None
+        positions = model.get("positions") or []
         if index is None or index >= len(positions) or not self.detected:
             return None
         return positions[index]

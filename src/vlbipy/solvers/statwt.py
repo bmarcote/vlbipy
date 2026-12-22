@@ -217,6 +217,27 @@ def row_weights(values: np.ndarray, flags: np.ndarray, minsamp: int = 2, *, esti
     return weight.astype(np.float32), starved
 
 
+#: A weight this many times the median of its baseline, subband and scan is not one: the row has (nearly) no data and
+#: so no scatter. RSM07: three rows of DE, 5e-4 Jy on a source of 2 Jy, weighed 1700-4300 times their baselines' others
+#: and one of them was 45% of the chi-squared of the target. The largest honest ratio in 13 data sets: below 10.
+MAX_WEIGHT_RATIO = 100.0
+
+
+def outlying_weights(weight: np.ndarray, groups: np.ndarray, ratio: float = MAX_WEIGHT_RATIO) -> np.ndarray:
+    """bool ``(nrow, ncorr)``: the weights more than ``ratio`` times the median of the positive ones of their group."""
+    outlying = np.zeros(weight.shape, dtype=bool)
+    for corr in range(weight.shape[1]):
+        rows = np.flatnonzero(weight[:, corr] > 0)
+        if not rows.size:
+            continue
+        order = rows[np.lexsort((weight[rows, corr], groups[rows]))]
+        first = np.flatnonzero(np.r_[True, np.diff(groups[order]) != 0])
+        count = np.diff(np.r_[first, order.size])
+        median = weight[order[first + (count - 1) // 2], corr]
+        outlying[order, corr] = weight[order, corr] > ratio * np.repeat(median, count)
+    return outlying
+
+
 #: Rows per subband read to measure the channel correlation, and the most row ranges they are taken from.
 CORRELATION_ROWS = 60_000
 CORRELATION_RUNS = 64
@@ -388,16 +409,14 @@ def statwt_part_job(*, path: str, segments: list[dict], engine: str, column: str
             width = max(len(v) for v in lags.values())
             rho = np.array([lags[int(d)] + [0.0] * (width - len(lags[int(d)])) for d in ddids])
             inflation = np.array([noise_factors(lags[int(d)], values.shape[1])[1] for d in ddids])[:, None]
-            # The rows that share one residual delay: a baseline, subband and scan.
-            groups = np.unique(np.column_stack([
-                ddids, np.asarray(handle.getcol("ANTENNA1", start, nrow), dtype=np.int64),
-                np.asarray(handle.getcol("ANTENNA2", start, nrow), dtype=np.int64),
-                np.asarray(handle.getcol("SCAN_NUMBER", start, nrow), dtype=np.int64)]), axis=0,
-                return_inverse=True)[1].ravel()
-        else:
-            groups = None
+        # The rows that share one residual delay and one noise level: a baseline, subband and scan.
+        groups = np.unique(np.column_stack([np.asarray(handle.getcol(name, start, nrow), dtype=np.int64) for name in
+                                            ("DATA_DESC_ID", "ANTENNA1", "ANTENNA2", "SCAN_NUMBER")]), axis=0,
+                           return_inverse=True)[1].ravel()
         weight, starved = row_weights(values, flags, minsamp, estimator=estimator, rho=rho, inflation=inflation,
                                       groups=groups)
+        starved |= outlying_weights(weight, groups)
+        weight = np.where(starved, 0.0, weight).astype(np.float32)
         sigma = rescaled_sigma(handle.getcol("SIGMA", start, nrow), old, weight)
         if has_sigma_spectrum and sigma_spectrum is None:
             sigma_spectrum = handle.getcol("SIGMA_SPECTRUM", start, nrow)        # before these rows' weights change

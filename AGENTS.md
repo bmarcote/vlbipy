@@ -548,7 +548,18 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   only on sources whose phases stay local; `phase_stability` (difmapy `station_variations`) names such stations and
   the report shows them in a red box on every page (`comments.fast_phase_comments`, data kind `fast_phase`).
 - `drop_unrepeated` (closure mode) leaves out components whose flux differs between independent parts of the data. The
-  limit, 12, was set on six calibrators against public VLBA maps; the default mode's models fail it often.
+  limit, 15, was set on six calibrators against public VLBA maps; the default mode's models fail it often.
+- `[selfcal].targets = "auto"`: a target with SNR 20 per scan on three quarters of its long baselines
+  (`difmap.long_baseline_snr`) is self-calibrated on itself (`calibrate_target`, step `targetcal_<source>`, table
+  `selfcal_<source>` applied to it only, its split updated in place): phases, then the Bayesian gscale; with phases
+  alone a 15% station error bends the image model (3C395 wrong in 2 of 6 trials). Always against its closure model: from a model
+  fit of the phase-referenced data 3C395 self-calibrates to a dynamic range of 86 on a wrong structure. Positions
+  come from `images/<code>_<source>.phaseref.fits` (`self_calibration` in the image record), not from the images.
+- One 10-s sample of nothing (DE, 5e-4 Jy) weighed 1700 times its baseline's others after `statwt` and was 45% of the
+  chi-squared of 3C395: every fit bent to it. `statwt.outlying_weights` and `difmap._flag_heavy_samples` refuse weights
+  over 100 times the median. A chi-squared that rises when it cannot (gscale with the model held) is worth a look.
+- A station with a constant phase drift per scan on a target (HH on 3C395: up to 5.8 mHz; one turn between calibrator
+  scans 5 min apart is 3.3 mHz) is not weather: the phase transfer has connected it with a wrong number of turns.
 - Judge a self-calibration by `obs.closure_stats()`, not by the visibility chi-squared: only the first cannot be
   improved by the gains.
 

@@ -1085,7 +1085,12 @@ def _source_results(work_dir: Path, project_code: str, sources: list[dict]) -> l
                    for key in ("robust", "peak", "rms", "dynamic_range", "model_flux")} for info in measured]
         if search is None and not images:
             continue
+        own = found.get("self_calibration") or {}
+        before = own.get("phase_referenced") or {}
         results.append({"source": name, "role": source.get("type", "other"), "search": search,
+                        "self_calibration": {"snr": _finite_or_none((own.get("snr") or {}).get("snr")),
+                                             "solint": str(own.get("solint") or ""),
+                                             "dynamic_range": _finite_or_none(before.get("dynamic_range"))} if own else None,
                         "images": sorted(images, key=lambda image: (image["robust"] is None, image["robust"] or 0.0))})
     return results
 
@@ -1095,10 +1100,15 @@ def _phase_variations(work_dir: Path, project_code: str, sources: list[dict]) ->
     report): ``{"source", "role", "followed", "stations"}`` per source that has any."""
     found = []
     for source in sources:
-        report = _read_json_object(Path(work_dir) / "selfcal" / f"{project_code}.{source['name']}.json")
+        prefix = Path(work_dir) / "selfcal" / f"{project_code}.{source['name']}"
+        report = _read_json_object(Path(f"{prefix}.json"))
+        if not report:                                             # a target self-calibrated on itself, or measured only
+            report = _read_json_object(Path(f"{prefix}.target.json"))
+            report = report if report.get("used") else {}
         stability = report.get("phase_stability") or {}
         if stability.get("stations"):
-            found.append({"source": source["name"], "role": source.get("type", "other"),
+            role = "target" if "reason" in report else source.get("type", "other")
+            found.append({"source": source["name"], "role": role,
                           "followed": str(stability.get("followed") or ""), "stations": stability["stations"]})
     return found
 

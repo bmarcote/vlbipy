@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import warnings
 import os
 import subprocess
@@ -57,8 +58,8 @@ FAST_SOLINTS = ("2min", "1min", "30s")
 FAST_PHASE_RMS = 10.0
 #: A component of a model whose flux, measured in independent parts of the data, is less than this many times its
 #: error is not of the source (difmapy ``component_check``). On six EVN calibrators the components VLBA images do not
-#: show reached 4 to 11, those they confirm 10 to 130.
-MIN_REPEAT = 12.0
+#: show reached 4 to 13, those they confirm 18 to 300 but for a faint one at 10.
+MIN_REPEAT = 15.0
 #: A closure model with a larger chi-squared per closure (1% error floor) is not used.
 CLOSURE_MAX_RCHISQ = 5.0
 #: difmap's mask of the free parameters of a circular Gaussian: flux (1), position (2) and width (4).
@@ -154,9 +155,46 @@ def load(split_ms: str, *, robust: float = 0.0, mapsize: Optional[int] = None,
     else:
         obs.auto_mapsize()
     obs.uvweight(robust=float(robust))
+    _flag_heavy_samples(obs)
     logger.info("difmapy: loaded {} ({} antennas, {} IFs, {:.0%} flagged)", Path(split_ms).name,
                 len(obs.antennas), obs.nif, obs.flagged_fraction)
     return obs
+
+
+#: A visibility weighing this many times the median of its baseline and IF is flagged on loading.
+MAX_WEIGHT_RATIO = 100.0
+
+
+def _flag_heavy_samples(obs, ratio: float = MAX_WEIGHT_RATIO) -> int:
+    """Flag the visibilities whose weight is more than ``ratio`` times the median of their baseline and IF.
+
+    Data of (nearly) nothing have no scatter, and a reweighting from the scatter (statwt, here or in CASA) then gives
+    them an enormous weight: one such 10-s sample was 45% of the chi-squared of RSM07's target and bent every fit.
+    Returns how many were flagged.
+    """
+    try:
+        weight = np.asarray(obs._core.stream_vis()[1])
+        time, ant1, ant2 = (np.asarray(x) for x in obs._core.rows()[:3])
+    except AttributeError:                                     # a stand-in without visibilities
+        return 0
+    ant1, ant2 = ant1.astype(int), ant2.astype(int)
+    pair = np.minimum(ant1, ant2) * 1000 + np.maximum(ant1, ant2)
+    names, flagged = obs.antennas, []
+    for baseline in np.unique(pair[ant1 != ant2]):
+        rows = np.flatnonzero(pair == baseline)
+        for k in range(weight.shape[1]):
+            good = rows[weight[rows, k] > 0]
+            if good.size < 5:
+                continue
+            for row in good[weight[good, k] > ratio * np.median(weight[good, k])]:
+                a, b = names[baseline // 1000], names[baseline % 1000]
+                obs.flag(baseline=(a, b), tmin=float(time[row]) - 0.01, tmax=float(time[row]) + 0.01, if_index=k)
+                flagged.append(f"{a}-{b}")
+    if flagged:
+        logger.info("difmapy: {} visibilit{} of {} with a weight over {:g} times the median of the baseline flagged ({}): "
+                    "no data behind it", len(flagged), "y" if len(flagged) == 1 else "ies", obs.source, ratio,
+                    ", ".join(dict.fromkeys(flagged)))
+    return len(flagged)
 
 
 def scan_lengths(obs) -> list[float]:
@@ -232,25 +270,53 @@ def phase_selfcal(obs, solints: list[str], *, min_improvement: float = 0.002,
     return obs, rounds
 
 
+def _solint_seconds(solint: str) -> float:
+    """Seconds of a difmapy solution interval ("2min", "30s"); 0 for one that is not a time ("scan")."""
+    match = re.fullmatch(r"\s*([\d.]+)\s*(s|sec|min|h)\s*", str(solint))
+    return float(match.group(1)) * {"s": 1.0, "sec": 1.0, "min": 60.0, "h": 3600.0}[match.group(2)] if match else 0.0
+
+
+def _phases_solved(obs, solint: str) -> int:
+    """How many phases a self-calibration at ``solint`` solves: in every interval and IF, one per station with data
+    but the reference."""
+    seconds = _solint_seconds(solint)
+    weight = np.asarray(obs._core.stream_vis()[1])
+    time, ant1, ant2 = (np.asarray(x) for x in obs._core.rows()[:3])
+    ant1, ant2 = ant1.astype(int), ant2.astype(int)
+    interval = np.floor(time / seconds).astype(np.int64) if seconds > 0 else np.zeros(len(time), np.int64)
+    interval -= interval.min() if len(interval) else 0
+    solved = 0
+    for k in range(weight.shape[1]):
+        good = (weight[:, k] > 0) & (ant1 != ant2)
+        cells = np.concatenate([interval[good] * 1000 + ant1[good], interval[good] * 1000 + ant2[good]])
+        present = np.unique(cells)
+        solved += len(present) - len(np.unique(present // 1000))
+    return int(solved)
+
+
 def fast_phase_selfcal(obs, solints=FAST_SOLINTS, *, min_improvement: float = 0.002, max_bad_fraction: float = 0.25,
-                       refit: bool = True) -> tuple[object, list[dict]]:
+                       refit: bool = True, limit: float = FAST_PHASE_RMS) -> tuple[object, list[dict]]:
     """Phase self-calibration within the scans, for a source whose phases are applied to itself only.
 
     :func:`phase_selfcal` ends with one solution per scan, and at the first step that brings nothing: a phase that is
     right on average but moves within the scan is never followed (RSM07 3C345: HH went from -31 to +20 and back to -29
     deg in one 5-min scan; half of the image noise). Here every interval is tried whatever the one before gave. As
     more solutions always lower chi-squared, also on noise, a step has to lower it by ``min_improvement`` plus twice
-    the share of the data its solutions use up. A step with too many failed solutions ends the series.
+    the share of the data its solutions use up; once that share while a station still moves by more than ``limit``
+    within the scans (:func:`phase_stability`). A step with too many failed solutions ends the series.
     """
     rounds: list[dict] = []
+    margin = None
     for solint in solints:
+        if margin is None:                                      # measured again whenever the phases have changed
+            margin = 1.0 if phase_stability(obs, limit).get("stations") else 2.0
         trial = obs.copy()
         report = trial.selfcal(phase=True, amp=False, solint=solint, quiet=False, verbose=False)
         before, after = float(report["fit_before"]["chisq"]), float(report["fit_after"]["chisq"])
         improvement = (before - after) / before if before > 0 else 0.0
         bad, nbins = _bad_fraction(report), int(report.get("nbins", 0))
         numbers = float(report["fit_after"].get("nvis", 0) or 0) * 2.0
-        needed = min_improvement + (2.0 * nbins * (len(obs.antennas) - 1) / numbers if numbers else 0.0)
+        needed = min_improvement + (margin * _phases_solved(obs, solint) / numbers if numbers else 0.0)
         accepted = improvement >= needed and bad <= max_bad_fraction and math.isfinite(after)
         rounds.append({"solint": solint, "chisq_before": before, "chisq_after": after, "improvement": improvement,
                        "nbins": nbins, "nbadsol": int(report.get("nbadsol", 0)), "bad_fraction": bad,
@@ -268,7 +334,7 @@ def fast_phase_selfcal(obs, solints=FAST_SOLINTS, *, min_improvement: float = 0.
             except BackendError:
                 rounds[-1].update(accepted=False, reason="modelfit refit failed")
                 continue
-        obs = trial
+        obs, margin = trial, None
     return obs, rounds
 
 
@@ -605,6 +671,188 @@ def refine_from_check_source(split_ms: str, parent_ms: str, prefix: str, *, soli
                     snr, min_snr)
     Path(f"{prefix}.check.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     return report
+
+
+#: Signal-to-noise a target needs on its long baselines, in one scan, to be self-calibrated (``[selfcal].targets`` "auto").
+TARGET_MIN_SNR = 20.0
+#: Gap (s) between two integrations that starts another scan.
+SCAN_GAP_SEC = 60.0
+
+
+def long_baseline_snr(obs) -> dict:
+    """The signal-to-noise of one scan on the long baselines of ``obs``: what a phase solution per scan has there.
+
+    Per baseline, the median over its scans of ``|sum(w V)| / sqrt(sum(w))`` over the scan and the IFs (Stokes I). The
+    long baselines are those beyond half of the longest one with data; ``snr`` is reached by three quarters of them,
+    so one dead station does not decide, but a source the long baselines resolve out does not pass on its short
+    ones (ES123A PKS1830B: 14 over all baselines, 1 on the long ones). Also ``median`` (long baselines), ``all``
+    (every baseline), ``baselines`` (long ones) and ``longest`` (Mega-wavelengths).
+    """
+    vis, weight = (np.asarray(x) for x in obs._core.stream_vis())
+    time, ant1, ant2, u, v, _ = (np.asarray(x) for x in obs._core.rows())
+    selection = obs._core.selection()
+    used = np.asarray(selection["if_used"], bool)
+    weight = np.where(used[None, :], np.maximum(weight, 0.0), 0.0).astype(float)
+    frequency = float(np.mean(np.asarray(selection["if_freq"], float)[used])) if used.any() else 0.0
+    keep = (ant1 != ant2) & (weight.sum(axis=1) > 0)
+    nothing = {"snr": 0.0, "median": 0.0, "all": 0.0, "baselines": 0, "longest": 0.0}
+    if not keep.any():
+        return nothing
+    vis, weight, time, ant1, ant2 = vis[keep], weight[keep], time[keep], ant1[keep].astype(int), ant2[keep].astype(int)
+    length = np.hypot(u, v)[keep] * frequency / 1e6
+    times = np.unique(time)
+    scan = np.cumsum(np.r_[0, np.diff(times) > SCAN_GAP_SEC])[np.searchsorted(times, time)]
+    pair = np.minimum(ant1, ant2) * 1000 + np.maximum(ant1, ant2)
+    vis = np.where((ant1 > ant2)[:, None], np.conj(vis), vis)
+    pairs, which = np.unique(pair, return_inverse=True)
+    cell = which * (int(scan.max()) + 1) + scan
+    cells, at = np.unique(cell, return_inverse=True)
+    total, power = np.zeros(len(cells), complex), np.zeros(len(cells))
+    np.add.at(total, at, (weight * vis).sum(axis=1))
+    np.add.at(power, at, weight.sum(axis=1))
+    snr, owner = np.abs(total) / np.sqrt(power), cells // (int(scan.max()) + 1)
+    per_baseline = np.array([np.median(snr[owner == k]) for k in range(len(pairs))])
+    distance = np.array([length[which == k].mean() for k in range(len(pairs))])
+    far = distance > 0.5 * distance.max()
+    return {"snr": float(np.percentile(per_baseline[far], 25)), "median": float(np.median(per_baseline[far])),
+            "all": float(np.median(per_baseline)), "baselines": int(far.sum()), "longest": float(distance.max())}
+
+
+def target_model_path(prefix: str) -> str:
+    """Where :func:`calibrate_target` leaves the model a target was self-calibrated against, for its images."""
+    return f"{prefix}.target.mod"
+
+
+def calibrate_target(split_ms: str, parent_ms: str, prefix: str, *, mode="auto", min_snr: float = TARGET_MIN_SNR,
+                     image: str = "", fast_solints=FAST_SOLINTS, fast_phase_rms: float = FAST_PHASE_RMS,
+                     min_improvement: float = 0.002, max_bad_fraction: float = 0.25, max_components: int = 5,
+                     component_sigma: float = 5.0, component_improvement: float = 0.01, search_fov_mas: float = 0.0,
+                     search_sigma: float = 8.0, recentre_min_beams: float = 10.0, mapsize: int = 8192,
+                     amplitude: bool = True, prior_sigma: float = 0.1, if_sigma: Optional[float] = 0.1, fixed=(),
+                     workers: Optional[int] = None) -> dict:
+    """Self-calibration of a bright phase-referenced target on itself; its solutions go to nothing else.
+
+    ``mode`` "auto" does it when the target has ``min_snr`` on its long baselines in one scan
+    (:func:`long_baseline_snr`), True always, and it is kept only when it helps. The steps:
+
+    1. the phase-referenced data are model-fitted and imaged as they are (``image``, robust 0): the position of the
+       target is that of this image, self-calibration moves it onto its model;
+    2. the source model is fitted with the station gains eliminated (:func:`closure_model`), whatever
+       ``[selfcal].model`` says for the calibrators. The phases left by the phase referencing (RSM07 3C395: 20-45 deg,
+       100 on HH) are in any model fitted to the visibilities, and self-calibration then keeps them: a dynamic range
+       of 86, and the pair of 3C395 at 10.9 mas and 139 deg instead of the published 15-16 mas and 118 (closures:
+       reduced chi-squared 33). From the closure model: 107, 15.1 mas and 121 deg;
+    3. phases per scan against that model, held, then within the scans (:func:`fast_phase_selfcal`);
+    4. with ``amplitude``, one amplitude per station and IF (the Bayesian gscale of the calibrators), when that beats
+       the phases alone. What the calibrators left wrong in one station's amplitude otherwise bends the image model:
+       3C395 with six sets of 15% station errors came out wrong twice with phases only, and at 14.6 mas and 121 deg
+       every time with the amplitudes (dynamic range 71-345 against 281-427).
+
+    It is kept when the dynamic range of the image rises and its model fits the closures no worse than the
+    phase-referenced one. Writes ``<prefix>.target.json`` and, when kept, the CASA table ``<prefix>.target.G`` and
+    the model (:func:`target_model_path`). Returns the report: ``used``, ``reason``, ``snr``, ``table``, ``rounds``,
+    ``amplitudes`` (the factors per station), ``phase_referenced`` (that image and its model, with positions),
+    ``dynamic_range``, ``phase_stability``.
+    """
+    model_file = Path(target_model_path(prefix))
+    model_file.unlink(missing_ok=True)
+    report = {"mode": mode, "min_snr": float(min_snr), "used": False, "reason": "", "table": "", "rounds": []}
+
+    def done(reason: str) -> dict:
+        report["reason"] = reason
+        logger.info("difmapy: target {} {}self-calibrated: {}", report["source"],
+                    "" if report["used"] else "not ", reason)
+        Path(f"{prefix}.target.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        return report
+
+    obs = load(split_ms, average_channels=True)
+    report.update(source=obs.source, split_ms=str(split_ms), snr=long_baseline_snr(obs))
+    snr = report["snr"]["snr"]
+    measured = f"signal-to-noise {snr:.3g} per scan on the long baselines"
+    if mode == "auto" and not snr > float(min_snr):
+        return done(f"{measured}, {min_snr:g} needed")
+    search, shift = locate_source(obs, prefix, search_fov_mas=search_fov_mas, search_sigma=search_sigma,
+                                  recentre_min_beams=recentre_min_beams)
+    report.update(search=search, shift_mas=list(shift))
+    components = {"max_components": int(max_components), "component_sigma": component_sigma,
+                  "component_improvement": component_improvement}
+    snapshot = obs.gain_snapshot()
+    trial = obs.copy()
+
+    def measure(data) -> dict:
+        data.uvweight(robust=0.0)
+        data.invert(verbose=False)
+        rms = float(data.noise_stats()["rms"])
+        closures = float(data.closure_stats(verbose=False)["rchisq"])
+        data.restore(verbose=False)
+        peak = float(np.nanmax(np.asarray(data.restored_map)[data.valid_slice]))
+        return {"peak": peak, "rms": rms, "dynamic_range": peak / rms if rms > 0 else 0.0, "closure_rchisq": closures}
+
+    fit_starting_model(obs)
+    obs, _ = fit_image_model(obs, **components)
+    try:
+        before = measure(obs.copy())
+    except ValueError as exc:                                  # fewer than four stations at a time
+        return done(f"its closures cannot be checked ({exc})")
+    if closure_model(trial, int(max_components)) is None:
+        return done("no model describes its closures")
+    held = list(trial.model)
+    trial, rounds = phase_selfcal(trial, ["scan"], min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
+                                  refit=False)
+    stability = phase_stability(trial, fast_phase_rms)
+    if rounds[-1]["accepted"]:
+        trial, fast = fast_phase_selfcal(trial, fast_solints, min_improvement=min_improvement,
+                                         max_bad_fraction=max_bad_fraction, refit=False, limit=fast_phase_rms)
+        rounds += fast
+        if stability.get("stations"):
+            stability["followed"] = next((r["solint"] for r in reversed(fast) if r["accepted"]), "")
+    report.update(rounds=rounds, phase_stability=stability, before=before)
+    if not rounds[0]["accepted"]:
+        return done("its phases per scan do not improve on the phase referencing")
+
+    def imaged(data) -> dict:
+        data = data.copy()
+        data._replace_model([{**component, "freepar": MODEL_FREE} for component in held])
+        data, _ = fit_image_model(data, **components)
+        return measure(data)
+
+    after = imaged(trial)
+    report["amplitudes"] = {}
+    if amplitude:
+        levelled = trial.copy()
+        try:
+            known = {name.lower(): name for name in levelled.antennas}
+            amplitude_calibration(levelled, f"{prefix}.target.amp", parent_ms, models=("current",), prior_sigma=prior_sigma,
+                                  workers=workers, per_if=True, if_sigma=if_sigma,
+                                  fixed=[known[name.lower()] for name in fixed if name.lower() in known])
+            better = imaged(levelled)
+        except Exception as exc:  # noqa: BLE001 - the phases stand without the amplitudes
+            logger.warning("difmapy: no station amplitudes for the target {} ({})", obs.source, exc)
+        else:
+            if better["dynamic_range"] > after["dynamic_range"] and better["closure_rchisq"] <= before["closure_rchisq"]:
+                report["phases_only"], after, trial = after, better, levelled
+                report["amplitudes"] = {name: float(value) for name, value in levelled.station_gains().items()
+                                        if abs(float(value) - 1.0) > 0.005}
+    report["after"] = after
+    if after["dynamic_range"] <= before["dynamic_range"] or after["closure_rchisq"] > before["closure_rchisq"]:
+        return done(f"it does not help (dynamic range {before['dynamic_range']:.0f} -> {after['dynamic_range']:.0f}, closures "
+                    f"{before['closure_rchisq']:.3g} -> {after['closure_rchisq']:.3g})")
+    if image:
+        obs.auto_mapsize(npix=int(mapsize))
+        obs, info = modelfit_image(obs, image, robust=0.0, **components)
+        if any(shift):
+            _record_shift(info["fits"], shift[0], shift[1])
+        report["phase_referenced"] = info
+    trial.wmodel(str(model_file))
+    table = trial.savecaltable(f"{prefix}.target.G", outformat="CASA", ms=str(parent_ms), since=snapshot, quiet=False,
+                               verbose=False)
+    solint = next(r["solint"] for r in reversed(rounds) if r["accepted"])
+    report.update(used=True, table=str(table.get("path", f"{prefix}.target.G")), solint=solint,
+                  dynamic_range=after["dynamic_range"])
+    levels = ", ".join(f"{name} x{value:.2f}" for name, value in report["amplitudes"].items() if abs(value - 1) > 0.05)
+    levels = f" and station amplitudes ({levels or 'all within 5%'})" if report["amplitudes"] else ""
+    return done(f"{measured}; phases down to {solint}{levels}, dynamic range {before['dynamic_range']:.0f} -> "
+                f"{after['dynamic_range']:.0f}, closures {before['closure_rchisq']:.3g} -> {after['closure_rchisq']:.3g}")
 
 
 #: CLEAN windows (a calibrator's hybrid mapping and every CLEAN image): a box this many beam major axes wide opens
@@ -1243,7 +1491,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
         stability = phase_stability(obs, fast_phase_rms)
         # The model is not the gains', so faster phases cannot spoil it, and the amplitudes are solved on coherent data.
         obs, fast = fast_phase_selfcal(obs, fast_solints, min_improvement=min_improvement,
-                                       max_bad_fraction=max_bad_fraction, refit=False)
+                                       max_bad_fraction=max_bad_fraction, refit=False, limit=fast_phase_rms)
         rounds += fast
         bayes_models = ("current",)
     elif method == "clean":
@@ -1302,7 +1550,8 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     rounds += retry
     stability = stability or phase_stability(obs, fast_phase_rms)
     obs, fast = fast_phase_selfcal(obs, fast_solints, min_improvement=min_improvement,
-                                   max_bad_fraction=max_bad_fraction, refit=method != "clean" and closure is None)
+                                   max_bad_fraction=max_bad_fraction, refit=method != "clean" and closure is None,
+                                   limit=fast_phase_rms)
     rounds += fast
     if stability.get("stations"):
         stability["followed"] = next((r["solint"] for r in reversed(rounds)

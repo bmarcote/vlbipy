@@ -84,6 +84,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | `[calibration.emerlin] enabled`, `hold_reference` | e-MERLIN flux scale on 3C286 (amplitudes only; skipped with fewer than 3 e-MERLIN antennas with data on it); Jb is solved with the outstations unless `hold_reference` |
 | `[phase_referencing] strategy`, `inverse` | how calibrator phases reach targets; inverse phase referencing (`--inverse-phaseref`) |
 | `[phase_referencing] rates`, `max_separation` | `connect`: phases connected between calibrator scans on the turn the median rates predict; targets and check sources further than `max_separation` (10 deg) are not phase-referenced. Only targets and check sources ever take the phase calibrator's solutions |
+| `[selfcal] targets`, `target_min_snr` | `"auto"`: a target with signal-to-noise 20 per scan on its long baselines is self-calibrated on itself (phases, then station amplitudes; closure model; kept only when it helps); its position is that of `images/<code>_<source>.phaseref.fits` |
 | `[selfcal] check_max_separation`, `max_anchor_shift` | check-source refinement from the nearest check source within 1 deg only; a hold of the e-MERLIN amplitudes refused when it moves the rest of the array by more than 20% |
 | `[selfcal] bayes_per_if`, `bayes_if_sigma` | per-station Bayesian gscale with per-subband shrinkage |
 | `[selfcal] transfer_max_misfit` | a fringe finder whose model misses its data by more than this fraction (0.10) keeps its amplitude table; otherwise it goes to every field but the finders solved before it |

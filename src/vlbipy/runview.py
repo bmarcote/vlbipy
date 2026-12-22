@@ -82,6 +82,8 @@ SOURCE_STEP_INFO: dict[str, tuple[str, str]] = {
     "selfcal_": ("Self-calibration", "Images the calibrator and solves the antenna gains against its model, phases "
                  "first and amplitudes after; its targets get the gains."),
     "checkcal_": ("Check source", "Self-calibrates the check source to refine the phases given to the targets."),
+    "targetcal_": ("Target self-calibration", "Self-calibrates, on itself, a target bright enough on its long "
+                   "baselines, on itself."),
     "joint_": ("Joint self-calibration", "Self-calibrates the source together with its other epochs."),
     "clean_": ("Imaging", "Model-fits and images the source at every weighting; the FITS images go to images/."),
 }
@@ -99,7 +101,7 @@ SECTIONS: list[tuple[str, tuple[str, ...]]] = [
                                          "flag_smart_phasecal_reweighted", "third_pass", "flag_edges_final",
                                          "emerlin_scale", "ai_flag_distribution", "flag_smart_target")),
     ("Per-source data", ("split", "flag_phaseref_gaps", "model_pass")),
-    ("Self-calibration and imaging", ("selfcal_", "checkcal_", "joint_", "ampcal", "clean_")),
+    ("Self-calibration and imaging", ("selfcal_", "checkcal_", "targetcal_", "joint_", "ampcal", "clean_")),
     ("Final products", ("epoch_products", "final_plots")),
 ]
 

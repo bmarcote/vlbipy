@@ -3803,12 +3803,16 @@ class CleanNamespace(Namespace):
         split = self.split_ms(src)
         image_dir = Path(obs.work_dir) / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
-        start = ""
-        if str(obs.config.get("selfcal", {}).get("model", "modelfit")).strip().lower() == "closure":
-            start = difmap.closure_model_path(str(Path(obs.work_dir) / "selfcal" / f"{self._code}.{src}"))
+        start, own = "", {}
+        prefix = str(Path(obs.work_dir) / "selfcal" / f"{self._code}.{src}")
+        if any(getattr(table, "step", "") == f"targetcal_{src}" for table in getattr(obs, "gaintables", None) or []):
+            start, own = difmap.target_model_path(prefix), _target_selfcal(prefix)
+        elif str(obs.config.get("selfcal", {}).get("model", "modelfit")).strip().lower() == "closure":
+            start = difmap.closure_model_path(prefix)
         report = difmap.image_source(split, str(image_dir / f"{self._code}_{src}"), robust_values=robust_values,
                                      average_channels=bool(img_cfg.get("average_channels", True)),
                                      start_model=start, **settings, **_search_settings(img_cfg))
+        report["self_calibration"] = own
         _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
         return [_image_from_difmap(src, info, weighting) for info in report["images"].values()]
 
@@ -3861,6 +3865,19 @@ def _search_settings(img_cfg: dict) -> dict:
             "recentre_min_beams": float(img_cfg.get("recentre_min_beams", 10.0))}
 
 
+def _target_selfcal(prefix: str) -> dict:
+    """What the image record of a self-calibrated target keeps of its session (``<prefix>.target.json``): the
+    signal-to-noise it was decided on, the shortest interval solved and the phase-referenced image, whose model has
+    the position of the source."""
+    try:
+        report = json.loads(Path(f"{prefix}.target.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not report.get("used"):
+        return {}
+    return {key: report.get(key) for key in ("snr", "solint", "phase_referenced")}
+
+
 def _write_image_report(path: Path, report: dict, settings: Optional[dict] = None) -> None:
     """Save what imaging a source with difmapy found, as JSON (``images/<code>_<source>.search.json``).
 
@@ -3877,7 +3894,9 @@ def _write_image_report(path: Path, report: dict, settings: Optional[dict] = Non
     Path(path).write_text(json.dumps({"search": report.get("search") or {},
                                       "shift_mas": report.get("shift_mas", [0, 0]),
                                       "images": images, "model": model,
-                                      "imaging": method_keywords(settings) if settings else {}},
+                                      "imaging": method_keywords(settings) if settings else {},
+                                      **({"self_calibration": report["self_calibration"]}
+                                         if report.get("self_calibration") else {})},
                                      indent=2, default=str), encoding="utf-8")
 
 
@@ -4192,12 +4211,12 @@ class SelfcalNamespace(Namespace):
                     sum(r["accepted"] for r in rounds), " -> ".join(t.cal_type for t in obs.gaintables))
         return result
 
-    def _warn_fast_phases(self, src: str, stability: dict, transfer: bool) -> None:
+    def _warn_fast_phases(self, src: str, stability: dict, transfer: bool, target: bool = False) -> None:
         """Record, as anomalies, the stations whose phase moves within the scans of ``src`` faster than it is solved."""
         from ..comments import fast_phase_text
         for name, found in (stability.get("stations") or {}).items():
             message = (f"{self._code}: antenna {name} "
-                       f"{fast_phase_text(src, found, str(stability.get('followed') or ''), transfer)}")
+                       f"{fast_phase_text(src, found, str(stability.get('followed') or ''), transfer, target)}")
             if not any(message in said for said in warnings.summary()):      # the model pass solves the source again
                 warnings.anomaly(message)
 
@@ -4282,6 +4301,8 @@ class SelfcalNamespace(Namespace):
             # after them, correct DATA as they read it, which costs the same reads as CORRECTED_DATA would.
             # Writing the column cost an EVN experiment 20 min (35 GB read, 23 GB written) that nothing used;
             # [calibration].write_corrected = true writes it at the end of the run, for work by hand in CASA.
+            # The targets' own tables were solved on the calibration before this one: they are solved again at the end.
+            obs.drop_gaintables({f"targetcal_{s.name}" for s in obs.sources.targets})
             obs.calibrate.apply(force=True, defer=True)
             # The targets carry their final calibration now: their own outliers go before the split.
             if obs.flag.smart_enabled():
@@ -4298,9 +4319,96 @@ class SelfcalNamespace(Namespace):
             if self._amplitude_from_calibrators(with_data, finders, references, force=force):
                 obs.calibrate.apply(force=True, defer=True)
                 obs.export.per_source(force=True, update=True)
+            self._self_calibrate_targets(with_data, finders + references)
             if emerlin_antennas(obs):
                 obs.calibrate.emerlin_check(stage="selfcal")
         return results
+
+    def _targets_mode(self):
+        """``[selfcal].targets``: "auto", True or False."""
+        value = self._config().get("targets", "auto")
+        text = str(value).strip().lower()
+        if text in ("auto", "true", "on", "yes", "false", "off", "no"):
+            return "auto" if text == "auto" else text in ("true", "on", "yes")
+        raise ValueError(f"[selfcal].targets must be \"auto\", true or false, not {value!r}")
+
+    def _self_calibrate_targets(self, with_data: set, solved: list) -> dict:
+        """Self-calibrate every target bright enough on itself (:meth:`target`), and bring their splits up to date.
+
+        After everything that comes from the calibrators: what is left on a target is what the phase referencing
+        got wrong in its direction. ``solved`` sources (the calibrators; the targets with inverse phase referencing) have
+        had their session. Check sources stay phase-referenced: they are the check. Returns ``{target: report}``.
+        """
+        from ..errors import StaleCalibrationError
+        from ..solvers.phase_centres import load_record
+        obs = self._obs
+        mode = self._targets_mode()
+        if mode is False:
+            return {}
+        centres = load_record(obs.work_dir) or {}                     # they follow the target of their pointing
+        names = [s.name for s in obs.sources.targets if s.name in with_data and s.name not in solved
+                 and s.name not in centres]
+        reports: dict = {}
+        for name in names:
+            try:
+                reports[name] = self.target(name, mode=mode, update=False)
+            except StaleCalibrationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the target keeps its phase-referenced calibration
+                obs._state.mark_failed(f"targetcal_{name}", str(exc))
+                warnings.warn(f"{self._code}: could not self-calibrate the target {name} ({exc}); it keeps its "
+                              "phase-referenced calibration")
+        used = [name for name, report in reports.items() if report.get("used")]
+        if used:
+            obs.calibrate.apply(force=True, defer=True)
+            obs.export.per_source(force=True, sources=used, update=True)
+        return reports
+
+    def target(self, target: TargetLike = None, *, mode=True, update: bool = True) -> dict:
+        """Self-calibration of a phase-referenced target on itself (:func:`vlbipy.backends.difmap.calibrate_target`):
+        phases, then one amplitude per antenna and subband (``[selfcal].target_amplitude``).
+
+        ``mode`` True does it whatever the target's brightness, "auto" only with ``[selfcal].target_min_snr`` (20) on
+        its long baselines in one scan; it is kept only when it helps. The table (``selfcal_<target>``) is applied to
+        this target only and, with ``update``, to its split. The phase-referenced image, which has its position, is
+        kept as ``images/<code>_<target>.phaseref.fits``. Returns the report (``used``, ``reason``, ``snr``, ...).
+        """
+        from ..backends import difmap
+        obs = self._obs
+        name = self._resolve_source_name(target) if target is not None else obs.sources.targets[0].name
+        step, cfg, img_cfg = f"targetcal_{name}", self._config(), obs.config.get("imaging", {})
+        # Solved again: from data without its own table.
+        again = bool(obs.drop_gaintables({step}))
+        if again:
+            obs.calibrate.apply(force=True, field=name, defer=True)
+        split = obs.clean.split_ms(name, force=again)
+        out_dir, image_dir = Path(obs.work_dir) / "selfcal", Path(obs.work_dir) / "images"
+        for directory in (out_dir, image_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        image = image_dir / f"{self._code}_{name}.phaseref.fits"
+        image.unlink(missing_ok=True)
+        settings = difmap.imaging_settings(img_cfg)
+        report = difmap.calibrate_target(
+            split, str(self._backend.ms_path(self._code)), str(out_dir / f"{self._code}.{name}"), mode=mode,
+            min_snr=float(cfg.get("target_min_snr", difmap.TARGET_MIN_SNR)), image=str(image),
+            fast_solints=tuple(cfg.get("fast_solints", difmap.FAST_SOLINTS) or ()),
+            fast_phase_rms=float(cfg.get("fast_phase_rms", difmap.FAST_PHASE_RMS) or difmap.FAST_PHASE_RMS),
+            min_improvement=float(cfg.get("min_improvement", 0.002)),
+            max_bad_fraction=float(cfg.get("max_bad_fraction", 0.25)),
+            amplitude=bool(cfg.get("target_amplitude", True)), prior_sigma=float(cfg.get("prior_sigma", 0.1)),
+            if_sigma=float(cfg.get("bayes_if_sigma", 0.1) or 0.0) or None, fixed=tuple(emerlin_antennas(obs)),
+            workers=cfg.get("workers") or None,
+            **{key: settings[key] for key in ("max_components", "component_sigma", "component_improvement")},
+            **_search_settings(img_cfg))
+        if report.get("used") and Path(report["table"]).is_dir():
+            obs.add_gaintable(CalTable(cal_type=f"selfcal_{name}", path=report["table"], field=name, gainfield=name,
+                                       interp="linear", apply_to=name, snr=0.0), step)
+            self._warn_fast_phases(name, report.get("phase_stability") or {}, False, target=True)
+            if update:
+                obs.calibrate.apply(force=True, defer=True)
+                obs.export.per_source(force=True, sources=[name], update=True)
+        obs._state.mark_complete(step, outputs=[t.path for t in obs.gaintables if t.step == step] or [report["reason"]])
+        return report
 
     def _amplitude_from_calibrators(self, with_data: set, finders: list, references: list, *,
                                     force: bool = False) -> bool:

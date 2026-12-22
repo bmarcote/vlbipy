@@ -724,16 +724,19 @@ def _time_of_day(seconds) -> str:
     return "?" if value is None else f"{int(value // 3600) % 24:02d}:{int(value % 3600 // 60):02d}"
 
 
-def fast_phase_text(source: str, found: dict, followed: str = "", transfer: bool = False) -> str:
+def fast_phase_text(source: str, found: dict, followed: str = "", transfer: bool = False, target: bool = False) -> str:
     """Words for an antenna whose phase moves within the scans of ``source`` (an entry of ``phase_stability``).
 
     ``followed`` is the interval the self-calibration of the source itself followed it with ("" when it did not) and
-    ``transfer`` whether the phases of the source calibrate the targets.
+    ``transfer`` whether the phases of the source calibrate the targets; ``target``: the source is one itself.
     """
     many, scans = int(found.get("scans_over") or 0), int(found.get("scans") or 0)
     text = (f"phase moves too fast: by up to {_finite(found.get('phase_range')) or 0.0:.0f} deg within one scan of {source} "
             f"({_finite(found.get('phase_rms')) or 0.0:.0f} deg rms, {_time_of_day(found.get('start'))}-"
             f"{_time_of_day(found.get('stop'))} UTC; {many} of its {scans} scan{'s' if scans != 1 else ''} there). ")
+    if target:
+        return text + (f"It was followed with {followed} solutions" if followed else
+                       "It was not corrected: expect stripes from this antenna in the image")
     if transfer:
         text += ("One solution per scan cannot follow it: expect lost signal and stripes from this antenna on this "
                  "source and on the targets it calibrates. ")
@@ -753,7 +756,7 @@ def fast_phase_comments(context: dict) -> list[dict]:
         for name, found in (entry.get("stations") or {}).items():
             comments.append(make_comment(
                 "problem", "antenna", fast_phase_text(source, found, str(entry.get("followed") or ""),
-                                                      role == "phasecal") + ".",
+                                                      role == "phasecal", role == "target") + ".",
                 name, data={"kind": "fast_phase", "source": source, "role": role, "antenna": name, **found}))
     return comments
 
@@ -852,6 +855,13 @@ def source_comments(context: dict) -> list[dict]:
                     text += " - low for a calibrator, check its calibration and model"
                     severity = "warning"
             parts.append(text)
+        own = entry.get("self_calibration") or {}
+        if own:
+            snr, before = _finite(own.get("snr")), _finite(own.get("dynamic_range"))
+            parts.append("self-calibrated on the source itself"
+                         + (f" (signal-to-noise {snr:.0f} per scan on its long baselines)" if snr is not None else "")
+                         + (f", SNR {before:.0f} before" if before is not None else "")
+                         + "; its position is that of the phase-referenced image")
         if parts:
             comments.append(make_comment(severity, "result",
                                          f"{entry.get('source', '')} ({role}): {'; '.join(parts)}.", data=data))

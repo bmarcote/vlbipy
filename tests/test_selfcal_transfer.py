@@ -88,6 +88,7 @@ def test_run_all_self_calibrates_the_phase_reference_sources(tmp_path, monkeypat
                receivers=("PC", "CHK") if inverse else ("TGT", "CHK"), inverse=inverse)
     obs.calibrate = SimpleNamespace(apply=lambda **kw: None)
     obs.export = SimpleNamespace(per_source=lambda **kw: {})
+    monkeypatch.setattr(SelfcalNamespace, "_self_calibrate_targets", lambda *a: {})     # tests/test_target_selfcal.py
     sessions = []
     monkeypatch.setattr(SelfcalNamespace, "calibrator", lambda self, name, **kw: sessions.append(name) or name)
     SelfcalNamespace(obs).run_all()
@@ -106,6 +107,7 @@ def test_run_all_carries_on_past_a_calibrator_that_cannot_be_self_calibrated(tmp
     obs = _obs(tmp_path)
     obs.calibrate = SimpleNamespace(apply=lambda **kw: None)
     obs.export = SimpleNamespace(per_source=lambda **kw: {})
+    monkeypatch.setattr(SelfcalNamespace, "_self_calibrate_targets", lambda *a: {})     # tests/test_target_selfcal.py
     failed = {}
     obs._state.mark_failed = lambda step, error: failed.update({step: error})
 

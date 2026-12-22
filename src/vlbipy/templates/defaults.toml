@@ -375,6 +375,12 @@ model = "modelfit"           # what the calibrators are self-calibrated against:
 model_components = 5         # most components of the model the calibrators are self-calibrated against; each
                              # one past the first only when the data ask for it ([imaging].component_sigma and
                              # component_improvement)
+targets = "auto"             # self-calibration of the targets on themselves (phases, then station amplitudes), against a model fitted to their
+                             # closures: "auto" = those with target_min_snr, true = all, false = none. Kept only
+                             # when it helps; positions stay those of the phase-referenced image, which is kept
+target_min_snr = 20.0        # signal-to-noise of one scan that three quarters of the long baselines (beyond half of
+                             # the longest) must exceed for "auto"
+target_amplitude = true      # one amplitude per antenna and subband after the phases, when it beats them alone
 check_refine = true          # phase-self-calibrate a check source detected at check_min_snr and apply its
                              # phases to the targets (its own images stay phase-referenced: the check);
                              # or a list of the check sources allowed to (the others stay pure checks)
