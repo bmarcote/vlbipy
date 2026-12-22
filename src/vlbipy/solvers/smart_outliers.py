@@ -395,6 +395,9 @@ def smart_outliers(ms, *, fields: list[str], column: str = "data", settings=None
     if not timebin > 0:
         raise ValueError(f"smart_outliers: timebin must be positive, not {timebin}")
     if not isinstance(settings, OutlierSettings):
+        settings = dict(settings or {})
+        if not settings.get("closures", True) and not hasattr(OutlierSettings, "closures"):
+            del settings["closures"]                                # a difmapy without that test: nothing to turn off
         settings = OutlierSettings.from_mapping({"align_phases": column == "data", "use_phases": True,
                                                  **dict(settings or {})})
     engine = table_engine()

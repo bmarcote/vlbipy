@@ -4115,7 +4115,11 @@ class SelfcalNamespace(Namespace):
                                             cfg.get("model_components", difmap.DEFAULT_MAX_COMPONENTS)) or 1),
             structure_components=int(cfg.get("structure_components", 3) or 0),
             max_anchor_shift=float(cfg.get("max_anchor_shift", difmap.MAX_ANCHOR_SHIFT) or 0.0),
+            # Only where the phases stay on the source: a transferred phase is interpolated between the scans anyway.
+            fast_solints=() if transfer else tuple(cfg.get("fast_solints", difmap.FAST_SOLINTS) or ()),
+            fast_phase_rms=float(cfg.get("fast_phase_rms", difmap.FAST_PHASE_RMS) or difmap.FAST_PHASE_RMS),
             **{**_search_settings(img_cfg), **kwargs})
+        self._warn_fast_phases(src, report.get("phase_stability") or {}, transfer)
         _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
         apply_to = self._apply_to(src)
         # The time-dependent amplitude curve of a calibrator corrects that calibrator. It goes to the fields it
@@ -4187,6 +4191,15 @@ class SelfcalNamespace(Namespace):
         logger.info("selfcal[{}]: {} accepted round(s); chain is now {}", src,
                     sum(r["accepted"] for r in rounds), " -> ".join(t.cal_type for t in obs.gaintables))
         return result
+
+    def _warn_fast_phases(self, src: str, stability: dict, transfer: bool) -> None:
+        """Record, as anomalies, the stations whose phase moves within the scans of ``src`` faster than it is solved."""
+        from ..comments import fast_phase_text
+        for name, found in (stability.get("stations") or {}).items():
+            message = (f"{self._code}: antenna {name} "
+                       f"{fast_phase_text(src, found, str(stability.get('followed') or ''), transfer)}")
+            if not any(message in said for said in warnings.summary()):      # the model pass solves the source again
+                warnings.anomaly(message)
 
     def _preview(self, src: str, images: list) -> None:
         """Render the robust grid PNG for the difmapy images (best effort)."""

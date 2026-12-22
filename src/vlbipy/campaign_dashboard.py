@@ -33,6 +33,7 @@ from typing import Optional
 
 import numpy as np
 
+from .comments import is_tentative
 from .dashboard import CSS, JS, relative_href
 from .logging_utils import get_logger
 
@@ -621,7 +622,8 @@ def _epoch_colourbar(fig, ax, data: CampaignData) -> None:
 
 def lightcurve_points(data: CampaignData, source: str) -> list[dict]:
     """Per epoch: ``code``, ``year``, ``flux`` (Jy), ``error`` (Jy, statistical and :data:`FLUX_SYSTEMATIC` in
-    quadrature), ``stat`` (Jy) or ``limit`` (Jy, for an epoch the source was not detected in)."""
+    quadrature), ``stat`` (Jy) or ``limit`` (Jy, for an epoch the source was not detected in; ``tentative`` is then the
+    SNR of its peak in the search map when that is a tentative weak detection)."""
     points = []
     for row in data.rows.get(source, []):
         if row.label == "combined":
@@ -635,6 +637,9 @@ def lightcurve_points(data: CampaignData, source: str) -> list[dict]:
             entry.update(flux=flux, stat=stat_err, error=math.hypot(stat_err, FLUX_SYSTEMATIC * flux))
         elif rms:
             entry["limit"] = UPPER_LIMIT_SIGMA * rms
+            search = row.search.get("search") or {}
+            if is_tentative(search):
+                entry["tentative"] = float(search["snr"])
         points.append(entry)
     return points
 
@@ -685,7 +690,8 @@ def render_lightcurves(data: CampaignData) -> str:
             if "flux" in p:
                 value = f'{p["flux"] * scale:.4g} ± {p["error"] * scale:.2g} <span class="muted">(stat. {p["stat"] * scale:.2g})</span>'
             elif "limit" in p:
-                value = f'&lt; {p["limit"] * scale:.3g} <span class="muted">({UPPER_LIMIT_SIGMA:g}σ, not detected)</span>'
+                found = (f'tentative weak detection at {p["tentative"]:.1f}σ' if "tentative" in p else "not detected")
+                value = f'&lt; {p["limit"] * scale:.3g} <span class="muted">({UPPER_LIMIT_SIGMA:g}σ, {found})</span>'
             else:
                 value = "-"
             table_rows.append(f'<tr><td class="ecell"><span class="swatch" style="background:{data.colours[p["code"]]}">'

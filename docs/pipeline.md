@@ -184,7 +184,9 @@ antenna's fault moves all its baselines together, so the medians of
 those parts over its baselines (×√(2n/π)) single out the antenna responsible,
 which is flagged (`antenna_sigma`, 5) over the time and channel range of the
 fault, grown through its rising and decaying edges (`edge_sigma`). A departure
-no antenna explains is flagged on its baseline beyond `baseline_sigma`. The
+no antenna explains is flagged on its baseline beyond `baseline_sigma`; with
+`closures = true` the antenna gains are first solved in every cell, which shows
+errors of single baselines that their antennas' own wander hides. The
 model is refitted until nothing new turns up. An antenna that loses (nearly) a
 whole phase-calibrator scan is also flagged in the target scans next to it.
 

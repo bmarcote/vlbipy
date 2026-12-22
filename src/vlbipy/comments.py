@@ -47,6 +47,10 @@ HEAVY_FLAGGING_EXCESS: float = 0.15
 #: Overall flagged fraction (dead antennas left out when known) from which the flagging is a warning.
 HIGH_FLAGGED_FRACTION: float = 0.5
 
+#: Peak over noise in the search map from which a source below the detection limit is called a tentative weak
+#: detection; only below this is it "not detected".
+TENTATIVE_DETECTION_SIGMA: float = 3.0
+
 #: Fringe SNR below which an antenna counts as not detected in a scan.
 FRINGE_DETECTION_SNR: float = 3.0
 #: Source roles whose scans say something about an antenna: bright enough for every station to fringe.
@@ -102,7 +106,8 @@ RUN_WARNINGS_FILENAME: str = ".run_warnings.json"
 #: Prefix the warning collector puts on a prominent anomaly.
 ANOMALY_PREFIX: str = "ANOMALY: "
 #: Pipeline warnings an antenna rule already words better; dropped for an antenna that rule reported.
-DUPLICATED_WARNINGS: tuple[str, ...] = ("recorded only subband", "of its recorded data flagged")
+DUPLICATED_WARNINGS: tuple[str, ...] = ("recorded only subband", "of its recorded data flagged",
+                                        "phase moves too fast")
 
 #: Width of the ruler of the plain-text block (the same as the widest block of ``summary.md``).
 TEXT_WIDTH: int = 100
@@ -711,6 +716,48 @@ def gain_comments(context: dict) -> list[dict]:
     return comments
 
 
+# -- rules: phases that move within the scans --------------------------------------------------
+
+def _time_of_day(seconds) -> str:
+    """``hh:mm`` of a time of the day in seconds ("?" when unknown)."""
+    value = _finite(seconds)
+    return "?" if value is None else f"{int(value // 3600) % 24:02d}:{int(value % 3600 // 60):02d}"
+
+
+def fast_phase_text(source: str, found: dict, followed: str = "", transfer: bool = False) -> str:
+    """Words for an antenna whose phase moves within the scans of ``source`` (an entry of ``phase_stability``).
+
+    ``followed`` is the interval the self-calibration of the source itself followed it with ("" when it did not) and
+    ``transfer`` whether the phases of the source calibrate the targets.
+    """
+    many, scans = int(found.get("scans_over") or 0), int(found.get("scans") or 0)
+    text = (f"phase moves too fast: by up to {_finite(found.get('phase_range')) or 0.0:.0f} deg within one scan of {source} "
+            f"({_finite(found.get('phase_rms')) or 0.0:.0f} deg rms, {_time_of_day(found.get('start'))}-"
+            f"{_time_of_day(found.get('stop'))} UTC; {many} of its {scans} scan{'s' if scans != 1 else ''} there). ")
+    if transfer:
+        text += ("One solution per scan cannot follow it: expect lost signal and stripes from this antenna on this "
+                 "source and on the targets it calibrates. ")
+    elif followed:
+        text += (f"It was followed on {source} itself with {followed} solutions; on the targets it cannot be: expect lost "
+                 "signal and stripes from this antenna there. ")
+    else:
+        text += f"It was not corrected: expect stripes from this antenna in the image of {source}, and on the targets. "
+    return text + "If the targets show stripes, image them without this antenna"
+
+
+def fast_phase_comments(context: dict) -> list[dict]:
+    """A problem per antenna whose phase moves within the scans of a calibrator faster than it is calibrated."""
+    comments = []
+    for entry in context.get("phase_variations") or []:
+        source, role = entry.get("source", ""), entry.get("role") or "other"
+        for name, found in (entry.get("stations") or {}).items():
+            comments.append(make_comment(
+                "problem", "antenna", fast_phase_text(source, found, str(entry.get("followed") or ""),
+                                                      role == "phasecal") + ".",
+                name, data={"kind": "fast_phase", "source": source, "role": role, "antenna": name, **found}))
+    return comments
+
+
 # -- rules: results ----------------------------------------------------------------------------
 
 def flagging_comments(context: dict) -> list[dict]:
@@ -730,18 +777,28 @@ def flagging_comments(context: dict) -> list[dict]:
                          data=data)]
 
 
+def is_tentative(search: Optional[dict]) -> bool:
+    """Whether a source below the detection limit still has a peak of :data:`TENTATIVE_DETECTION_SIGMA` or more."""
+    snr = _finite((search or {}).get("snr"))
+    return snr is not None and snr >= TENTATIVE_DETECTION_SIGMA and not search.get("detected")
+
+
 def _search_text(search: dict, with_peak: bool) -> str:
     """Words for the result of the source search in the wide dirty map.
 
     ``with_peak`` adds the peak of that map: worth saying only when no CLEAN image statistics are on record.
     """
     snr, fov = _finite(search.get("snr")), _finite(search.get("fov_mas"))
-    if not search.get("detected"):
+    tentative = is_tentative(search)
+    if not search.get("detected") and not tentative:
         field = f"the {fov:.0f} mas search map" if fov is not None else "the search map"
         return f"not detected in {field}" + (f" (brightest peak at {snr:.1f} sigma)" if snr is not None else "")
     offset, beams = _finite(search.get("offset_mas")) or 0.0, _finite(search.get("offset_beams")) or 0.0
     peak = _finite(search.get("peak"))
-    text = f"detected at {snr:.0f} sigma in the search map" if snr is not None else "detected in the search map"
+    if tentative:
+        text = f"tentative weak detection at {snr:.1f} sigma in the search map"
+    else:
+        text = f"detected at {snr:.0f} sigma in the search map" if snr is not None else "detected in the search map"
     text += f" (dirty-map peak {format_flux(peak)}/beam)" if with_peak and peak is not None else ""
     centred = offset < CENTRED_OFFSET_MAS
     text += ", at the phase centre" if centred else f", {offset:.1f} mas ({beams:.1f} beams) from the phase centre"
@@ -761,7 +818,7 @@ def source_comments(context: dict) -> list[dict]:
                 "flux": None, "flux_label": "", "peak": None, "peak_label": "", "offset_mas": _finite((search or {}).get("offset_mas"))}
         if search:
             parts.append(_search_text(search, with_peak=not images))
-            if not search.get("detected"):
+            if not search.get("detected") and not is_tentative(search):
                 severity = "warning"
             data.update(snr=_finite(search.get("snr")), snr_label="peak SNR in the search map")
             if _finite(search.get("peak")) is not None:
@@ -892,7 +949,7 @@ def build_comments(context: dict) -> list[dict]:
     general = (instrumental_delay_comments(context) + gain_comments(context) + flagging_comments(context)
                + source_comments(context) + table_comments(context) + step_comments(context)
                + data_comments(context) + band_comments(context) + gap_comments(context)
-               + fringe_comments(context) + polarization_comments(context))
+               + fringe_comments(context) + polarization_comments(context) + fast_phase_comments(context))
     reported = {c["antenna"] for c in general if c["category"] == "antenna" and c["antenna"]}
     everything = general + pipeline_comments(context, reported)
     order = {a["name"]: index for index, a in enumerate(context.get("antennas") or [])}

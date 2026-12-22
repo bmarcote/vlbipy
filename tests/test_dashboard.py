@@ -798,6 +798,17 @@ def test_result_and_flagging_boxes_carry_the_numbers(tmp_path):
     assert "50.0%" in calibration and "excluding O8" in calibration
 
 
+def test_fast_phases_are_a_red_box_on_every_page():
+    from vlbipy.dashboard import _page
+    ctx = {"project": "x", "observatory": "EVN", "generated_utc": "now", "comments": [
+        {"severity": "problem", "category": "antenna", "antenna": "HH", "text": "phase moves too fast: 48 deg.",
+         "data": {"kind": "fast_phase"}}]}
+    page = _page(ctx, "index", "Overview", [], "<p>body</p>")
+    assert page.index('class="alert"') < page.index("<p>body</p>")
+    assert "Strong warning: the phase of HH changes within the scans" in page and "48 deg." in page
+    assert 'class="alert"' not in _page({**ctx, "comments": []}, "index", "Overview", [], "")
+
+
 def test_antenna_map_places_every_antenna_and_marks_the_ones_without_data():
     """Positions from ITRF, an opening view around the array (also across the date line), light red without data."""
     from vlbipy.dashboard import _antenna_map, _unwrapped_longitudes, geodetic_position

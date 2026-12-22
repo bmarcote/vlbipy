@@ -118,6 +118,9 @@ baseline_sigma = 5.0         # an outlier no antenna explains is flagged on its 
 floor = 0.05                 # amplitude departures below this fraction of the level are never outliers
 phase_floor = 10.0           # nor phase departures below this many degrees
 scan_floor = 0.2             # nor scan levels within this fraction of the trend (gains still to self-calibrate)
+closures = false             # also flag what no antenna gain explains (closure phases and amplitudes of every cell):
+                             # errors of a single baseline or of a few channels on bright sources, 4-11 times
+                             # better found than by baseline_sigma alone (docs/smart_outliers_appendix.md, 7)
 trend_minutes = 60.0         # half-width of the window the trend and the noise follow (elevation timescale)
 full_scan_fraction = 0.9     # a phase-calibrator scan an antenna loses this much of costs it the target scans
                              # next to it (only with [flagging].phaseref_gaps = false)
@@ -332,6 +335,11 @@ minsnr = 0.0                 # keep every solution so weak antennas still appear
 # calibrator (amplitudes + phases -> itself, the targets and the check sources).
 enabled = true
 solints = []                 # phase ladder; empty = 30min, 10min, 5min, scan (+ 2min for scans > 5 min)
+fast_solints = ["2min", "1min", "30s"]  # tried afterwards, within the scans, on a source whose phases are not
+                             # transferred (the fringe finders); [] = never. Phases that move within a scan
+                             # otherwise stay in its data as stripes across the image
+fast_phase_rms = 10.0        # deg; a station whose phase moves by more than this (rms) within a calibrator scan is
+                             # marked in the report (its phases cannot be followed on the targets either)
 min_improvement = 0.002      # a step must lower the weighted chi-squared by this fraction (0.2%)
 max_bad_fraction = 0.25      # ... and fail in at most this fraction of its solution bins
 bayes_models = ["current", "gauss1", "gauss2", "gauss3"]  # source models weighed by the Bayesian gscale

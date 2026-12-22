@@ -29,7 +29,8 @@ from loguru import logger
 
 # The thresholds shared with the general comments are defined once, in vlbipy.comments.
 from .comments import (FRINGE_DETECTION_SNR, GAIN_BAD_DEVIATION, GAIN_DECIMALS, GAIN_WARN_DEVIATION,
-                       NO_DATA_FLAGGED_FRACTION, build_comments, group_comments, load_run_warnings)
+                       NO_DATA_FLAGGED_FRACTION, TENTATIVE_DETECTION_SIGMA, build_comments, group_comments,
+                       join_names, load_run_warnings)
 from .diagnostics import sexagesimal
 from .solvers.phase_centres import load_record as load_phase_centres
 
@@ -53,7 +54,8 @@ SCAN_CELL_STATES: dict[str, tuple[str, str]] = {
     "unsurveyed": ("sg-data", "data, no fringe search on this scan"),
 }
 
-#: Peak-to-noise ratio in the search map from which a source counts as detected.
+#: Peak-to-noise ratio in the search map from which a source counts as detected; from ``TENTATIVE_DETECTION_SIGMA``
+#: up to it, it is a tentative weak detection.
 SOURCE_DETECTION_SIGMA = 8.0
 
 #: Display names of the source roles (``SourceType`` values), used as card titles.
@@ -1088,6 +1090,19 @@ def _source_results(work_dir: Path, project_code: str, sources: list[dict]) -> l
     return results
 
 
+def _phase_variations(work_dir: Path, project_code: str, sources: list[dict]) -> list[dict]:
+    """The antennas whose phase moves within the scans of each self-calibrated source (``phase_stability`` of its
+    report): ``{"source", "role", "followed", "stations"}`` per source that has any."""
+    found = []
+    for source in sources:
+        report = _read_json_object(Path(work_dir) / "selfcal" / f"{project_code}.{source['name']}.json")
+        stability = report.get("phase_stability") or {}
+        if stability.get("stations"):
+            found.append({"source": source["name"], "role": source.get("type", "other"),
+                          "followed": str(stability.get("followed") or ""), "stations": stability["stations"]})
+    return found
+
+
 def collect(obs, *, flag_statistics: Optional[dict] = None) -> dict:
     """Gather everything the dashboard renders into one JSON-serialisable dict.
 
@@ -1199,6 +1214,7 @@ def collect(obs, *, flag_statistics: Optional[dict] = None) -> dict:
     context["polarization_snr"] = _polarization_snr(survey, metadata)
     context["steps"] = _step_statuses(observation)
     context["source_results"] = _source_results(Path(observation.work_dir), observation.project_code, sources)
+    context["phase_variations"] = _phase_variations(Path(observation.work_dir), observation.project_code, sources)
     context["run_warnings"] = load_run_warnings(Path(observation.work_dir), observation.project_code)
     context["comments"] = build_comments(context)
     return context
@@ -1321,6 +1337,11 @@ tr.hl td{background:var(--panel2);background:color-mix(in srgb,var(--accent) 14%
   border-color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,var(--border));
   color:var(--warn);color:color-mix(in srgb,var(--warn) 50%,var(--ink))}
 .card.warning .kicker,.card.warning .big{color:var(--warn)}
+.alert{margin:0 0 22px;padding:14px 18px;border:2px solid var(--crit);border-radius:10px;color:var(--ink);
+  background:var(--panel2);background:color-mix(in srgb,var(--crit) 16%,var(--panel))}
+.alert-title{font-weight:700;font-size:16px;color:var(--crit)}
+.alert ul{margin:8px 0 0;padding-left:20px}
+.alert li{margin:4px 0}
 .card.problem{background:var(--panel2);background:color-mix(in srgb,var(--crit) 12%,var(--panel));
   border-color:var(--crit);border-color:color-mix(in srgb,var(--crit) 55%,var(--border));
   color:var(--crit);color:color-mix(in srgb,var(--crit) 50%,var(--ink))}
@@ -1622,7 +1643,7 @@ def _page(ctx: dict, page: str, title: str, sections: list[tuple[str, str]], bod
   <p class="eyebrow">{escape(ctx["observatory"])} · {code}</p>
   <h1>{escape(title)}</h1>
   <p class="sub">Generated {escape(ctx["generated_utc"])}. Click any plot to enlarge.</p>
-  {body}
+  {_fast_phase_alert(ctx)}{body}
 </main>
 </div>
 <div class="lb" id="lb"><img id="lbimg" alt=""><div class="cap" id="lbcap"></div></div>
@@ -2102,6 +2123,18 @@ def _results_section(ctx: dict) -> str:
     cards = [_result_card(c, roles) for c in results]
     return (f'<div class="cards results">{"".join(cards)}</div>' if cards
             else '<p class="empty">No source has been imaged yet.</p>')
+
+
+def _fast_phase_alert(ctx: dict) -> str:
+    """The red box at the top of the pages: antennas whose phase moves faster than the calibration follows ("" if none)."""
+    found = [c for c in ctx.get("comments") or [] if (c.get("data") or {}).get("kind") == "fast_phase"]
+    if not found:
+        return ""
+    names = list(dict.fromkeys(c["antenna"] for c in found))
+    rows = "".join(f'<li><b class="mono">{escape(c["antenna"])}</b>: {escape(c["text"])}</li>' for c in found)
+    return (f'<div class="alert" role="alert"><div class="alert-title">&#9888; Strong warning: the phase of '
+            f'{escape(join_names(names))} changes within the scans, faster than the calibration follows</div>'
+            f'<ul>{rows}</ul></div>')
 
 
 def render_overview(ctx: dict, html_dir: Path) -> str:
@@ -2786,7 +2819,8 @@ def render_final_data(ctx: dict, html_dir: Path, plot_root: Path, image_root: Pa
     summary = _section("results", "Results", _results_section(ctx),
                        f"Every imaged source: its peak brightness (mJy/beam) with the SNR of its CLEAN image under it (peak / rms; "
                        f"else the search map's). The brightness is '-' below SNR {RESULT_MIN_SNR:g} and orange below "
-                       f"{RESULT_SOLID_SNR:g}; detected above {SOURCE_DETECTION_SIGMA:g} sigma in the search map.")
+                       f"{RESULT_SOLID_SNR:g}. Search map: detected from {SOURCE_DETECTION_SIGMA:g} sigma, a tentative weak "
+                       f"detection from {TENTATIVE_DETECTION_SIGMA:g} to {SOURCE_DETECTION_SIGMA:g}.")
     if not tabs:
         body = summary + _section("final", "Per-source products",
                                   '<p class="empty">No final data products available yet.</p>',

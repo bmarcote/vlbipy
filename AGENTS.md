@@ -542,6 +542,13 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
 - Do not refit it to the visibilities between the gain solves (that puts the station errors back), and do not give it
   fewer components than `[selfcal].model_components`: the model pass asks for 3, 3C345 then has a reduced closure
   chi-squared of 20 and T6 x5.8 (`_model_calibration` takes the larger number, `CLOSURE_MAX_RCHISQ` refuses the rest).
+- Closures are blind to what closes: HH's phase went -31 -> +20 -> -29 deg within one 5-min scan of 3C345 (RSM07) with a
+  closure chi-squared of 0.4 on its baselines, and put stripes across the image. One solution per scan cannot follow it,
+  and the ladder stops at its first useless step. `fast_phase_selfcal` tries 2min/1min/30s whatever the step before gave,
+  only on sources whose phases stay local; `phase_stability` (difmapy `station_variations`) names such stations and
+  the report shows them in a red box on every page (`comments.fast_phase_comments`, data kind `fast_phase`).
+- `drop_unrepeated` (closure mode) leaves out components whose flux differs between independent parts of the data. The
+  limit, 12, was set on six calibrators against public VLBA maps; the default mode's models fail it often.
 - Judge a self-calibration by `obs.closure_stats()`, not by the visibility chi-squared: only the first cannot be
   improved by the gains.
 

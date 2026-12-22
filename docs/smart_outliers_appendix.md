@@ -258,7 +258,41 @@ are radii with the same tail probability as the 1-D sigmas (`sigma_radius`):
 - **PC → target extension:** the extension of a lost phase-calibrator scan to the target scans next to
   it is tested on synthetic data only.
 
-## 7. Reproducing
+## 7. Closure invariants instead of, or on top of, amplitudes and phases
+
+The closure invariants (closure phases and closure amplitudes as complex numbers) do not change with any
+antenna gain. Two ways of using them were tested, on raw and calibrated grids of RSM07, ES123A and ES116A
+(8 sources and stages), with faults injected into the real data. Their information was taken with Gaussian
+noise: the antenna gains are solved in every cell and what is left on each baseline is tested
+(`difmapy/closing.py`).
+
+| Injected fault, share of its cells found | Today | Closures alone | Today + closures (`closures = true`) |
+|---|---|---|---|
+| Antenna phase jump, 60° (bright grids) | 79–100% | 23–57% | as today |
+| Antenna amplitude drop, 20% (bright grids) | 71–100% | 1–19% | as today |
+| Antenna slewing onto the source (bright grids) | 84–100% | 0–3% | as today |
+| Interference on all baselines of an antenna | 48–99% | 68–100% | 63–100% |
+| Interference in one channel block of an antenna | 27–97% | 52–100% | 42–100% |
+| One baseline, 30% error | 6–16% | 44–98% | 57–99% |
+
+- **Not instead.** A drop, a jump or slewing of an antenna closes: the invariants do not change. Those are the
+  faults that matter most here.
+- **On top, yes.** Nothing found today is lost, and errors of a single baseline are found 4 to 11 times more
+  often. The wander of the two antennas, which hides them in time, is gone from what is tested.
+- **No new false alarms.** Clean synthetic data gain at most 0.006%; the real grids 0.01–0.04%. A first version lost up
+  to 2% of faint clean data (signal-to-noise about 1 per cell): antennas whose gain is not measured to 15 sigma in a cell
+  are not tested, so faint sources gain nothing from it.
+- **These data have very few such errors.** Of the cells it adds on the real grids, the other hand, not used, shows
+  an outlier in 0–9% (chance: 1–3%). It is an insurance against interference and correlator faults, not a cure for
+  RSM07.
+- **Cost:** half as long again as the antenna test (7 s for 362,000 cells).
+
+**A weakness of the antenna test it brought up.** The statistic takes the baselines of an antenna as independent, but its
+own phase wander is common to all of them. On clean synthetic data with phases that wander by 4° per 15-s bin
+nothing is flagged; at 10° per bin, 6–16% of the good data are, at 20° nearly half. Measuring each antenna's own
+scatter halves that without losing faults, but does not remove it. Not changed yet.
+
+## 8. Reproducing
 
 The grids come from `build_grid` in `vlbipy.solvers.smart_outliers` and are compared with
 `difmapy.outliers.find_outliers`:

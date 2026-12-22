@@ -350,7 +350,10 @@ def test_source_results_combine_the_search_and_the_clean_image():
         {"source": "FF", "role": "fringefinder", "search": None,
          "images": [{"robust": 0.0, "peak": 3.24e-3, "rms": 1.47e-4, "dynamic_range": 22.0}]},
         {"source": "CHK", "role": "checksource", "images": [],
-         "search": {"detected": False, "recentred": False, "snr": 4.2, "peak": 1e-4, "fov_mas": 1000.0}}]
+         "search": {"detected": False, "recentred": False, "snr": 2.8, "peak": 1e-4, "fov_mas": 1000.0}},
+        {"source": "WK", "role": "target", "images": [],
+         "search": {"detected": False, "recentred": False, "snr": 5.1, "peak": 1e-4, "fov_mas": 1000.0,
+                    "offset_mas": 40.0, "offset_beams": 8.0}}]
     comments = cm.source_comments(context([], source_results=results))
     assert texts(comments) == [
         "TGT (target): detected at 27 sigma in the search map (dirty-map peak 136 uJy/beam), 120.0 mas (41.0 beams) "
@@ -359,8 +362,27 @@ def test_source_results_combine_the_search_and_the_clean_image():
         "136 mJy/beam, rms 62.3 uJy/beam, SNR 2175.",
         "FF (fringefinder): CLEAN image (robust 0): peak 3.24 mJy/beam, rms 147 uJy/beam, SNR 22 - low for "
         "a calibrator, check its calibration and model.",
-        "CHK (checksource): not detected in the 1000 mas search map (brightest peak at 4.2 sigma)."]
-    assert [c["severity"] for c in comments] == ["note", "note", "warning", "warning"]
+        "CHK (checksource): not detected in the 1000 mas search map (brightest peak at 2.8 sigma).",
+        "WK (target): tentative weak detection at 5.1 sigma in the search map (dirty-map peak 100 uJy/beam), 40.0 mas "
+        "(8.0 beams) from the phase centre."]
+    assert [c["severity"] for c in comments] == ["note", "note", "warning", "warning", "note"]
+
+
+FAST = {"phase_rms": 15.1, "phase_range": 47.6, "start": 2580.0, "stop": 2880.0, "scans_over": 1, "scans": 2}
+
+
+def test_an_antenna_whose_phase_moves_within_the_scans_is_a_problem_said_once():
+    message = "antenna HH " + cm.fast_phase_text("3C345", FAST, "30s")
+    ctx = context([antenna(a) for a in ARRAY] + [antenna("HH")],
+                  phase_variations=[{"source": "3C345", "role": "fringefinder", "followed": "30s", "stations": {"HH": FAST}}],
+                  run_warnings=[run_warning(message, anomaly=True)])
+    found = [c for c in cm.build_comments(ctx) if c["antenna"] == "HH"]
+    assert len(found) == 1 and found[0]["severity"] == "problem" and found[0]["data"]["kind"] == "fast_phase"
+    assert ("phase moves too fast: by up to 48 deg within one scan of 3C345 (15 deg rms, 00:43-00:48 UTC; 1 of its 2 "
+            "scans there). It was followed on 3C345 itself with 30s solutions; on the targets it cannot be") in found[0]["text"]
+    assert "the targets it calibrates" in cm.fast_phase_text("PC", FAST, "", True)
+    assert "It was not corrected" in cm.fast_phase_text("3C345", FAST)
+    assert cm.fast_phase_comments(context([])) == []
 
 
 def test_poor_tables_and_failed_steps_are_reported():

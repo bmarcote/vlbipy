@@ -50,6 +50,15 @@ logger = get_logger()
 
 #: Default phase-only self-cal ladder (difmapy solint strings), long to short.
 DEFAULT_SOLINTS = ("30min", "10min", "5min", "scan")
+#: Shorter intervals tried after the ladder on a source whose phases stay its own (:func:`fast_phase_selfcal`).
+FAST_SOLINTS = ("2min", "1min", "30s")
+#: A station whose phase moves by more than this (deg rms) within a scan is reported: 1.5% of the amplitude of a scan
+#: is lost, and what is left puts stripes across the image (RSM07 3C345: HH 15 deg, half of the image noise).
+FAST_PHASE_RMS = 10.0
+#: A component of a model whose flux, measured in independent parts of the data, is less than this many times its
+#: error is not of the source (difmapy ``component_check``). On six EVN calibrators the components VLBA images do not
+#: show reached 4 to 11, those they confirm 10 to 130.
+MIN_REPEAT = 12.0
 #: A closure model with a larger chi-squared per closure (1% error floor) is not used.
 CLOSURE_MAX_RCHISQ = 5.0
 #: difmap's mask of the free parameters of a circular Gaussian: flux (1), position (2) and width (4).
@@ -221,6 +230,73 @@ def phase_selfcal(obs, solints: list[str], *, min_improvement: float = 0.002,
                 break
         obs = trial
     return obs, rounds
+
+
+def fast_phase_selfcal(obs, solints=FAST_SOLINTS, *, min_improvement: float = 0.002, max_bad_fraction: float = 0.25,
+                       refit: bool = True) -> tuple[object, list[dict]]:
+    """Phase self-calibration within the scans, for a source whose phases are applied to itself only.
+
+    :func:`phase_selfcal` ends with one solution per scan, and at the first step that brings nothing: a phase that is
+    right on average but moves within the scan is never followed (RSM07 3C345: HH went from -31 to +20 and back to -29
+    deg in one 5-min scan; half of the image noise). Here every interval is tried whatever the one before gave. As
+    more solutions always lower chi-squared, also on noise, a step has to lower it by ``min_improvement`` plus twice
+    the share of the data its solutions use up. A step with too many failed solutions ends the series.
+    """
+    rounds: list[dict] = []
+    for solint in solints:
+        trial = obs.copy()
+        report = trial.selfcal(phase=True, amp=False, solint=solint, quiet=False, verbose=False)
+        before, after = float(report["fit_before"]["chisq"]), float(report["fit_after"]["chisq"])
+        improvement = (before - after) / before if before > 0 else 0.0
+        bad, nbins = _bad_fraction(report), int(report.get("nbins", 0))
+        numbers = float(report["fit_after"].get("nvis", 0) or 0) * 2.0
+        needed = min_improvement + (2.0 * nbins * (len(obs.antennas) - 1) / numbers if numbers else 0.0)
+        accepted = improvement >= needed and bad <= max_bad_fraction and math.isfinite(after)
+        rounds.append({"solint": solint, "chisq_before": before, "chisq_after": after, "improvement": improvement,
+                       "nbins": nbins, "nbadsol": int(report.get("nbadsol", 0)), "bad_fraction": bad,
+                       "accepted": accepted, "stage": "within the scans"})
+        logger.info("difmapy selfcal phase solint={} within the scans: chisq {:.4g} -> {:.4g} ({:+.1%}, {:.1%} needed), "
+                    "{} bad of {} bins -> {}", solint, before, after, -improvement, needed, rounds[-1]["nbadsol"],
+                    nbins, "accepted" if accepted else "rejected")
+        if bad > max_bad_fraction:
+            break
+        if not accepted:
+            continue
+        if refit:
+            try:
+                _checked_modelfit(trial.modelfit(quiet=False, verbose=False))
+            except BackendError:
+                rounds[-1].update(accepted=False, reason="modelfit refit failed")
+                continue
+        obs = trial
+    return obs, rounds
+
+
+def phase_stability(obs, limit: float = FAST_PHASE_RMS) -> dict:
+    """The stations whose phase moves by more than ``limit`` (deg rms) within a scan, against the model of ``obs``.
+
+    What one solution per scan cannot follow. Returns ``limit``, ``scans`` (compared) and ``stations``: per station,
+    of its worst scan ``phase_rms`` and ``phase_range`` (deg), ``start`` and ``stop`` (seconds of the day, UTC), and
+    ``scans_over`` / ``scans``. Empty with a difmapy without ``station_variations`` or data without closures.
+    """
+    if not hasattr(obs, "station_variations"):
+        return {}
+    try:
+        found = obs.station_variations(quiet=False, verbose=False)
+    except ValueError as exc:
+        logger.info("difmapy: the phases of {} within its scans were not measured ({})", obs.source, exc)
+        return {}
+    stations: dict[str, dict] = {}
+    for name in dict.fromkeys(row["station"] for row in found):
+        rows = [row for row in found if row["station"] == name]
+        # A faint source shows its noise: the variation has to stand well above that of one value.
+        over = [row for row in rows if row["phase_rms"] > max(float(limit), 3.0 * row["phase_error"])]
+        if over:
+            worst = max(over, key=lambda row: row["phase_rms"])
+            stations[name] = {"phase_rms": worst["phase_rms"], "phase_range": worst["phase_range"],
+                              "start": worst["start"] % 86400.0, "stop": worst["stop"] % 86400.0,
+                              "scans_over": len(over), "scans": len(rows)}
+    return {"limit": float(limit), "scans": len({row["start"] for row in found}), "stations": stations}
 
 
 def amplitude_calibration(obs, prefix: str, parent_ms: str, *, models=("current", "gauss1", "gauss2", "gauss3"),
@@ -1016,6 +1092,41 @@ def _better_start(obs, start_model: str, options: dict):
     return trial if better else obs
 
 
+def drop_unrepeated(obs, minimum: float = MIN_REPEAT) -> tuple[object, list[dict]]:
+    """``obs`` without the model components that are not in all of its data, the rest fitted again.
+
+    A fit of the visibilities puts components also where an error asks for them. Each one's flux is measured on its
+    own in independent parts of the data (difmapy ``component_check``: blocks of time, halves of the IFs, the station
+    gains free); one whose mean is less than ``minimum`` times its error, as the scatter between the parts gives it,
+    goes, the worst first. The brightest always stays. RSM07 J1848+3219: the jet component 8 mas north has 20-31 mJy
+    in every part (19 sigma), the "component" 9 mas east -0.3 to 6.7 mJy (6.5 sigma; not in VLBA images).
+    Returns the observation and the components taken out.
+    """
+    dropped: list[dict] = []
+    while hasattr(obs, "component_check") and len(obs.model) > 1:
+        try:
+            checked = obs.component_check(quiet=False, verbose=False)
+        except ValueError as exc:
+            logger.info("difmapy: the components of {} were not compared between parts of its data ({})", obs.source, exc)
+            break
+        brightest = max(range(len(checked)), key=lambda i: checked[i]["flux"])
+        worst = min((i for i in range(len(checked)) if i != brightest), key=lambda i: checked[i]["repeat"])
+        if not checked[worst]["repeat"] < minimum:
+            break
+        trial = obs.copy()
+        trial._replace_model([component for i, component in enumerate(obs.model) if i != worst])
+        try:
+            _checked_modelfit(trial.modelfit(quiet=False, verbose=False))
+        except BackendError:
+            break
+        dropped.append(checked[worst])
+        logger.info("difmapy: component of {:.3g} Jy at ({:+.1f}, {:+.1f}) mas of {} left out: its flux is not the same "
+                    "in all parts of the data ({} mJy)", checked[worst]["flux"], checked[worst]["x"], checked[worst]["y"],
+                    obs.source, ", ".join(f"{1e3 * value:.3g}" for value in checked[worst]["parts"]))
+        obs = trial
+    return obs, dropped
+
+
 def closure_model(obs, max_components: int) -> Optional[dict]:
     """Give ``obs`` the model difmapy fits with the station gains eliminated (``closurefit``), held fixed: the gains
     solved next are then those of a model they had no part in. None (and the model as it was) when the data have no
@@ -1052,7 +1163,8 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                      fix_stage1: bool = True, bayes_per_if: bool = True, bayes_if_sigma: Optional[float] = 0.1,
                      time_amplitude: str = "scan",
                      time_amplitude_min_improvement: float = 0.01, model_components: int = 1,
-                     self_model: str = "modelfit", structure_components: int = 0, max_anchor_shift: float = MAX_ANCHOR_SHIFT,
+                     self_model: str = "modelfit", structure_components: int = 0,
+                     max_anchor_shift: float = MAX_ANCHOR_SHIFT, fast_solints=(), fast_phase_rms: float = FAST_PHASE_RMS,
                      **imaging_kwargs) -> dict:
     """Full difmapy calibrator sequence: model, phase ladder, amplitude gains, phase ladder again, images, tables.
 
@@ -1075,6 +1187,10 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     against them, so the phases (and the amplitude gains after them) no longer absorb the structure of the source.
     ``structure_components`` > 1 fits such a model at the end without using it, as a measurement of the structure
     (``report["structure_model"]``: its components, reduced chi-squared and that of the model used).
+
+    ``fast_solints`` are the intervals tried within the scans at the end (:func:`fast_phase_selfcal`): for a source
+    whose phases are applied to itself only. ``report["phase_stability"]`` names the stations whose phase moves within
+    the scans (:func:`phase_stability`), measured before those solutions and, as ``left``, after them.
     """
     obs = load(split_ms, average_channels=True)
     known = {a.lower(): a for a in obs.antennas}
@@ -1114,7 +1230,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     clean_options = {"threshold_sigma": float(imaging_kwargs.get("threshold_sigma", 3.0)),
                      "window_sigma": float(imaging_kwargs.get("component_sigma", 5.0)),
                      "gain": float(imaging_kwargs.get("gain", 0.05)), "niter": int(imaging_kwargs.get("niter", 4000))}
-    hybrid = {}
+    hybrid, stability = {}, {}
     closure = None
     if str(self_model).strip().lower() == "closure" and method != "clean":
         closure = closure_model(obs, int(model_components))
@@ -1124,6 +1240,11 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
         for r in stage3:
             r["stage"] = "closure model"
         rounds += stage3
+        stability = phase_stability(obs, fast_phase_rms)
+        # The model is not the gains', so faster phases cannot spoil it, and the amplitudes are solved on coherent data.
+        obs, fast = fast_phase_selfcal(obs, fast_solints, min_improvement=min_improvement,
+                                       max_bad_fraction=max_bad_fraction, refit=False)
+        rounds += fast
         bayes_models = ("current",)
     elif method == "clean":
         # Hybrid mapping instead of a structured Gaussian model: the starting Gaussian above only brought the
@@ -1179,6 +1300,14 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     for r in retry:
         r["stage"] = "after amplitude"
     rounds += retry
+    stability = stability or phase_stability(obs, fast_phase_rms)
+    obs, fast = fast_phase_selfcal(obs, fast_solints, min_improvement=min_improvement,
+                                   max_bad_fraction=max_bad_fraction, refit=method != "clean" and closure is None)
+    rounds += fast
+    if stability.get("stations"):
+        stability["followed"] = next((r["solint"] for r in reversed(rounds)
+                                      if r["accepted"] and r.get("stage") == "within the scans"), "")
+        stability["left"] = phase_stability(obs, fast_phase_rms).get("stations", {})
     phase_table = export_phase_table(obs, f"{prefix}.phase", parent_ms, snapshot) if any(r["accepted"] for r in rounds) \
         else {}
     # One accumulated table (phase + amplitude corrections since the first model) is what
@@ -1199,10 +1328,13 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                                                    min_improvement=time_amplitude_min_improvement, fixed=fixed)
         except Exception as exc:  # noqa: BLE001 - the constant amplitude calibration stands without it
             logger.warning("difmapy: time-dependent amplitude self-calibration failed ({})", exc)
+    unrepeated: list[dict] = []
     if closure is not None:                    # calibrated: the images' model fit may go on from it
         obs.wmodel(closure_model_path(prefix))
         obs._replace_model([{**component, "freepar": MODEL_FREE} for component in obs.model])
         obs.modelfit(verbose=False)
+        obs, unrepeated = drop_unrepeated(obs)
+        imaging_kwargs["max_components"] = len(obs.model)      # the images add none back
     misfit = model_misfit(obs)
     if misfit is not None:
         logger.info("difmapy: the model of {} misses the calibrated data by {:.1%} of its amplitude", obs.source,
@@ -1221,7 +1353,8 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
               "image_model": next(iter(images.values()), {}).get("model", {}),
               "station_gains": {k: float(v) for k, v in obs.station_gains().items()},
               "station_gains_per_if": gains["gain_per_if"], "gains_file": f"{prefix}.gains.json",
-              "structure_model": structure, "method": method, "hybrid_mapping": hybrid, "model_misfit": misfit}
+              "structure_model": structure, "method": method, "hybrid_mapping": hybrid, "model_misfit": misfit,
+              "phase_stability": stability, "unrepeated_components": unrepeated}
     Path(f"{prefix}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     return report
 
@@ -1493,7 +1626,8 @@ def locate_source(obs, imagename: str, *, search_fov_mas: float = 1000.0, search
         logger.info("difmapy: {} is {:.1f} mas ({:.1f} beams of {:.2f} mas) from the phase centre, within {:g} beams; "
                     "keeping the original phase centre", obs.source, offset, beams, beam, recentre_min_beams)
     else:
-        logger.info("difmapy: {} not detected in the search map; keeping the original phase centre", obs.source)
+        logger.info("difmapy: {} has no peak above the detection limit in the search map; keeping the original phase "
+                    "centre", obs.source)
     obs.auto_mapsize()
     obs.uvweight(robust=float(robust))
     return search, shift
@@ -1525,6 +1659,8 @@ def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0
         if start_model and not any(shift) and Path(start_model).is_file():
             obs = _better_start(obs, start_model, {k: imaging_kwargs[k] for k in ("max_components", "component_sigma",
                                                                                  "component_improvement") if k in imaging_kwargs})
+            obs, _ = drop_unrepeated(obs)
+            imaging_kwargs["max_components"] = len(obs.model)
         else:
             fit_starting_model(obs)
     obs.auto_mapsize(npix=int(mapsize))
