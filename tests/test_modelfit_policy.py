@@ -34,7 +34,7 @@ def test_image_settings_and_cache(tmp_path, monkeypatch, method):
         return {"images": {}}
 
     monkeypatch.setattr(difmap, "image_source", image_source)
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test")
+    obs = SimpleNamespace(work_dir=tmp_path, project_code="test", config={})
     namespace = CleanNamespace(obs)
     monkeypatch.setattr(namespace, "split_ms", lambda source: "unused.ms")
     assert namespace._image_with_difmap("source", [0], {"max_components": 1}, "briggs", 17,

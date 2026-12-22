@@ -3803,9 +3803,12 @@ class CleanNamespace(Namespace):
         split = self.split_ms(src)
         image_dir = Path(obs.work_dir) / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
+        start = ""
+        if str(obs.config.get("selfcal", {}).get("model", "modelfit")).strip().lower() == "closure":
+            start = difmap.closure_model_path(str(Path(obs.work_dir) / "selfcal" / f"{self._code}.{src}"))
         report = difmap.image_source(split, str(image_dir / f"{self._code}_{src}"), robust_values=robust_values,
                                      average_channels=bool(img_cfg.get("average_channels", True)),
-                                     **settings, **_search_settings(img_cfg))
+                                     start_model=start, **settings, **_search_settings(img_cfg))
         _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
         return [_image_from_difmap(src, info, weighting) for info in report["images"].values()]
 
@@ -4107,6 +4110,7 @@ class SelfcalNamespace(Namespace):
             bayes_if_sigma=float(cfg.get("bayes_if_sigma", 0.1) or 0.0) or None,
             time_amplitude=str(cfg.get("time_amplitude", "scan") or ""),
             time_amplitude_min_improvement=float(cfg.get("time_amplitude_min_improvement", 0.01)),
+            self_model=str(kwargs.pop("self_model", cfg.get("model", "modelfit"))),
             model_components=int(kwargs.pop("model_components",
                                             cfg.get("model_components", difmap.DEFAULT_MAX_COMPONENTS)) or 1),
             structure_components=int(cfg.get("structure_components", 3) or 0),

@@ -533,6 +533,18 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   of every source, made from its split. A command without `--backend`/`--network` uses those of the previous run
   (`VLBIObs._adopt_saved_setup`), and `vlbipy image -t` names the sources to image without declaring roles.
 
+## Closure model for self-calibration (2026-12-22)
+
+- `[selfcal].model = "closure"` (off by default): `backends/difmap.closure_model` gives the calibrator difmapy's
+  `closurefit` model, held (`freepar` 0) while phases, gscale (`models=("current",)`) and the scan amplitudes are
+  solved, then freed. It is written to `selfcal/<code>.<source>.closure.mod`; `image_source(start_model=...)` tries it
+  next to the usual fit from one Gaussian and keeps the lower chi-squared (the greedy fit alone threw it away).
+- Do not refit it to the visibilities between the gain solves (that puts the station errors back), and do not give it
+  fewer components than `[selfcal].model_components`: the model pass asks for 3, 3C345 then has a reduced closure
+  chi-squared of 20 and T6 x5.8 (`_model_calibration` takes the larger number, `CLOSURE_MAX_RCHISQ` refuses the rest).
+- Judge a self-calibration by `obs.closure_stats()`, not by the visibility chi-squared: only the first cannot be
+  improved by the gains.
+
 ## No CASA in a dask-ms run (2026-12-19)
 
 - `DaskMsBackend.__init__` imports no CASA: `tasks` is `NativeFlagTasks(SerialTasks(LazyModule("casatasks")))`, `tools` is

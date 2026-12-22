@@ -879,6 +879,10 @@ class VLBIObs:
                  ", ".join(f"{n} ({len(c)} components)" for n, c in models.items()))
         before = self._figures_of_merit(obs)
         components = int(cfg.get("components", 3))
+        selfcal = obs.config.get("selfcal", {})
+        if str(selfcal.get("model", "modelfit")).strip().lower() == "closure":
+            # A closure model short of components leaves the rest of the structure in the gains.
+            components = max(components, int(selfcal.get("model_components", components) or components))
         obs.calibrate.model_pass(models, force=True)
         obs.selfcal.run_all(force=True, model_components=components)
         self._calibrated_diagnostics(obs)

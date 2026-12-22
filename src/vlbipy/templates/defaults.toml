@@ -361,6 +361,9 @@ time_amplitude = "scan"      # amplitude self-cal interval for the time dependen
 time_amplitude_min_improvement = 0.01   # ... kept only when the model fit improves by this fraction
 structure_components = 3     # after each session, fit up to this many Gaussians (default 3) to measure the
                              # structure (the model pass decides on it); 0 = do not measure
+model = "modelfit"           # what the calibrators are self-calibrated against: "modelfit" (fitted to the visibilities
+                             # as they are calibrated) | "closure": fitted with the station gains eliminated (difmapy
+                             # closurefit: closure phases and amplitudes), so no station error is in the model
 model_components = 5         # most components of the model the calibrators are self-calibrated against; each
                              # one past the first only when the data ask for it ([imaging].component_sigma and
                              # component_improvement)

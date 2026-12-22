@@ -50,6 +50,10 @@ logger = get_logger()
 
 #: Default phase-only self-cal ladder (difmapy solint strings), long to short.
 DEFAULT_SOLINTS = ("30min", "10min", "5min", "scan")
+#: A closure model with a larger chi-squared per closure (1% error floor) is not used.
+CLOSURE_MAX_RCHISQ = 5.0
+#: difmap's mask of the free parameters of a circular Gaussian: flux (1), position (2) and width (4).
+MODEL_FREE = 7
 #: Added at the end of the ladder when the median scan is longer than this many seconds.
 LONG_SCAN_SEC = 300.0
 SHORT_SOLINT = "2min"
@@ -986,6 +990,59 @@ def model_misfit(obs) -> Optional[float]:
     return float(np.sqrt(max(residual - 2.0 * int(good.sum()), 0.0) / power))
 
 
+def closure_model_path(prefix: str) -> str:
+    """Where :func:`calibrate_source` leaves the closure model of a calibrator, for its images to start from."""
+    return f"{prefix}.closure.mod"
+
+
+def _better_start(obs, start_model: str, options: dict):
+    """``obs`` with the better of two model fits: from one Gaussian, and from ``start_model`` (a ``.mod`` file: the
+    closure model the source was self-calibrated against). One component at a time ends in poor solutions on a
+    structured source: on the same data of 3C345 a dynamic range of 98 instead of 386."""
+    trial = obs.copy()
+    fit_starting_model(obs)
+    obs, plain = fit_image_model(obs, **options)
+    try:
+        trial.clrmod()
+        trial.rmodel(str(start_model))
+        trial._replace_model([{**component, "freepar": MODEL_FREE} for component in trial.model])
+        trial, given = fit_image_model(trial, **options)
+    except (BackendError, ValueError, OSError) as exc:
+        logger.warning("difmapy: the closure model of {} could not start its image fit ({})", obs.source, exc)
+        return obs
+    better = float(given["rchisq"]) < float(plain["rchisq"])
+    logger.info("difmapy: model fit of {} from one Gaussian: rchisq {:.4g}; from its closure model: {:.4g}; the {} is "
+                "kept", obs.source, float(plain["rchisq"]), float(given["rchisq"]), "second" if better else "first")
+    return trial if better else obs
+
+
+def closure_model(obs, max_components: int) -> Optional[dict]:
+    """Give ``obs`` the model difmapy fits with the station gains eliminated (``closurefit``), held fixed: the gains
+    solved next are then those of a model they had no part in. None (and the model as it was) when the data have no
+    closures to fit: fewer than three stations at a time."""
+    if not hasattr(obs, "closurefit"):
+        raise BackendError("[selfcal].model = \"closure\" needs a difmapy with Observation.closurefit: update difmapy")
+    before = list(obs.model)
+    try:
+        fit = obs.closurefit(ncomp=max(int(max_components), 1), quiet=False, verbose=False)
+    except ValueError as exc:
+        logger.warning("difmapy: no closure model of {} ({}); self-calibrating against its model fit", obs.source, exc)
+        obs._replace_model(before)
+        return None
+    if float(fit["rchisq"]) > CLOSURE_MAX_RCHISQ:
+        # The gains of a model this far from the closures would absorb what it misses (3C345 with three components:
+        # reduced chi-squared 20, T6 x5.8).
+        logger.warning("difmapy: the closure model of {} does not describe its closures (reduced chi-squared {:.3g}); "
+                       "self-calibrating against its model fit", obs.source, float(fit["rchisq"]))
+        obs._replace_model(before)
+        return None
+    obs._replace_model([{**component, "freepar": 0} for component in obs.model])
+    logger.info("difmapy closurefit: {} component(s), {:.4g} Jy, reduced chi-squared of the closures {:.3g}; station "
+                "amplitudes asked for: {}", len(obs.model), float(obs.model_flux), float(fit["rchisq"]),
+                ", ".join(f"{name} x{float(np.nanmedian(v)):.2f}" for name, v in fit["corrections"].items()))
+    return fit
+
+
 def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_values=(-2.0, 0.0, 2.0),
                      solints: Optional[list[str]] = None, min_improvement: float = 0.002,
                      max_bad_fraction: float = 0.25, bayes_models=("current", "gauss1", "gauss2", "gauss3"),
@@ -995,7 +1052,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                      fix_stage1: bool = True, bayes_per_if: bool = True, bayes_if_sigma: Optional[float] = 0.1,
                      time_amplitude: str = "scan",
                      time_amplitude_min_improvement: float = 0.01, model_components: int = 1,
-                     structure_components: int = 0, max_anchor_shift: float = MAX_ANCHOR_SHIFT,
+                     self_model: str = "modelfit", structure_components: int = 0, max_anchor_shift: float = MAX_ANCHOR_SHIFT,
                      **imaging_kwargs) -> dict:
     """Full difmapy calibrator sequence: model, phase ladder, amplitude gains, phase ladder again, images, tables.
 
@@ -1058,7 +1115,17 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
                      "window_sigma": float(imaging_kwargs.get("component_sigma", 5.0)),
                      "gain": float(imaging_kwargs.get("gain", 0.05)), "niter": int(imaging_kwargs.get("niter", 4000))}
     hybrid = {}
-    if method == "clean":
+    closure = None
+    if str(self_model).strip().lower() == "closure" and method != "clean":
+        closure = closure_model(obs, int(model_components))
+    if closure is not None:
+        obs, stage3 = phase_selfcal(obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
+                                    refit=False)
+        for r in stage3:
+            r["stage"] = "closure model"
+        rounds += stage3
+        bayes_models = ("current",)
+    elif method == "clean":
         # Hybrid mapping instead of a structured Gaussian model: the starting Gaussian above only brought the
         # phases close; the CLEAN model replaces it and the amplitudes, phases and time curve below solve against it.
         obs, stage3, hybrid = clean_selfcal(obs, ladder, min_improvement=min_improvement,
@@ -1093,7 +1160,9 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     # The phase ladder always runs again once the station amplitudes are levelled: while a-priori amplitude errors
     # dominate the chi-squared, a phase step cannot show its gain (V589D 1057-797: AT x0.39, TI x2.5, reduced
     # chi-squared 1.4e4; the 30-min phase step gained 0.2% and the ladder stopped without any phase correction).
-    if method == "clean":
+    if closure is not None:
+        pass                                   # the model stays as the closures gave it: no gain can change it
+    elif method == "clean":
         # The levelled amplitudes show what the CLEAN model still misses: CLEAN deeper, then the phases against it.
         obs.invert(verbose=False)
         obs, cleaned = windowed_clean(obs, **clean_options)
@@ -1106,7 +1175,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
             logger.warning("difmapy: model refit after the amplitude calibration failed ({}); phases retried against "
                            "the previous model", exc)
     obs, retry = phase_selfcal(obs, ladder, min_improvement=min_improvement, max_bad_fraction=max_bad_fraction,
-                               refit=method != "clean")
+                               refit=method != "clean" and closure is None)
     for r in retry:
         r["stage"] = "after amplitude"
     rounds += retry
@@ -1124,12 +1193,16 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     time_amp = {"accepted": False, "table": ""}
     if time_amplitude:
         try:
-            if method != "clean":              # a CLEAN model has nothing to refit
+            if method != "clean" and closure is None:              # a CLEAN model has nothing to refit
                 obs.modelfit(verbose=False)
             obs, time_amp = time_amplitude_selfcal(obs, prefix, parent_ms, solint=time_amplitude,
                                                    min_improvement=time_amplitude_min_improvement, fixed=fixed)
         except Exception as exc:  # noqa: BLE001 - the constant amplitude calibration stands without it
             logger.warning("difmapy: time-dependent amplitude self-calibration failed ({})", exc)
+    if closure is not None:                    # calibrated: the images' model fit may go on from it
+        obs.wmodel(closure_model_path(prefix))
+        obs._replace_model([{**component, "freepar": MODEL_FREE} for component in obs.model])
+        obs.modelfit(verbose=False)
     misfit = model_misfit(obs)
     if misfit is not None:
         logger.info("difmapy: the model of {} misses the calibrated data by {:.1%} of its amplitude", obs.source,
@@ -1142,7 +1215,7 @@ def calibrate_source(split_ms: str, parent_ms: str, prefix: str, *, robust_value
     structure = measure_structure(obs, int(structure_components), images, imaging_kwargs)
     report = {"source": obs.source, "split_ms": str(split_ms), "model": model.get("components", []),
               "search": search, "shift_mas": list(shift),
-              "model_rchisq": model.get("rchisq"), "ladder": ladder, "rounds": rounds,
+              "model_rchisq": model.get("rchisq"), "closure_model": closure or {}, "ladder": ladder, "rounds": rounds,
               "phase_table": phase_table.get("path", ""), "amplitude": amplitude, "images": images,
               "accumulated_table": accumulated, "time_amplitude": time_amp,
               "image_model": next(iter(images.values()), {}).get("model", {}),
@@ -1428,8 +1501,10 @@ def locate_source(obs, imagename: str, *, search_fov_mas: float = 1000.0, search
 
 def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0), search_fov_mas: float = 0.0,
                  search_sigma: float = 8.0, recentre_min_beams: float = 10.0, average_channels: bool = True,
-                 mapsize: int = IMAGE_PIXELS, **imaging_kwargs) -> dict:
+                 mapsize: int = IMAGE_PIXELS, start_model: str = "", **imaging_kwargs) -> dict:
     """Fit one Gaussian to an already-calibrated target/check source first, without self-calibration or CLEAN fallback.
+
+    ``start_model``: a ``.mod`` file to try as the start of the model fit as well; the better fit is imaged.
 
     ``average_channels`` (default on) collapses every IF to one channel while loading, as the
     self-calibration path does: visibility fitting then works on a fraction of the visibilities. The price is
@@ -1447,7 +1522,11 @@ def image_source(split_ms: str, imagename: str, *, robust_values=(-2.0, 0.0, 2.0
     search, shift = locate_source(obs, imagename, search_fov_mas=search_fov_mas, search_sigma=search_sigma,
                                   recentre_min_beams=recentre_min_beams)
     if str(imaging_kwargs.get("method", "modelfit")).strip().lower() == "modelfit":
-        fit_starting_model(obs)
+        if start_model and not any(shift) and Path(start_model).is_file():
+            obs = _better_start(obs, start_model, {k: imaging_kwargs[k] for k in ("max_components", "component_sigma",
+                                                                                 "component_improvement") if k in imaging_kwargs})
+        else:
+            fit_starting_model(obs)
     obs.auto_mapsize(npix=int(mapsize))
     images = image_all_robust(obs, imagename, robust_values, **imaging_kwargs)
     if any(shift):
