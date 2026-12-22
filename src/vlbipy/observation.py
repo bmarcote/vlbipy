@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from . import products
 from .backends import Backend, get_backend
 from .comments import RUN_WARNINGS_FILENAME, forget_run_warnings, merge_run_warnings
 from .errors import StepError
@@ -253,6 +254,23 @@ class Observation:
                 path.unlink()
             except OSError:
                 pass
+
+    # -- the files of one source --
+    def source_role(self, source: str):
+        """The role of ``source`` (a :class:`~vlbipy.models.SourceType`), None without one; it is in the names of its
+        files (:mod:`vlbipy.products`)."""
+        return products.source_role(self, source)
+
+    def product(self, directory: str, source: str, suffix: str) -> Path:
+        """Path of a product of ``source``: ``obs.product("calibrated_data", "3C345", ".ms")`` is
+        ``<work_dir>/calibrated_data/<code>_fringefinder_3C345.ms``, or the file as an older version named it."""
+        return products.find(Path(self.work_dir) / directory, self.project_code, source, suffix,
+                             self.source_role(source))
+
+    def claim_products(self, directory: str, source: str) -> Path:
+        """Where to write the products of ``source`` in ``directory`` (without the suffix), renaming those already
+        there under another name (:func:`vlbipy.products.claim`)."""
+        return products.claim(Path(self.work_dir) / directory, self.project_code, source, self.source_role(source))
 
     # -- the warnings of the pipeline, kept for the report --
     def _sibling_project_codes(self) -> list[str]:

@@ -65,13 +65,13 @@ def campaign(tmp_path):
         east = MU_EAST * (Time(mjd, format="mjd").decimalyear - first_year)
         moved = SkyCoord(RA0 * u.deg, DEC0 * u.deg).spherical_offsets_by(east * u.mas, 0 * u.mas)
         for robust in (-2.0, 0.0, 2.0):
-            _write_image(work / "images" / f"{code}_TGT.robust{robust:g}.fits", RA0, DEC0,
+            _write_image(work / "images" / f"{code}_target_TGT.robust{robust:g}.fits", RA0, DEC0,
                          (target_mjy or 0.0) * 1e-3, east, 0.0, seed=index)
-            _write_image(work / "images" / f"{code}_PC.robust{robust:g}.fits", PC[0], PC[1], 1.0, 0.0, 0.0,
+            _write_image(work / "images" / f"{code}_pcal_PC.robust{robust:g}.fits", PC[0], PC[1], 1.0, 0.0, 0.0,
                          noise=1e-3, seed=index)
-        (work / "images" / f"{code}_TGT.search.json").write_text(json.dumps(
+        (work / "images" / f"{code}_target_TGT.search.json").write_text(json.dumps(
             _search((target_mjy or 0.0) * 1e-3, moved.ra.deg, moved.dec.deg, detected=target_mjy is not None)))
-        (work / "images" / f"{code}_PC.search.json").write_text(json.dumps(_search(1.0, PC[0], PC[1], noise=1e-3)))
+        (work / "images" / f"{code}_pcal_PC.search.json").write_text(json.dumps(_search(1.0, PC[0], PC[1], noise=1e-3)))
         (work / "plots" / "calibrated" / f"{code}.final.radplot.PC.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         epochs.append(cd.load_epoch(code, work))
     return tmp_path / "combined", epochs

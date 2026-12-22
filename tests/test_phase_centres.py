@@ -153,17 +153,17 @@ def test_each_visibility_is_imported_once_and_each_phase_centre_has_its_own_set(
     report = import_fitsidi(passes, mms, nparts=2, workers=1)
     per_scan = 6 * NBAND                                                     # 3 baselines + 3 autocorrelations
     assert report["rows"] == 4 * NTIME * per_scan and report["repeated"] == 2 * NTIME * per_scan
-    assert _sources(mms) == {"CAL", "TGT"} and _sources(tmp_path / "syn_SIDE.mms") == {"SIDE"}
+    assert _sources(mms) == {"CAL", "TGT"} and _sources(tmp_path / "syn_target_SIDE.mms") == {"SIDE"}
     keys = np.stack([_column(mms, c) for c in ("DATA_DESC_ID", "TIME", "ANTENNA1", "ANTENNA2")], axis=1)
     assert len(np.unique(keys, axis=0)) == len(keys)
     record = load_record(tmp_path)
-    assert list(record) == ["SIDE"] and record["SIDE"]["ms"] == "syn_SIDE.mms" and record["SIDE"]["reference"] == "TGT"
+    assert list(record) == ["SIDE"] and record["SIDE"]["ms"] == "syn_target_SIDE.mms" and record["SIDE"]["reference"] == "TGT"
     assert record["SIDE"]["separation_arcsec"] == pytest.approx(36.0 * np.cos(np.radians(26.0)), rel=1e-3)
-    np.testing.assert_allclose(_column(tmp_path / "syn_SIDE.mms", "DATA"), np.conj(0.1 * np.exp(-1.0j)), rtol=1e-6)
+    np.testing.assert_allclose(_column(tmp_path / "syn_target_SIDE.mms", "DATA"), np.conj(0.1 * np.exp(-1.0j)), rtol=1e-6)
     # Every pass carries the Tsys of the whole experiment.
     with Table(ms_parts(mms)[0] + "/SYSCAL") as t:
         assert t.nrows() == len(ANTENNAS) * NBAND
-    assert ms_summary(mms) and ms_summary(tmp_path / "syn_SIDE.mms")           # both can be read as data sets
+    assert ms_summary(mms) and ms_summary(tmp_path / "syn_target_SIDE.mms")           # both can be read as data sets
 
 
 def test_one_pass_is_imported_as_before(passes, tmp_path):
@@ -221,7 +221,7 @@ def _gain_table(path, ms, factor):
 
 
 def test_a_phase_centre_takes_the_flags_weights_and_calibration_of_the_target(passes, tmp_path):
-    mms, side = tmp_path / "syn.mms", tmp_path / "syn_SIDE.mms"
+    mms, side = tmp_path / "syn.mms", tmp_path / "syn_target_SIDE.mms"
     import_fitsidi(passes, mms, nparts=2, workers=1)
     save_version(side, "as_imported")
     names = read_setup(mms)["field_names"]
@@ -279,7 +279,7 @@ def test_a_phase_centre_takes_the_flags_weights_and_calibration_of_the_target(pa
 
 def test_an_integration_the_target_does_not_have_is_flagged(tmp_path):
     files = [_idi(tmp_path / "syn_1_1.IDI1", "TGT", skip=2), _idi(tmp_path / "syn_2_1.IDI1", "SIDE")]
-    mms, side = tmp_path / "syn.mms", tmp_path / "syn_SIDE.mms"
+    mms, side = tmp_path / "syn.mms", tmp_path / "syn_target_SIDE.mms"
     import_fitsidi(files, mms, nparts=2, workers=1)
     names = read_setup(mms)["field_names"]
     entries = [{"path": str(_gain_table(tmp_path / "cal.G", mms, 2.0)), "interp": "nearest", "calwt": True}]
@@ -308,15 +308,15 @@ def test_the_pipeline_calibrates_splits_and_reports_the_other_phase_centres(pass
     obs = Observation("syn", cfg)
     obs._backend.data.import_data("syn", [], files=passes, scan_gap=15, workers=1, prefer=["TGT"], keep=["CAL"])
     mms, names = work / "syn.mms", SOURCES
-    assert sorted(p.name for p in work.glob("*.mms")) == ["syn.mms", "syn_SIDE.mms"]
-    assert (work / "syn_SIDE.mms.flagversions").is_dir()
+    assert sorted(p.name for p in work.glob("*.mms")) == ["syn.mms", "syn_target_SIDE.mms"]
+    assert (work / "syn_target_SIDE.mms.flagversions").is_dir()
     obs._metadata = obs._backend.data.get_metadata("syn", [], "EVN")
     assert "SIDE" not in obs.metadata.source_names
 
     entries = [{"path": str(_gain_table(work / "cal.G", mms, 2.0)), "interp": "nearest", "calwt": True}]
     corrected.record_deferred(mms, {names.index("TGT"): entries}, parang=False, write_flags=True)
     made = obs.export.phase_centres()
-    assert made == {"SIDE": str(work / "calibrated_data" / "syn_SIDE.ms")}
+    assert made == {"SIDE": str(work / "calibrated_data" / "syn_target_SIDE.ms")}
     data = _column(made["SIDE"], "DATA")
     assert data.shape[1:] == (NCHAN // 4, 4)                                  # [export].target_channel_average
     assert obs.export.phase_centres() == {}
@@ -333,7 +333,7 @@ def test_the_pipeline_calibrates_splits_and_reports_the_other_phase_centres(pass
 
     # An import of the target's pass only: the set of the other phase centre goes too.
     obs._backend.data.import_data("syn", [], files=passes[:1], scan_gap=15, workers=1, delete=True)
-    assert [p.name for p in work.glob("*.mms*") if p.is_dir()] and not (work / "syn_SIDE.mms").exists()
+    assert [p.name for p in work.glob("*.mms*") if p.is_dir()] and not (work / "syn_target_SIDE.mms").exists()
     assert load_record(work) == {}
 
 

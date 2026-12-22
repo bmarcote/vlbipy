@@ -333,10 +333,10 @@ def test_final_results_downloads_list_products_found_on_disk(tmp_path):
     obs = make_obs(tmp_path, phasecal="J1848+3219")
     work = Path(obs["db01"].work_dir)
     (work / "calibrated_data").mkdir(parents=True, exist_ok=True)
-    (work / "calibrated_data" / "db01_3C395.uvfits").write_bytes(b"x" * 2 * 1024 * 1024)
-    (work / "calibrated_data" / "db01_3C395.ms").mkdir(exist_ok=True)
+    (work / "calibrated_data" / "db01_target_3C395.uvfits").write_bytes(b"x" * 2 * 1024 * 1024)
+    (work / "calibrated_data" / "db01_target_3C395.ms").mkdir(exist_ok=True)
     (work / "images").mkdir(parents=True, exist_ok=True)
-    for name in ("db01_3C395.robust0.fits", "db01_3C395.robust-2.fits"):
+    for name in ("db01_target_3C395.robust0.fits", "db01_target_3C395.robust-2.fits"):
         (work / "images" / name).write_bytes(b"y" * 1024)
     build_dashboard(obs)
 
@@ -345,14 +345,14 @@ def test_final_results_downloads_list_products_found_on_disk(tmp_path):
     assert [e["kind"] for e in entries] == ["uvfits", "ms", "fits", "fits"]
     assert [e["label"] for e in entries][2:] == ["CLEAN image FITS (robust -2)", "CLEAN image FITS (robust 0)"]
     assert entries[0]["size_human"] == "2.00 MiB" and entries[1]["is_dir"] is True
-    assert entries[1]["size_human"] == "" and entries[1]["relpath"] == "calibrated_data/db01_3C395.ms"
+    assert entries[1]["size_human"] == "" and entries[1]["relpath"] == "calibrated_data/db01_target_3C395.ms"
     assert context["downloads"]["J1848+3219"] == []
 
     page = (work / "html" / "final_data.html").read_text(encoding="utf-8")
-    assert 'href="../calibrated_data/db01_3C395.uvfits">Calibrated UVFITS</a>' in page
+    assert 'href="../calibrated_data/db01_target_3C395.uvfits">Calibrated UVFITS</a>' in page
     assert "2.00 MiB" in page
     assert 'class="chip mut">directory</span>' in page
-    assert ">calibrated_data/db01_3C395.ms</code>" in page
+    assert ">calibrated_data/db01_target_3C395.ms</code>" in page
     # A source with neither plots nor downloads gets no tab at all.
     assert 'data-panel="final-J1848-3219"' not in page
 
@@ -841,7 +841,7 @@ def test_collect_gathers_what_the_comments_need_from_the_caches(tmp_path):
                                         snr={"RR": fringes, "LL": no_jb}, refant="EF")
     (work / "images").mkdir(parents=True, exist_ok=True)
     (work / "selfcal").mkdir(parents=True, exist_ok=True)
-    (work / "images" / "db01_3C395.search.json").write_text(json.dumps(
+    (work / "images" / "db01_target_3C395.search.json").write_text(json.dumps(
         {"search": {"detected": True, "snr": 26.6, "peak": 1.36e-4, "rms": 5e-6, "fov_mas": 1000.0, "offset_mas": 0.8,
                     "offset_beams": 0.3, "recentred": False}, "shift_mas": [0.0, 0.0]}))
     (work / "selfcal" / "db01.J1848+3219.json").write_text(json.dumps(

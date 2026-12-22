@@ -22,6 +22,7 @@ from typing import Optional
 from ..logging_utils import get_logger
 from ..models import (Antenna, CalTable, FreqSetup, ObsMetadata, QualityMetrics, Scan,
                       ScanSNRSurvey, Stokes)
+from ..products import product_name
 from ..results import Image, SelfcalResult
 from .base import (TIME_EVOLUTION_CHANNEL_FRACTION, Backend, CalibrationOps, DataOps, ExportOps, FlagOps,
                    ImagingOps, PlotOps)
@@ -426,7 +427,7 @@ class DummyImagingOps(ImagingOps):
 
     def clean(self, project_code: str, source: str, *, robust: float = 0.0, imager: str = "wsclean",
               imsize: Optional[list[int]] = None, weighting: str = "briggs", niter: int = 0,
-              **kwargs) -> Image:
+              imagename: str = "", **kwargs) -> Image:
         """Synthesize an image whose rms/beam respond correctly to the robust parameter."""
         rng = _seed(project_code, source)
         peak = round(0.1 + (rng % 5000) / 1000.0, 4)                # 0.1 - 5.1 Jy/beam
@@ -437,7 +438,8 @@ class DummyImagingOps(ImagingOps):
         stats = QualityMetrics(peak=peak, rms=rms, dynamic_range=round(peak / rms, 1),
                                integrated_flux=integrated,
                                beam=(bmaj, round(bmaj * 0.6, 3), round((rng % 180) - 90.0, 1)))
-        base = _synthetic_path(self.work_dir, "images", f"{source}.robust{robust:g}")
+        base = f"{imagename or _synthetic_path(self.work_dir, 'images', product_name(project_code, source))}" \
+               f".robust{robust:g}"
         paths = {k: f"{base}.{ext}" for k, ext in
                  (("image", "image"), ("residual", "residual"), ("psf", "psf"),
                   ("model", "model"), ("fits", "image.fits"), ("png", "image.png"))}
@@ -611,15 +613,17 @@ class DummyPlotOps(PlotOps):
 class DummyExportOps(ExportOps):
     """Return synthetic export paths."""
 
-    def uvfits(self, project_code: str, source: str, **kwargs) -> str:
-        """Return the path a real UVFITS export would produce."""
-        path = _synthetic_path(self.work_dir, "export", f"{project_code}_{source}.uvfits")
+    def uvfits(self, project_code: str, source: str, *, split_ms: str = "", **kwargs) -> str:
+        """Return the path a real UVFITS export would produce: next to the split."""
+        path = str(Path(split_ms).with_suffix(".uvfits")) if split_ms else \
+            _synthetic_path(self.work_dir, "calibrated_data", f"{product_name(project_code, source)}.uvfits")
         _log("exportuvfits", project=project_code, source=source, output=path, **kwargs)
         return path
 
-    def ms(self, project_code: str, source: str, **kwargs) -> str:
+    def ms(self, project_code: str, source: str, *, outputvis: str = "", **kwargs) -> str:
         """Return the path a real per-source split would produce."""
-        path = _synthetic_path(self.work_dir, "export", f"{project_code}_{source}.ms")
+        path = outputvis or _synthetic_path(self.work_dir, "calibrated_data",
+                                            f"{product_name(project_code, source)}.ms")
         _log("export_ms", project=project_code, source=source, output=path, **kwargs)
         return path
 

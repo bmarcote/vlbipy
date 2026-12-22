@@ -41,6 +41,7 @@ from ..casacore_format.compat import LazyModule, NativeTools
 from ..errors import BackendError
 from ..logging_utils import get_logger, warnings
 from ..models import CalTable, ObsMetadata
+from ..products import find, product_name
 from ..solvers.msio import set_default_engine, table_engine
 from ..tools import space_available_gb
 from .base import Backend
@@ -404,7 +405,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
     def import_data(self, project_code: str, source_names: list[str], *, scan_gap: int = 15,
                     files: Optional[list[str]] = None, delete: bool = False, mms: bool = True,
                     workers: Optional[int] = None, antab: Optional[dict] = None, prefer=(), keep=(),
-                    **kwargs) -> None:
+                    roles: Optional[dict] = None, **kwargs) -> None:
         """Import FITS-IDI files natively (:func:`vlbipy.solvers.idi_import.import_fitsidi`).
 
         The native import writes the Multi-MS itself (the parts land in ``SUBMSS/`` as the worker
@@ -435,6 +436,8 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
         prefer, keep : iterable of str
             Of sources correlated at several phase centres of one pointing, those that stay in the measurement set
             of the project; the others get one each (:func:`vlbipy.solvers.phase_centres.divide_rows`).
+        roles : dict
+            ``{source: role}`` as declared, for the names of those sets (:mod:`vlbipy.products`).
         """
         from ..solvers.phase_centres import remove_sets
         target = self.work_dir / f"{project_code}.mms"
@@ -452,7 +455,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             try:
                 with _NATIVE_IMPORT_LOCK:
                     self._import_fitsidi_native(project_code, files, target, float(scan_gap), workers,
-                                                prefer=prefer, keep=keep)
+                                                prefer=prefer, keep=keep, roles=roles)
             except NotImplementedError as exc:
                 warnings.warn(f"{project_code}: {exc}; importing with CASA instead")
                 shutil.rmtree(target, ignore_errors=True)          # drop any partial import
@@ -494,7 +497,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
                                  "run again with --replace-tsys)")
 
     def _import_fitsidi_native(self, project_code: str, files: list[str], target: Path, scan_gap: float,
-                               workers: Optional[int], *, prefer=(), keep=()) -> None:
+                               workers: Optional[int], *, prefer=(), keep=(), roles: Optional[dict] = None) -> None:
         """Write ``<code>.mms`` (and one Multi-MS per other phase centre) with the native FITS-IDI import and save
         the as-imported flags."""
         from ..solvers.idi_import import import_fitsidi
@@ -505,7 +508,7 @@ class DaskMsDataOps(DaskMsPlotReads, CasaDataOps):
             raise BackendError(f"not enough disk space in {self.work_dir} to create the MMS "
                                f"(~{needed:.0f} GB needed)")
         report = import_fitsidi([str(f) for f in files], target, scan_gap=scan_gap, workers=workers, prefer=prefer,
-                                keep=keep)
+                                keep=keep, roles=roles)
         # Keep the flags the import itself made (zero-weight data): a later reset returns to this state.
         for written in [target] + [target.with_name(c["ms"]) for c in report["phase_centres"].values()]:
             try:
@@ -1134,13 +1137,13 @@ class DaskMsExportOps(CasaExportOps):
         if kwargs or not keepflags or seconds is None or column is None:
             from ..solvers import split_record
             split_record.forget(Path(outputvis) if outputvis else
-                                self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms")
+                                self.work_dir / "calibrated_data" / f"{product_name(project_code, source)}.ms")
             return super().ms(project_code, source, datacolumn=datacolumn, chanbin=chanbin, timebin=timebin,
                               keepflags=keepflags, outputvis=outputvis, metadata=metadata, **kwargs)
         ms = self.backend.ms_path(project_code)
         outdir = self.work_dir / "calibrated_data"
         outdir.mkdir(parents=True, exist_ok=True)
-        target = Path(outputvis) if outputvis else outdir / f"{project_code}_{source}.ms"
+        target = Path(outputvis) if outputvis else outdir / f"{product_name(project_code, source)}.ms"
         n_channels = (metadata or self.backend.data.get_metadata(project_code, [], "")).freq_setup.n_channels
         chanbin = int(chanbin)
         if chanbin > n_channels:
@@ -1167,7 +1170,8 @@ class DaskMsExportOps(CasaExportOps):
         return str(target)
 
     def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, tables: Optional[list] = None,
-                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None,
+                     outputvis: str = "") -> str:
         """Split the phase centre ``source`` from its own measurement set ``ms`` (a name in the working directory),
         calibrated as ``reference`` (:func:`vlbipy.solvers.phase_centres.follow_reference`): with the chain recorded
         for it, which is that of ``tables``."""
@@ -1177,7 +1181,9 @@ class DaskMsExportOps(CasaExportOps):
         seconds = _timebin_seconds(timebin)
         if seconds is None:
             raise BackendError(f"{project_code}: cannot average {source} in time by {timebin!r}")
-        own, target = self.work_dir / ms, self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
+        own = self.work_dir / ms
+        target = Path(outputvis) if outputvis else \
+            self.work_dir / "calibrated_data" / f"{product_name(project_code, source)}.ms"
         if not is_complete_table(own):
             raise BackendError(f"{project_code}: {own} (phase centre {source}) is missing or incomplete; import again")
         try:
@@ -1216,7 +1222,7 @@ class DaskMsExportOps(CasaExportOps):
         split, :mod:`vlbipy.solvers.split_record`); returns its path, or None when it has to be split again."""
         from ..solvers import split_record
         seconds = _timebin_seconds(timebin)
-        target = Path(outputvis) if outputvis else self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
+        target = Path(outputvis) if outputvis else find(self.work_dir / "calibrated_data", project_code, source, ".ms")
         if seconds is None or not target.is_dir():
             return None
         ms = self.backend.ms_path(project_code)

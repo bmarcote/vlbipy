@@ -39,6 +39,7 @@ from typing import Optional
 
 import numpy as np
 
+from . import products
 from .logging_utils import get_logger, warnings
 from .models import CalTable
 
@@ -71,13 +72,12 @@ def fits_statistics(path: str) -> dict:
 
 def epoch_image_statistics(obs) -> dict:
     """``{source: {robust: statistics}}`` of the images an epoch has on disk."""
-    image_dir = Path(obs.work_dir) / "images"
     stats: dict = {}
     for name in (obs.metadata.source_names if obs.metadata else obs.sources.names):
-        for path in sorted(image_dir.glob(f"{obs.project_code}_{name}.robust*.fits")):
-            robust = path.name[len(f"{obs.project_code}_{name}.robust"):-len(".fits")]
+        images = products.images(Path(obs.work_dir) / "images", obs.project_code, name, obs.source_role(name))
+        for robust, path in images.items():
             try:
-                stats.setdefault(name, {})[robust] = fits_statistics(str(path))
+                stats.setdefault(name, {})[f"{robust:g}"] = fits_statistics(str(path))
             except Exception as exc:  # noqa: BLE001 - statistics are a report, not a product
                 logger.debug("could not measure {}: {}", path, exc)
     return stats
@@ -511,6 +511,11 @@ def _has_source(obs, source: str) -> bool:
     return source in (obs.metadata.source_names if obs.metadata is not None else obs.sources.names)
 
 
+def _campaign_role(observations: list, source: str):
+    """The role of ``source`` in the campaign, for the names of its files: that of the first epoch that gives it one."""
+    return next((role for obs in observations if (role := obs.source_role(source))), None)
+
+
 def _joint_step(source: str) -> str:
     """Pipeline step owning a calibrator's per-epoch joint-model corrections."""
     return f"joint_{source}"
@@ -521,7 +526,7 @@ def _reimage_reason(obs, steps: set[str], img_cfg: dict) -> str:
 
     They can when none of them was made after ``steps`` (the ``joint_<source>`` tables just dropped from its
     chain) completed, and all were made with the imaging ``settings`` in force (as their image reports,
-    ``images/<code>_<source>.search.json``, record). A combination interrupted after it refined the epochs
+    ``images/<code>_<role>_<source>.search.json``, record). A combination interrupted after it refined the epochs
     leaves its tables in the chains but its images untouched: those are then the "before" images already,
     and only the calibrated data are redone.
     """
@@ -531,7 +536,6 @@ def _reimage_reason(obs, steps: set[str], img_cfg: dict) -> str:
     joint = [entry["timestamp"] for step in steps if (entry := state.get(step, {})).get("status") == "done"
              and entry.get("timestamp")]
     calibrators = _self_calibrated_sources(obs)
-    image_dir = Path(obs.work_dir) / "images"
     for name in (obs.metadata.source_names if obs.metadata else obs.sources.names):
         wanted = json.loads(json.dumps(method_keywords(source_imaging_settings(img_cfg, calibrators, name))))
         entry = state.get(f"clean_{name}", {})
@@ -540,7 +544,7 @@ def _reimage_reason(obs, steps: set[str], img_cfg: dict) -> str:
         if joint and str(entry.get("timestamp", "")) > min(joint):
             return f"the images of {name} were made with the joint calibration"
         try:
-            recorded = json.loads((image_dir / f"{obs.project_code}_{name}.search.json").read_text()).get("imaging")
+            recorded = json.loads(obs.product("images", name, ".search.json").read_text()).get("imaging")
         except (OSError, ValueError, AttributeError):
             recorded = None
         if recorded != wanted:
@@ -584,8 +588,8 @@ def refine_calibrator(observations: list, source: str, root: Path, name: str, co
                 ", x".join(f"{level:.2f}" for level in levels),
                 "from the visibilities" if measured else "from the total flux of each epoch's own model",
                 ", ".join(f"{flux:.3f}" for flux in fluxes))
-    combined = backend.export.merge(codes, [source], inputs=splits, scales=scales,
-                                    outputvis=str(root / "data" / f"{name}_{source}.joint.ms"))
+    data = products.claim(root / "data", name, source, _campaign_role(observations, source))
+    combined = backend.export.merge(codes, [source], inputs=splits, scales=scales, outputvis=f"{data}.joint.ms")
     (root / "selfcal").mkdir(parents=True, exist_ok=True)
     model = difmap.joint_model(combined, str(root / "selfcal" / f"{name}.{source}.joint"),
                                robust_values=robust_values, solints=solints,
@@ -666,14 +670,15 @@ def image_combined(by_source: dict[str, list], root: Path, name: str, config: di
         codes = [obs.project_code for obs in observations]
         try:
             splits = [obs.clean.split_ms(source) for obs in observations]
-            combined = observations[0]._backend.export.merge(codes, [source], inputs=splits,
-                                                             outputvis=str(root / "data" / f"{name}_{source}.ms"))
+            role = _campaign_role(observations, source)
+            data = products.claim(root / "data", name, source, role)
+            combined = observations[0]._backend.export.merge(codes, [source], inputs=splits, outputvis=f"{data}.ms")
         except Exception as exc:  # noqa: BLE001 - one source failing must not lose the rest
             results[source] = exc
             continue
         results[source] = {"epochs": codes, "ms": combined}
         settings[source] = difmap.source_imaging_settings(img_cfg, _self_calibrated_sources(observations[0]), source)
-        jobs[source] = {"split_ms": combined, "imagename": str(image_dir / f"{name}_{source}"),
+        jobs[source] = {"split_ms": combined, "imagename": str(products.claim(image_dir, name, source, role)),
                         "robust_values": [float(r) for r in img_cfg.get("robust", [-2, 0, 2])],
                         "average_channels": bool(img_cfg.get("average_channels", True)),
                         **settings[source], **_search_settings(img_cfg)}
@@ -681,7 +686,7 @@ def image_combined(by_source: dict[str, list], root: Path, name: str, config: di
         if isinstance(report, Exception):
             results[source] = report
             continue
-        _write_image_report(image_dir / f"{name}_{source}.search.json", report, settings[source])
+        _write_image_report(Path(f"{jobs[source]['imagename']}.search.json"), report, settings[source])
         try:
             png = plot_image_grid({source: {robust: info["fits"] for robust, info in report["images"].items()}},
                                   image_dir, name)

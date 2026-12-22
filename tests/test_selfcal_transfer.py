@@ -27,6 +27,7 @@ def _obs(tmp_path, *, references=("PC",), receivers=("TGT", "CHK"), inverse=Fals
                                  supports=lambda *a: False),
         _selfcal_results={},
         clean=SimpleNamespace(split_ms=lambda source, **kw: f"{source}.ms"),
+        claim_products=lambda directory, source: tmp_path / directory / f"test_{source}",
         flag=SimpleNamespace(smart_enabled=lambda: False, phaseref_gaps=lambda **kw: {}),
         drop_gaintables=lambda steps: None,
         add_gaintable=lambda table, step: tables.append(table) or table,

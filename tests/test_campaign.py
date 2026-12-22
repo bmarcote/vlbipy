@@ -15,7 +15,8 @@ import pytest
 
 from vlbipy import campaign
 from vlbipy.backends import difmap
-from vlbipy.models import CalTable
+from vlbipy.models import CalTable, SourceType
+from vlbipy.observation import Observation
 
 
 # --------------------------------------------------------------------------- #
@@ -163,6 +164,13 @@ class FakeObs:
 
     def phaseref_plan(self, *, refresh=False):
         return FakePlan(self._references)
+
+    product = Observation.product
+
+    def source_role(self, source):
+        if source in {s.name for s in self.sources.targets}:
+            return SourceType.TARGET
+        return SourceType.PHASE_CALIBRATOR if source in self._references else SourceType.CHECK_SOURCE
 
     @property
     def _caltables_path(self):
@@ -384,7 +392,7 @@ def test_combine_epochs_joint_model_then_refine_then_refresh_then_combine(rig):
     # Combined imaging merges every source (without flux scaling) and images all jobs.
     combined = [m for m in merge if m["outputvis"].endswith(".ms") and ".joint." not in m["outputvis"]]
     assert {Path(m["outputvis"]).name for m in combined} == \
-        {"V589_JCAL.ms", "V589_TGT.ms", "V589_CHK.ms"}
+        {"V589_pcal_JCAL.ms", "V589_target_TGT.ms", "V589_check_CHK.ms"}
     assert all(m["scales"] is None for m in combined)
     assert len(rig.calls["image_jobs"]) == 1
     assert len(rig.calls["image_jobs"][0]) == 3
@@ -661,7 +669,7 @@ def test_missing_combined_ms_invalidates_cache(rig):
     import shutil
     vlbi, _ = make_campaign(rig)
     campaign.combine_epochs(vlbi)
-    shutil.rmtree(rig.tmp / "combined" / "data" / "V589_TGT.ms")
+    shutil.rmtree(rig.tmp / "combined" / "data" / "V589_target_TGT.ms")
     n_events = len(rig.events)
     campaign.combine_epochs(vlbi)
     assert len(rig.events) > n_events
@@ -681,7 +689,7 @@ def test_missing_combined_image_invalidates_cache(rig):
     """A report whose combined FITS image is gone cannot be reused."""
     vlbi, _ = make_campaign(rig)
     campaign.combine_epochs(vlbi)
-    (rig.tmp / "combined" / "images" / "V589_TGT.robust0.fits").unlink()
+    (rig.tmp / "combined" / "images" / "V589_target_TGT.robust0.fits").unlink()
     n_events = len(rig.events)
     campaign.combine_epochs(vlbi)
     assert len(rig.events) > n_events
@@ -763,7 +771,7 @@ def test_campaign_membership_invalidates_cache_without_chain_mtimes(rig, change)
     assert first["name"] == redone["name"] == "V589"
     assert redone["epochs"] == codes
     assert redone["combined"]["TGT"]["epochs"] == codes
-    assert rig.calls["joint_model"][-1]["combined_ms"].endswith("V589_JCAL.joint.ms")
+    assert rig.calls["joint_model"][-1]["combined_ms"].endswith("V589_pcal_JCAL.joint.ms")
     assert len(rig.calls["joint_model"]) == 2
 
 

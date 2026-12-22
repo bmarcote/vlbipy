@@ -277,7 +277,7 @@ amplitude per antenna and subband (`target_amplitude`), against a model fitted t
 the closures, and kept only when the dynamic range rises and the
 closures fit no worse. The table is applied to that target only. Positions stay
 those of the phase-referenced image, kept as
-`images/<code>_<source>.phaseref.fits`. `true` tries every target, `false` none;
+`images/<code>_target_<source>.phaseref.fits`. `true` tries every target, `false` none;
 `obs.selfcal.target("NAME")` does one by hand. Check sources are never
 self-calibrated on themselves.
 

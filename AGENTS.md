@@ -533,6 +533,17 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   of every source, made from its split. A command without `--backend`/`--network` uses those of the previous run
   (`VLBIObs._adopt_saved_setup`), and `vlbipy image -t` names the sources to image without declaring roles.
 
+## File names of one source (2026-12-22) (products.py)
+
+- `<code>_<role>_<source>.<what>` (`target`, `pcal`, `fringefinder`, `check`, `ampcal`, `polcal`) in `calibrated_data/`,
+  `images/`, `combined/data|images` and for the set of another phase centre (dask-ms). No role: `<code>_<source>`, which is
+  also what every version before this one wrote. `plots/` and `selfcal/` (`<code>.<source>.*`) have no role in the name.
+- Never build such a name by hand. Reading: `obs.product(directory, source, suffix)` (without an observation:
+  `products.find`, `products.images`), which also finds it under the older name or another role. Writing:
+  `obs.claim_products(directory, source)`, which renames what is there first, so that a source never has two splits.
+- Backends do not know the roles: `outputvis`, `imagename` and `split_ms` give them the paths. A command that was not told a
+  role (`vlbipy image -t`) must not rename to a name without one: `claim` keeps the name on disk.
+
 ## Closure model for self-calibration (2026-12-22)
 
 - `[selfcal].model = "closure"` (off by default): `backends/difmap.closure_model` gives the calibrator difmapy's
@@ -554,7 +565,7 @@ The science is in `reduce-vlbi-data/references/calibration-accuracy.md`; this is
   `selfcal_<source>` applied to it only, its split updated in place): phases, then the Bayesian gscale; with phases
   alone a 15% station error bends the image model (3C395 wrong in 2 of 6 trials). Always against its closure model: from a model
   fit of the phase-referenced data 3C395 self-calibrates to a dynamic range of 86 on a wrong structure. Positions
-  come from `images/<code>_<source>.phaseref.fits` (`self_calibration` in the image record), not from the images.
+  come from `images/<code>_target_<source>.phaseref.fits` (`self_calibration` in the image record), not from the images.
 - One 10-s sample of nothing (DE, 5e-4 Jy) weighed 1700 times its baseline's others after `statwt` and was 45% of the
   chi-squared of 3C395: every fit bent to it. `statwt.outlying_weights` and `difmap._flag_heavy_samples` refuse weights
   over 100 times the median. A chi-squared that rises when it cannot (gscale with the model held) is worth a look.

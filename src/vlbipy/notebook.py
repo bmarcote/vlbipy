@@ -517,8 +517,8 @@ def _data_cells(obs) -> list:
     sources = list(obs.metadata.source_names) if obs.metadata else list(obs.sources.names)
     refant = str(obs.refant).split(",")[0] if obs.metadata else ""
     cells = [_md("## Data — interactive plots\n\n"
-                 "The per-source calibrated splits (`calibrated_data/<code>_<source>.ms`, one channel per "
-                 "subband) open in **difmapy**. With a display its pyqtgraph windows appear from the kernel "
+                 "The per-source calibrated splits (`calibrated_data/<code>_<role>_<source>.ms`, one channel "
+                 "per subband) open in **difmapy**. With a display its pyqtgraph windows appear from the kernel "
                  "(`set_mode('window')`), with difmap's flagging keys (drag-select, `Ctrl+Z` undo, `F` "
                  "unflag nearest) — `radplot`, `vplot(nplot, refant)`, `tplot`, `uvplot`, `specplot`, "
                  "`mapplot`. When done, `d.save_flags()` writes the flags into the split and "
@@ -529,7 +529,7 @@ from difmapy.plots.base import set_mode, has_display
 set_mode("window" if has_display() else "inline")
 REFANT = {refant!r} or obs.refant.split(",")[0]
 def split(source):
-    return str(Path(obs.work_dir) / "calibrated_data" / f"{{obs.project_code}}_{{source}}.ms")
+    return str(obs.product("calibrated_data", source, ".ms"))
 print("display:", has_display(), "| plots in", ("windows" if has_display() else "inline images"))""")]
     for source in sources:
         cells.append(_md(f"### {source}"))

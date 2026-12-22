@@ -93,6 +93,9 @@ class Observation:
         self.clean = SimpleNamespace(split_ms=lambda name, force=False: self.calls.append(("split", name, force)) or name)
         self.export = SimpleNamespace(per_source=lambda **k: self.calls.append(("update", tuple(k["sources"]), k["update"])))
 
+    def claim_products(self, directory, source):
+        return self.work_dir / directory / f"x_target_{source}"
+
     def drop_gaintables(self, steps):
         gone = [t for t in self.gaintables if t.step in steps]
         self.gaintables = [t for t in self.gaintables if t.step not in steps]

@@ -134,6 +134,7 @@ class ImportDataNamespace(Namespace):
             # source declared as a calibrator stays with it.
             kwargs.setdefault("prefer", [s.name for s in obs.sources.targets])
             kwargs.setdefault("keep", [s.name for s in obs.sources.calibrators])
+            kwargs.setdefault("roles", {s.name: s.source_type for s in obs.sources})
             self._backend.data.import_data(self._code, obs.sources.names, scan_gap=scan_gap,
                                            files=file_list, delete=force,
                                            mms=imp_cfg.get("mms", True),
@@ -2814,14 +2815,14 @@ class FlagNamespace(Namespace):
     def from_split(self, source: TargetLike = None, *, flag_backup: bool = True) -> int:
         """Carry flags edited in a per-source split (e.g. by difmapy) to the parent measurement set.
 
-        Compares ``calibrated_data/<code>_<source>.ms`` with the FLAG snapshot taken
+        Compares ``calibrated_data/<code>_<role>_<source>.ms`` with the FLAG snapshot taken
         when it was split and applies the newly flagged rows as ``flagdata``
         commands (baseline, subband, time range). Returns the number of commands.
         """
         from ..interactive import flag_commands_from_split, run_flag_commands
         obs = self._obs
         src = self._resolve_source_name(source)
-        split = Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{src}.ms"
+        split = obs.product("calibrated_data", src, ".ms")
         if not split.is_dir():
             raise StepError("flag_from_split", f"{self._code}: no split measurement set for {src} at {split}")
         commands = flag_commands_from_split(str(split), field=src)
@@ -3772,17 +3773,18 @@ class CleanNamespace(Namespace):
         the parent's flags are not compared.
         """
         obs = self._obs
-        path = Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{source}.ms"
+        path = obs.product("calibrated_data", source, ".ms")
         if force or not path.is_dir():
+            path = Path(f"{obs.claim_products('calibrated_data', source)}.ms")
             timebin, chanbin = obs.export.averaging(source)
             updated = None
             if update and path.is_dir():
                 updated = self._backend.export.update_split(self._code, source, timebin=timebin, chanbin=chanbin,
-                                                            metadata=obs.metadata)
+                                                            metadata=obs.metadata, outputvis=str(path))
             if updated:
                 return updated
             path = Path(self._backend.export.ms(self._code, source, timebin=timebin, chanbin=chanbin,
-                                                metadata=obs.metadata))
+                                                metadata=obs.metadata, outputvis=str(path)))
             _flag_split_subarrays(obs, source, path)
         return str(path)
 
@@ -3809,11 +3811,12 @@ class CleanNamespace(Namespace):
             start, own = difmap.target_model_path(prefix), _target_selfcal(prefix)
         elif str(obs.config.get("selfcal", {}).get("model", "modelfit")).strip().lower() == "closure":
             start = difmap.closure_model_path(prefix)
-        report = difmap.image_source(split, str(image_dir / f"{self._code}_{src}"), robust_values=robust_values,
+        stem = obs.claim_products("images", src)
+        report = difmap.image_source(split, str(stem), robust_values=robust_values,
                                      average_channels=bool(img_cfg.get("average_channels", True)),
                                      start_model=start, **settings, **_search_settings(img_cfg))
         report["self_calibration"] = own
-        _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
+        _write_search_report(Path(f"{stem}.search.json"), report, settings)
         return [_image_from_difmap(src, info, weighting) for info in report["images"].values()]
 
     def _image(self, target, robust, imager, *, imsize=None, weighting=None, niter=None,
@@ -3842,6 +3845,9 @@ class CleanNamespace(Namespace):
             images = self._image_with_difmap(src, [float(r) for r in robust_values], img_cfg, weighting, niter,
                                              **kwargs)
         else:
+            # The calibrated split when there is one, else the source is imaged from the whole measurement set.
+            kwargs.setdefault("imagename", str(obs.claim_products("images", src)))
+            kwargs.setdefault("split_ms", str(obs.product("calibrated_data", src, ".ms")))
             images = [self._backend.image.clean(self._code, src, robust=float(r), imager=imager,
                                                 imsize=imsize, weighting=weighting, niter=niter, **kwargs)
                       for r in robust_values]
@@ -3879,7 +3885,7 @@ def _target_selfcal(prefix: str) -> dict:
 
 
 def _write_image_report(path: Path, report: dict, settings: Optional[dict] = None) -> None:
-    """Save what imaging a source with difmapy found, as JSON (``images/<code>_<source>.search.json``).
+    """Save what imaging a source with difmapy found, as JSON (``images/<code>_<role>_<source>.search.json``).
 
     The source search (peak, significance, offset) and the shift applied, the statistics of every image
     (the dashboard shows these: they are the latest images, also when a campaign re-imaged the epoch
@@ -3959,7 +3965,7 @@ def _require_current_selfcal(obs, settings: dict, sources=()) -> None:
                                         "--force alone cannot safely undo already-applied legacy gains.")
     for step in sorted(steps):
         source = step[len("selfcal_"):]
-        path = Path(obs.work_dir) / "images" / f"{obs.project_code}_{source}.search.json"
+        path = obs.product("images", source, ".search.json")
         try:
             imaging = json.loads(path.read_text(encoding="utf-8")).get("imaging") or {}
             current = imaging.get("method") == "modelfit" and imaging.get("revision") == revision
@@ -4113,6 +4119,7 @@ class SelfcalNamespace(Namespace):
         defer_cfg = cfg.get("defer_antennas", {})
         deferred = defer_cfg.get(obs.observatory, defer_cfg.get("default", [])) if isinstance(defer_cfg, dict) \
             else (defer_cfg or [])
+        stem = obs.claim_products("images", src)
         logger.info("selfcal[{}]: difmapy on {} ({}; phases {})", src, Path(split).name,
                     "fringe finder" if is_finder else "phase reference", "transferred" if transfer else "kept local")
         report = difmap.calibrate_source(
@@ -4123,7 +4130,7 @@ class SelfcalNamespace(Namespace):
             max_bad_fraction=float(cfg.get("max_bad_fraction", 0.25)),
             bayes_models=bayes_models,
             prior_sigma=float(cfg.get("prior_sigma", 0.1)), workers=cfg.get("workers") or None,
-            imagename=str(image_dir / f"{self._code}_{src}"), **settings,
+            imagename=str(stem), **settings,
             fixed_antennas=tuple(fixed), deferred_antennas=tuple(deferred),
             fix_stage1=bool(cfg.get("fix_stage1", True)), bayes_per_if=bool(cfg.get("bayes_per_if", True)),
             bayes_if_sigma=float(cfg.get("bayes_if_sigma", 0.1) or 0.0) or None,
@@ -4139,7 +4146,7 @@ class SelfcalNamespace(Namespace):
             fast_phase_rms=float(cfg.get("fast_phase_rms", difmap.FAST_PHASE_RMS) or difmap.FAST_PHASE_RMS),
             **{**_search_settings(img_cfg), **kwargs})
         self._warn_fast_phases(src, report.get("phase_stability") or {}, transfer)
-        _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
+        _write_search_report(Path(f"{stem}.search.json"), report, settings)
         apply_to = self._apply_to(src)
         # The time-dependent amplitude curve of a calibrator corrects that calibrator. It goes to the fields it
         # serves only with [selfcal].time_amplitude_transfer: solved per scan against the calibrator's own model,
@@ -4161,7 +4168,7 @@ class SelfcalNamespace(Namespace):
                                        interp="linear", apply_to=apply_to, snr=0.0), step)
             if time_entry is not None:
                 obs.add_gaintable(time_entry, step)
-            _write_search_report(image_dir / f"{self._code}_{src}.search.json", report, settings)
+            _write_search_report(Path(f"{stem}.search.json"), report, settings)
             images = [_image_from_difmap(src, info) for info in report["images"].values()]
             rounds = [dict(r, mode="phase") for r in report["rounds"]]
             result = SelfcalResult(src, rounds, any(r["accepted"] for r in rounds), images[0] if images else None)
@@ -4371,7 +4378,7 @@ class SelfcalNamespace(Namespace):
         ``mode`` True does it whatever the target's brightness, "auto" only with ``[selfcal].target_min_snr`` (20) on
         its long baselines in one scan; it is kept only when it helps. The table (``selfcal_<target>``) is applied to
         this target only and, with ``update``, to its split. The phase-referenced image, which has its position, is
-        kept as ``images/<code>_<target>.phaseref.fits``. Returns the report (``used``, ``reason``, ``snr``, ...).
+        kept as ``images/<code>_target_<source>.phaseref.fits``. Returns the report (``used``, ``reason``, ``snr``, ...).
         """
         from ..backends import difmap
         obs = self._obs
@@ -4385,7 +4392,7 @@ class SelfcalNamespace(Namespace):
         out_dir, image_dir = Path(obs.work_dir) / "selfcal", Path(obs.work_dir) / "images"
         for directory in (out_dir, image_dir):
             directory.mkdir(parents=True, exist_ok=True)
-        image = image_dir / f"{self._code}_{name}.phaseref.fits"
+        image = Path(f"{obs.claim_products('images', name)}.phaseref.fits")
         image.unlink(missing_ok=True)
         settings = difmap.imaging_settings(img_cfg)
         report = difmap.calibrate_target(
@@ -4615,17 +4622,19 @@ class ExportNamespace(Namespace):
     def uvfits(self, source: TargetLike = None, **kwargs) -> str:
         """UVFITS of the calibrated data of a source (default: the first target), next to its split.
 
-        The split (``calibrated_data/<code>_<source>.ms``, averaged as ``[export]`` says) is made first when
+        The split (``calibrated_data/<code>_<role>_<source>.ms``, averaged as ``[export]`` says) is made first when
         there is none; ``per_source(force=True)`` makes them again after a change of the calibration.
         """
         src = self._resolve_source_name(source)
-        if self._backend.requires_data_files:
-            kwargs.setdefault("split_ms", self._obs.clean.split_ms(src))
+        if self._backend.requires_data_files and "split_ms" not in kwargs:
+            self._obs.clean.split_ms(src)
+        kwargs.setdefault("split_ms", f"{self._obs.claim_products('calibrated_data', src)}.ms")
         return self._backend.export.uvfits(self._code, src, **kwargs)
 
     def ms(self, source: TargetLike = None, **kwargs) -> str:
         """Split a source into its own measurement set."""
         src = self._resolve_source_name(source)
+        kwargs.setdefault("outputvis", f"{self._obs.claim_products('calibrated_data', src)}.ms")
         path = self._backend.export.ms(self._code, src, **kwargs)
         _flag_split_subarrays(self._obs, src, path)
         return path
@@ -4667,7 +4676,7 @@ class ExportNamespace(Namespace):
         products: dict[str, str] = {}
         for name, centre in record.items():
             reference = centre["reference"]
-            splits = [Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{n}.ms" for n in (name, reference)]
+            splits = [obs.product("calibrated_data", n, ".ms") for n in (name, reference)]
             try:
                 signature = phase_centres.reference_signature(self._backend.ms_path(self._code), reference, splits[1])
                 if not force and centre.get("calibrated_as") == signature and splits[0].is_dir():
@@ -4675,7 +4684,8 @@ class ExportNamespace(Namespace):
                 timebin, chanbin = self.averaging(reference)
                 products[name] = self._backend.export.phase_centre(
                     self._code, name, reference, centre["ms"], tables=obs.calibrate.transfer_chain(), timebin=timebin,
-                    chanbin=chanbin, metadata=obs.metadata)
+                    chanbin=chanbin, metadata=obs.metadata,
+                    outputvis=f"{obs.claim_products('calibrated_data', name)}.ms")
                 _flag_split_subarrays(obs, reference, products[name])
                 centre["calibrated_as"] = signature
                 phase_centres.save_record(obs.work_dir, record)
@@ -4717,7 +4727,7 @@ class ExportNamespace(Namespace):
         obs = self._obs
         names = obs.metadata.source_names if obs.metadata else obs.sources.names
         if not obs._state.should_run("split", force=force):
-            done = {name: Path(obs.work_dir) / "calibrated_data" / f"{self._code}_{name}.ms" for name in names}
+            done = {name: obs.product("calibrated_data", name, ".ms") for name in names}
             return {name: str(path) for name, path in done.items() if path.is_dir()}
         if sources:
             names = [n for n in names if n in set(sources)]
@@ -4730,14 +4740,15 @@ class ExportNamespace(Namespace):
         for name in names:
             timebin, chanbin = self.averaging(name)
             try:
+                path = f"{obs.claim_products('calibrated_data', name)}.ms"
                 if name in in_place and set(kwargs) <= {"metadata"}:
-                    updated = self._backend.export.update_split(self._code, name, timebin=timebin,
-                                                                chanbin=chanbin, metadata=kwargs["metadata"])
+                    updated = self._backend.export.update_split(self._code, name, timebin=timebin, chanbin=chanbin,
+                                                                metadata=kwargs["metadata"], outputvis=path)
                     if updated:
                         products[name] = updated
                         continue
                 products[name] = self._backend.export.ms(
-                    self._code, name, **{"timebin": timebin, "chanbin": chanbin, **kwargs})
+                    self._code, name, **{"timebin": timebin, "chanbin": chanbin, "outputvis": path, **kwargs})
                 _flag_split_subarrays(obs, name, products[name])
             except Exception as exc:  # noqa: BLE001 - one bad field must not lose the others
                 warnings.anomaly(f"{self._code}: could not split {name}: {exc}")

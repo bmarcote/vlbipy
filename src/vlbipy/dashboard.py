@@ -27,6 +27,7 @@ import numpy as np
 from astropy.time import Time
 from loguru import logger
 
+from . import products
 # The thresholds shared with the general comments are defined once, in vlbipy.comments.
 from .comments import (FRINGE_DETECTION_SNR, GAIN_BAD_DEVIATION, GAIN_DECIMALS, GAIN_WARN_DEVIATION,
                        NO_DATA_FLAGGED_FRACTION, TENTATIVE_DETECTION_SIGMA, build_comments, group_comments,
@@ -361,7 +362,7 @@ def _source_rows(observation, metadata) -> list[dict]:
     for name, centre in load_phase_centres(observation.work_dir).items():
         reference = by_name.get(centre["reference"], {})
         coords = SkyCoord(centre["ra_deg"] * u.deg, centre["dec_deg"] * u.deg)
-        row = {"name": name, "type": reference.get("type", "target"), "id": "",
+        row = {"name": name, "type": products.source_role(observation, name).value, "id": "",
                "ra": sexagesimal(coords.ra, unit=u.hourangle, sep=":", precision=4, pad=True),
                "dec": sexagesimal(coords.dec, unit=u.deg, sep=":", precision=3, alwayssign=True, pad=True),
                "ra_deg": centre["ra_deg"], "dec_deg": centre["dec_deg"], "n_scans": reference.get("n_scans", 0)}
@@ -481,13 +482,13 @@ def _download_entry(path: Path, work_dir: Path, label: str, kind: str) -> dict:
             "is_dir": is_dir, "size_bytes": size, "size_human": human_size(size)}
 
 
-def _source_downloads(work_dir: Path, project_code: str, source_names: list[str]) -> dict[str, list[dict]]:
+def _source_downloads(work_dir: Path, project_code: str, sources: list[dict]) -> dict[str, list[dict]]:
     """Per-source data products that exist on disk, keyed by source name.
 
-    Looks for ``calibrated_data/<code>_<source>.uvfits``,
-    ``calibrated_data/<code>_<source>.ms`` (a directory) and every
-    ``images/<code>_<source>.robust*.fits``. Missing files are simply omitted, so
-    a source with nothing on disk maps to an empty list.
+    Looks for ``calibrated_data/<code>_<role>_<source>.uvfits``,
+    ``calibrated_data/<code>_<role>_<source>.ms`` (a directory) and every
+    ``images/<code>_<role>_<source>.robust*.fits`` (:mod:`vlbipy.products`). Missing files are simply
+    omitted, so a source with nothing on disk maps to an empty list.
 
     Parameters
     ----------
@@ -495,8 +496,8 @@ def _source_downloads(work_dir: Path, project_code: str, source_names: list[str]
         Project directory holding ``calibrated_data/`` and ``images/``.
     project_code : str
         Project code prefixing every product file name.
-    source_names : list of str
-        Sources to look for, in the order they should be displayed.
+    sources : list of dict
+        Context source rows (``name``, ``type``), in the order they should be displayed.
 
     Returns
     -------
@@ -504,23 +505,17 @@ def _source_downloads(work_dir: Path, project_code: str, source_names: list[str]
         ``{source: [entry, ...]}`` with one :func:`_download_entry` per product.
     """
     data_dir, image_dir = Path(work_dir) / "calibrated_data", Path(work_dir) / "images"
-    images = sorted(p.name for p in image_dir.iterdir()) if image_dir.is_dir() else []
     out: dict[str, list[dict]] = {}
-    for name in source_names:
-        entries = []
-        uvfits, measurement_set = data_dir / f"{project_code}_{name}.uvfits", data_dir / f"{project_code}_{name}.ms"
+    for source in sources:
+        name, role, entries = source["name"], source.get("type"), []
+        uvfits, measurement_set = (products.find(data_dir, project_code, name, suffix, role)
+                                   for suffix in (".uvfits", ".ms"))
         if uvfits.is_file():
             entries.append(_download_entry(uvfits, work_dir, "Calibrated UVFITS", "uvfits"))
         if measurement_set.is_dir():
             entries.append(_download_entry(measurement_set, work_dir, "Calibrated measurement set", "ms"))
-        robusts = []
-        for file_name in images:
-            match = re.fullmatch(rf"{re.escape(project_code)}_{re.escape(name)}\.robust(-?\d+)\.fits", file_name)
-            if match:
-                robusts.append((int(match.group(1)), match.group(1), file_name))
-        for _, robust, file_name in sorted(robusts):
-            label = f"CLEAN image FITS (robust {robust})"
-            entries.append(_download_entry(image_dir / file_name, work_dir, label, "fits"))
+        for robust, path in products.images(image_dir, project_code, name, role).items():
+            entries.append(_download_entry(path, work_dir, f"CLEAN image FITS (robust {robust:g})", "fits"))
         out[name] = entries
     return out
 
@@ -1039,7 +1034,7 @@ def _step_statuses(observation) -> dict:
 def _source_results(work_dir: Path, project_code: str, sources: list[dict]) -> list[dict]:
     """What the imaging left on disk per source: the source search and the CLEAN image statistics.
 
-    Reads ``images/<code>_<source>.search.json`` (written for every source difmapy imaged) and the
+    Reads ``images/<code>_<role>_<source>.search.json`` (written for every source difmapy imaged) and the
     self-calibration report ``selfcal/<code>.<source>.json`` (calibrators only), whose ``images`` hold the
     peak, rms and SNR (peak / rms, ``dynamic_range``) per robust value. The images themselves are never opened.
 
@@ -1059,12 +1054,13 @@ def _source_results(work_dir: Path, project_code: str, sources: list[dict]) -> l
         with ``detected``, ``recentred`` (bool) and ``snr``, ``peak``, ``rms``, ``fov_mas``, ``offset_mas``,
         ``offset_beams`` (float or None); ``images`` is a list of ``{"robust", "peak", "rms",
         "dynamic_range", "model_flux"}`` ordered by robust: from the self-calibration report of a calibrator,
-        else from the search record of the final imaging (``images/<code>_<source>.search.json``).
+        else from the search record of the final imaging (``images/<code>_<role>_<source>.search.json``).
     """
     results = []
     for source in sources:
         name = source["name"]
-        found = _read_json_object(Path(work_dir) / "images" / f"{project_code}_{name}.search.json")
+        found = _read_json_object(products.find(Path(work_dir) / "images", project_code, name, ".search.json",
+                                                source.get("type")))
         report = _read_json_object(Path(work_dir) / "selfcal" / f"{project_code}.{name}.json")
         search = found.get("search") or report.get("search")
         if isinstance(search, dict) and search:
@@ -1208,8 +1204,7 @@ def collect(obs, *, flag_statistics: Optional[dict] = None) -> dict:
                      "excluding_dead": excluding_dead},
         "sources": sources,
         "scans": _scan_rows(metadata, source_roles, refant_names, no_data_antennas),
-        "downloads": _source_downloads(Path(observation.work_dir), observation.project_code,
-                                       [s["name"] for s in sources]),
+        "downloads": _source_downloads(Path(observation.work_dir), observation.project_code, sources),
         "gain_corrections": _gain_corrections(Path(observation.work_dir), observation.project_code, sources, antennas,
                                               list(freq.channel_freqs) if freq else [], freq.n_subbands if freq else 0),
         "caltables": [t.to_dict() for t in observation.gaintables],

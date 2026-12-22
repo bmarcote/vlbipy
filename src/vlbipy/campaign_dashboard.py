@@ -33,6 +33,7 @@ from typing import Optional
 
 import numpy as np
 
+from . import products
 from .comments import is_tentative
 from .dashboard import CSS, JS, relative_href
 from .logging_utils import get_logger
@@ -146,16 +147,6 @@ def load_epoch(code: str, work_dir) -> Epoch:
             sources.setdefault(name, {"role": "other", "ra_deg": None, "dec_deg": None})
             sources[name]["role"] = str(entry.get("role") or sources[name]["role"])
     return Epoch(code=code, work_dir=work_dir, mjd=mjd, date=str(observation.get("date") or ""), sources=sources)
-
-
-def _image_paths(image_dir: Path, prefix: str) -> dict[float, Path]:
-    """``{robust: path}`` of the images ``<prefix>.robust<r>.fits`` in ``image_dir``."""
-    found = {}
-    for path in Path(image_dir).glob(f"{prefix}.robust*.fits"):
-        match = re.fullmatch(re.escape(prefix) + r"\.robust([-+]?\d+(?:\.\d+)?)\.fits", path.name)
-        if match:
-            found[float(match.group(1))] = path
-    return dict(sorted(found.items()))
 
 
 @dataclass
@@ -444,17 +435,18 @@ def collect_campaign(name: str, root, epochs: list[Epoch]) -> CampaignData:
     rows: dict[str, list[SourceEpoch]] = {}
     for source in roles:
         for epoch in epochs:
-            image_dir = epoch.work_dir / "images"
-            prefix = f"{epoch.code}_{source}"
-            images = _image_paths(image_dir, prefix)
-            search = _read_json(image_dir / f"{prefix}.search.json")
+            named = (epoch.work_dir / "images", epoch.code, source)
+            role = epoch.sources.get(source, {}).get("role")
+            images = products.images(*named, role)
+            search = _read_json(products.find(*named, ".search.json", role))
             if images or search:
                 rows.setdefault(source, []).append(SourceEpoch(
                     epoch.code, images, search, href=relative_href(epoch.work_dir / "html" / "index.html", html_dir)))
-        images = _image_paths(root / "images", f"{name}_{source}")
+        named = (root / "images", name, source)
+        images = products.images(*named, roles[source])
         if images:
-            rows.setdefault(source, []).append(SourceEpoch("combined", images,
-                                                           _read_json(root / "images" / f"{name}_{source}.search.json")))
+            rows.setdefault(source, []).append(SourceEpoch(
+                "combined", images, _read_json(products.find(*named, ".search.json", roles[source]))))
     order = {role: i for i, role in enumerate(ROLE_ORDER)}
     sources = sorted(((s, roles[s]) for s in rows), key=lambda item: (order.get(item[1], len(order)), item[0]))
     return CampaignData(name=name, root=root, epochs=epochs, colours=_epoch_colours(epochs), sources=sources,

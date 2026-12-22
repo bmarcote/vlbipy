@@ -7,7 +7,7 @@ the calibrators once per pass and mixes sources that were observed at the same t
 
 * :func:`divide_rows`, used by the import (:func:`vlbipy.solvers.idi_import.import_fitsidi`), keeps every
   visibility once, leaves one source per pointing in ``<code>.mms`` (the *reference*: the target) and sends each
-  other phase centre to its own ``<code>_<source>.mms``, listed in :data:`RECORD_FILENAME`.
+  other phase centre to its own ``<code>_<role>_<source>.mms``, listed in :data:`RECORD_FILENAME`.
 * :func:`separate_passes` is what the CASA backend uses instead: ``importfitsidi`` cannot leave rows out, so every
   pass becomes a measurement set of its own, calibrators included. They are then repeated between sets, never
   inside one.

@@ -118,7 +118,7 @@ def write_work_dir(work: Path, *, phase_centres: bool = False) -> None:
         {"fraction": 0.25, "antenna": {"EF": {"fraction": 0.2}, "WB": {"fraction": 0.6}, "O8": {"fraction": 1.0}}}))
     if phase_centres:
         (work / ".phase_centres.json").write_text(json.dumps(
-            {"TARGETB": {"ms": "ts01_TARGETB.mms", "reference": "TARGET", "separation_arcsec": 24.1}}))
+            {"TARGETB": {"ms": "ts01_target_TARGETB.mms", "reference": "TARGET", "separation_arcsec": 24.1}}))
 
 
 def test_the_observation_is_described_from_the_files_of_the_working_directory(tmp_path):
@@ -201,9 +201,9 @@ def test_a_rewritten_events_file_starts_the_run_over(tmp_path):
 def test_products_are_listed_once_written(tmp_path):
     work = tmp_path / "ts01"
     write_work_dir(work)
-    for name in ("html/index.html", "ts01.ipynb", "summary.md", "calibrated_data/ts01_TARGET.uvfits",
-                 "images/ts01_TARGET.robust0.fits", "images/ts01_TARGET.robust2.fits",
-                 "images/ts01_3C84.robust0.fits", "images/ts01_3C84.robust2.fits"):
+    for name in ("html/index.html", "ts01.ipynb", "summary.md", "calibrated_data/ts01_target_TARGET.uvfits",
+                 "images/ts01_target_TARGET.robust0.fits", "images/ts01_target_TARGET.robust2.fits",
+                 "images/ts01_fringefinder_3C84.robust0.fits", "images/ts01_fringefinder_3C84.robust2.fits"):
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).write_text("x" * 10)
     (work / "ts01.mms").mkdir()
@@ -218,7 +218,7 @@ def test_products_are_listed_once_written(tmp_path):
     console = Console(width=160, record=True)
     console.print(products_table(view.projects["ts01"]))
     text = console.export_text()
-    assert "images/{ts01_3C84, ts01_TARGET} × {robust0, robust2}.fits" in text
+    assert "images/{ts01_fringefinder_3C84, ts01_target_TARGET} × {robust0, robust2}.fits" in text
     assert (work / "html/index.html").resolve().as_uri() in text
 
 

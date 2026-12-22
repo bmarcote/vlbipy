@@ -112,14 +112,16 @@ def masked_model(components: Optional[list[dict]], block: dict, flags: np.ndarra
 def recorded_model(work_dir, project_code: str, source: str) -> list[dict]:
     """The components of the latest model of ``source``, at their position from the original phase centre.
 
-    Read from the record of the final imaging (``images/<code>_<source>.search.json``) or, for a calibrator
+    Read from the record of the final imaging (``images/<code>_<role>_<source>.search.json``) or, for a calibrator
     imaged only by the self-calibration, from its report (``selfcal/<code>.<source>.json``). Empty when the
     source has not been imaged (or the record cannot be read).
     """
     import json
     from pathlib import Path
 
-    candidates = (Path(work_dir) / "images" / f"{project_code}_{source}.search.json",
+    from ..products import find
+
+    candidates = (find(Path(work_dir) / "images", project_code, source, ".search.json"),
                   Path(work_dir) / "selfcal" / f"{project_code}.{source}.json")
     for path in candidates:
         try:

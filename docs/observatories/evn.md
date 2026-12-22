@@ -63,11 +63,11 @@ from the file names:
 - each visibility is imported once, however many passes have it. Passes that disagree on the repeated visibilities
   (pulsar gates, different correlator settings) are reported: give the files of one of them in `[import] files`;
 - `<code>.mms` holds the calibrators and one source per pointing: the declared target, else the first in
-  the files. Every other phase centre is written to `<code>_<source>.mms`, with its position and separation in
+  the files. Every other phase centre is written to `<code>_target_<source>.mms`, with its position and separation in
   `.phase_centres.json`. A source declared as a calibrator stays in `<code>.mms` (in-beam calibrators);
 - when the calibration is final, each of those sets takes the flags, the weights and every calibration table of the
   target, self-calibration included. Nothing is solved or flagged again. It is then averaged and split to
-  `calibrated_data/<code>_<source>.ms` and imaged like the target, and again whenever the target's calibration
+  `calibrated_data/<code>_target_<source>.ms` and imaged like the target, and again whenever the target's calibration
   changes. `obs.export.phase_centres()` does it by hand.
 
 **`casa`**: `importfitsidi` imports whole files, so every pass gets a measurement set of its own, with its copy of the

@@ -1,7 +1,7 @@
 """Contract tests for the public API (VLBIObs + namespaces), all on the dummy backend."""
 import pytest
 
-from vlbipy import Image, ImageSet, Observation, SelfcalResult, VLBIObs
+from vlbipy import Image, ImageSet, Observation, SelfcalResult, VLBIObs, products
 
 
 def make_single():
@@ -197,8 +197,10 @@ def test_selfcal_over_list():
 def test_export_uvfits_and_ms():
     obs = make_single()
     obs.import_data()
-    assert obs.export.uvfits(source="3C286").endswith(".uvfits")
-    assert obs.export.ms(source="3C286").endswith(".ms")
+    role = products.role_tag(obs["RSM07"].source_role("3C286"))
+    assert role
+    assert obs.export.uvfits(source="3C286").endswith(f"/calibrated_data/RSM07_{role}_3C286.uvfits")
+    assert obs.export.ms(source="3C286").endswith(f"/calibrated_data/RSM07_{role}_3C286.ms")
 
 
 # -- campaign merge --

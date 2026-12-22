@@ -8,7 +8,17 @@ import pytest
 
 from vlbipy.backends import difmap
 from vlbipy.errors import StaleCalibrationError, StepError
+from vlbipy.models import SourceType
 from vlbipy.namespaces import CleanNamespace, SelfcalNamespace, _require_current_selfcal
+from vlbipy.observation import Observation
+
+
+class Observed(SimpleNamespace):
+    """A stand-in observation whose sources are all phase calibrators."""
+    product, claim_products = Observation.product, Observation.claim_products
+
+    def source_role(self, source):
+        return SourceType.PHASE_CALIBRATOR
 
 
 def test_default_policy():
@@ -34,7 +44,7 @@ def test_image_settings_and_cache(tmp_path, monkeypatch, method):
         return {"images": {}}
 
     monkeypatch.setattr(difmap, "image_source", image_source)
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test", config={})
+    obs = Observed(work_dir=tmp_path, project_code="test", config={})
     namespace = CleanNamespace(obs)
     monkeypatch.setattr(namespace, "split_ms", lambda source: "unused.ms")
     assert namespace._image_with_difmap("source", [0], {"max_components": 1}, "briggs", 17,
@@ -42,7 +52,7 @@ def test_image_settings_and_cache(tmp_path, monkeypatch, method):
     assert captured["method"] == method
     assert captured["niter"] == 17
     assert captured["component_sigma"] == 8
-    report = json.loads((tmp_path / "images/test_source.search.json").read_text())
+    report = json.loads((tmp_path / "images/test_pcal_source.search.json").read_text())
     assert report["imaging"] == difmap.method_keywords({key: captured[key] for key in difmap.imaging_settings({})})
 
 
@@ -58,7 +68,7 @@ def test_calibrator_filters_clean_candidates(tmp_path, monkeypatch, method, expe
         raise RuntimeError("captured dispatch")
 
     monkeypatch.setattr(difmap, "calibrate_source", calibrate_source)
-    obs = SimpleNamespace(
+    obs = Observed(
         work_dir=tmp_path, project_code="test", observatory="EVN", gaintables=[],
         config={"imaging": {"method": method, "max_components": 1},
                 "selfcal": {"bayes_models": ["clean", "clean10", "current", "gauss2"]}},
@@ -83,11 +93,11 @@ def test_legacy_selfcal_is_rejected_before_writes(tmp_path, imaging, entrypoint)
     """Old calibrator policies must not reach an apply, split, or report overwrite."""
     image_dir = tmp_path / "images"
     image_dir.mkdir()
-    path = image_dir / "test_source.search.json"
+    path = image_dir / "test_pcal_source.search.json"
     if imaging is not None:
         path.write_text(json.dumps({"imaging": imaging}))
     before = path.read_bytes() if path.exists() else None
-    obs = SimpleNamespace(
+    obs = Observed(
         work_dir=tmp_path, project_code="test", config={}, gaintables=[],
         _state=SimpleNamespace(completed=lambda: ["selfcal_source"], should_run=lambda *a, **kw: False),
         _backend=SimpleNamespace(requires_data_files=True),
@@ -107,8 +117,8 @@ def test_current_selfcal_policy_is_reusable(tmp_path):
     settings = difmap.imaging_settings({})
     image_dir = tmp_path / "images"
     image_dir.mkdir()
-    (image_dir / "test_source.search.json").write_text(json.dumps({"imaging": difmap.method_keywords(settings)}))
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test",
+    (image_dir / "test_pcal_source.search.json").write_text(json.dumps({"imaging": difmap.method_keywords(settings)}))
+    obs = Observed(work_dir=tmp_path, project_code="test",
                           gaintables=[SimpleNamespace(step="selfcal_source")])
     _require_current_selfcal(obs, settings)
 
@@ -128,12 +138,12 @@ def test_stale_calibration_error_preserves_step_context():
 
 def test_stale_policy_guard_raises_fatal_subtype(tmp_path):
     """Missing provenance emits the subtype that pipeline handlers must re-raise."""
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test",
+    obs = Observed(work_dir=tmp_path, project_code="test",
                           gaintables=[SimpleNamespace(step="selfcal_source")])
     with pytest.raises(StaleCalibrationError) as caught:
         _require_current_selfcal(obs, difmap.imaging_settings({}))
     assert caught.value.step == "selfcal_source"
-    assert "test_source.search.json" in str(caught.value)
+    assert "test_pcal_source.search.json" in str(caught.value)
     assert "--scratch" in str(caught.value)
     assert "--force alone cannot" in str(caught.value)
 
@@ -141,7 +151,7 @@ def test_stale_policy_guard_raises_fatal_subtype(tmp_path):
 @pytest.mark.parametrize("policy", [None, {}, {"method": "unverified"}, {"method": "modelfit", "revision": -1}])
 def test_registered_joint_table_requires_current_sidecar(tmp_path, policy):
     """A chain entry alone cannot prove a joint refinement used verified parametric input."""
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test",
+    obs = Observed(work_dir=tmp_path, project_code="test",
                           gaintables=[SimpleNamespace(step="joint_source", field="source")])
     path = tmp_path / "selfcal/test.source.joint.json"
     path.parent.mkdir()
@@ -157,7 +167,7 @@ def test_registered_joint_table_requires_current_sidecar(tmp_path, policy):
 
 def test_completed_joint_state_requires_sidecar(tmp_path):
     """Completed joint steps are validated even when their table is absent."""
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test", gaintables=[],
+    obs = Observed(work_dir=tmp_path, project_code="test", gaintables=[],
                           _state=SimpleNamespace(completed=lambda: ["joint_source"]))
     with pytest.raises(StaleCalibrationError) as caught:
         _require_current_selfcal(obs, difmap.imaging_settings({}))
@@ -172,14 +182,14 @@ def test_current_joint_sidecar_is_reusable(tmp_path):
     path.parent.mkdir()
     path.write_text(json.dumps({"model_policy": {"method": "modelfit",
                                                 "revision": difmap.method_keywords(settings)["revision"]}}))
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test",
+    obs = Observed(work_dir=tmp_path, project_code="test",
                           gaintables=[SimpleNamespace(step="joint_source", field="source")])
     _require_current_selfcal(obs, settings)
 
 
 def test_joint_records_do_not_block_explicit_clean(tmp_path):
     """The provenance guard remains inactive under the explicit opt-in CLEAN policy."""
-    obs = SimpleNamespace(work_dir=tmp_path, project_code="test",
+    obs = Observed(work_dir=tmp_path, project_code="test",
                           gaintables=[SimpleNamespace(step="joint_source", field="source")])
     settings = difmap.imaging_settings({})
     settings["method"] = "clean"

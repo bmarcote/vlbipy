@@ -107,11 +107,12 @@ The combination writes to `<cwd>/combined`:
 |---|---|
 | `selfcal/<name>.<calibrator>.joint.mod` | model of the phase calibrator from all epochs together (+ its images and `.json`) |
 | `<code>/selfcal/<code>.<calibrator>.joint*` | per-epoch refinement against that model: the gain table and its report |
-| `data/<name>_<source>.ms` | the calibrated epochs of each source, concatenated |
-| `images/<name>_<source>.robust*.fits` | image of all epochs together (+ PNG preview) |
+| `data/<name>_<role>_<source>.ms` | the calibrated epochs of each source, concatenated |
+| `images/<name>_<role>_<source>.robust*.fits` | image of all epochs together (+ PNG preview) |
 | `<name>.campaign.json` | fluxes per epoch, accepted steps, image statistics of every epoch before and after |
 | `html/index.html` | campaign pages: images of every epoch per source and robust value, the calibrated-data plots side by side, light curves and astrometry (positions per epoch, proper-motion fit), one colour per epoch along time; rebuilt by `vlbipy report` with several projects |
 
-`<name>` is what the project codes have in common (`V589`). The sources are
+`<name>` is what the project codes have in common (`V589`), `<role>` is `target`, `pcal`, `fringefinder` or
+`check`. The sources are
 declared once for the campaign; an epoch that did not observe one of them
 simply ignores it. `merge()` remains for the in-memory dummy backend only.

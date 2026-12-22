@@ -41,6 +41,7 @@ import numpy as np
 
 from ..casacore_format import flatspectra
 from ..logging_utils import get_logger
+from ..products import product_name
 from .workers import run_jobs
 
 logger = get_logger()
@@ -662,7 +663,7 @@ def _read_checkpoint(checkpoint: Path, digest: str) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Optional[int] = None,
                    workers: Optional[int] = None, specframe: str = "GEO", overwrite: bool = False, prefer=(),
-                   keep=()) -> dict:
+                   keep=(), roles: Optional[dict] = None) -> dict:
     """Convert FITS-IDI files into the Multi-MS ``mms`` (``importfitsidi(constobsid=True, scanreindexgap_s=
     scan_gap, specframe=specframe)`` + ``partition(createmms=True)``).
 
@@ -682,13 +683,15 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
     prefer, keep : iterable of str
         With several phase centres: the sources to leave in ``mms`` as the target of their pointing, and those that
         stay in it in any case (:func:`vlbipy.solvers.phase_centres.divide_rows`).
+    roles : dict
+        ``{source: role}``, for the names of the sets of the other phase centres: one without a role is a target.
 
     Returns
     -------
     dict
         ``rows``, ``parts``, ``scans``, ``seconds``, ``repeated`` (rows left out because an earlier correlator pass
         has them) and ``phase_centres`` (what :data:`vlbipy.solvers.phase_centres.RECORD_FILENAME` holds: the
-        sources written to ``<stem of mms>_<source>.mms`` beside ``mms``).
+        sources written to ``<stem of mms>_<role>_<source>.mms`` beside ``mms``).
     """
     from . import phase_centres
     from .idi_subtables import read_idi_setup
@@ -737,7 +740,8 @@ def import_fitsidi(idi_files: list, mms, *, scan_gap: float = 15.0, nparts: Opti
     record = {}
     for field, rows in division["centres"].items():
         reference = division["reference"][field]
-        path = mms.with_name(f"{mms.stem}_{names[field]}{mms.suffix}")
+        role = next((role for name in (names[field], names[reference]) if (role := (roles or {}).get(name))), "target")
+        path = mms.with_name(f"{product_name(mms.stem, names[field], role)}{mms.suffix}")
         for stale in (path, path.with_name(f"{path.name}.flagversions")):
             shutil.rmtree(stale, ignore_errors=True)
         one = write(path, rows)

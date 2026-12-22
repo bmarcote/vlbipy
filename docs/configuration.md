@@ -312,7 +312,7 @@ Controls `obs.selfcal`. Not implemented for the CASA backend yet — see
 | `ampphase_rounds` | int | `5` | Number of amplitude+phase self-calibration iterations |
 | `convergence_threshold` | float | `0.05` | Stop iterating when dynamic range improvement falls below this fraction |
 | `model` | string | `"modelfit"` | What the calibrators are self-calibrated against. `"modelfit"`: Gaussians fitted to the visibilities as they are calibrated. `"closure"`: Gaussians fitted with the station gains eliminated (difmapy `closurefit`, from the closure phases and amplitudes), so no station error is in the model; a model that does not describe the closures (reduced chi-squared above 5) is not used, and the calibrators' images start from it when it fits better. Components whose flux is not the same in independent parts of the data are left out. Takes about a minute more per calibrator |
-| `targets` | string or bool | `"auto"` | Self-calibration of the targets on themselves. `"auto"`: the targets whose signal-to-noise in one scan exceeds `target_min_snr` on three quarters of the long baselines (beyond half of the longest); `true`: every target; `false`: none. Against a model fitted to their closures, whatever `model` says: phases per scan, then `fast_solints`, then `target_amplitude`. Kept only when the dynamic range rises and the closures fit no worse. The positions stay those of the phase-referenced image, kept as `images/<code>_<source>.phaseref.fits` |
+| `targets` | string or bool | `"auto"` | Self-calibration of the targets on themselves. `"auto"`: the targets whose signal-to-noise in one scan exceeds `target_min_snr` on three quarters of the long baselines (beyond half of the longest); `true`: every target; `false`: none. Against a model fitted to their closures, whatever `model` says: phases per scan, then `fast_solints`, then `target_amplitude`. Kept only when the dynamic range rises and the closures fit no worse. The positions stay those of the phase-referenced image, kept as `images/<code>_target_<source>.phaseref.fits` |
 | `target_min_snr` | float | `20.0` | That signal-to-noise |
 | `target_amplitude` | bool | `true` | One amplitude per antenna and subband after the phases, kept when it beats the phases alone |
 | `fast_solints` | list | `["2min", "1min", "30s"]` | Phase solution intervals tried within the scans at the end, on a source whose phases are not transferred (the fringe finders, a target self-calibrated on itself); each is kept when it lowers chi-squared by more than its extra solutions would on noise. `[]`: never |
@@ -360,7 +360,7 @@ Controls `obs.export.per_source`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `split_per_source` | bool | `true` | Write each source to its own MS file |
+| `split_per_source` | bool | `true` | Write each source to its own MS file, `calibrated_data/<code>_<role>_<source>.ms` (role: `target`, `pcal`, `fringefinder`, `check`) |
 | `export_uvfits` | bool | `false` | Also write a UVFITS copy of each split MS (`obs.export.uvfits(source)` writes one on demand). |
 | `time_average` | string | `"10s"` | Time averaging interval of the split and UVFITS. Empty = no averaging. |
 | `channel_average` | int | `-1` | Channel averaging of calibrators and check sources. `-1` = one channel per subband; `N` = average N channels (a subband with fewer is left as is); `1` = keep all. |

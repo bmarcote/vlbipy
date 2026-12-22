@@ -74,7 +74,8 @@ project code; for a single project it returns the value itself.
 ├── caltables/                calibration tables
 ├── caltables.txt             CASA cal library: what was applied, in order
 ├── callibs/                  one cal library per solve: what it solved on top of
-├── calibrated_data/          per-source MS + UVFITS
+├── calibrated_data/          per-source MS + UVFITS: <code>_<role>_<source>.ms
+├── images/                   per-source images: <code>_<role>_<source>.robust*.fits
 ├── plots/
 │   ├── raw/                  before calibration
 │   ├── caltables/            the solutions themselves
@@ -84,6 +85,12 @@ project code; for a single project it returns the value itself.
 ├── .pipeline_state.json      which steps have completed
 └── .caltables.json           the calibration chain, so a resumed run can rebuild it
 ```
+
+The role of the source is in the name of the files that hold its data or its images: `target`, `pcal` (phase
+calibrator), `fringefinder` or `check` (also `ampcal` and `polcal`), as in `rsm07_target_3C395.uvfits` or
+`rsm07_pcal_J1848+3219.robust0.fits`. A source without a role has none in the name. The files of a project made by an
+older version, or of a source whose role was changed, are read under the name they have, and renamed when they are
+written again. In Python, `obs.product("calibrated_data", "3C395", ".ms")` is the path of one of them.
 
 Nothing is written outside the project directory: CASA's log is redirected into
 `logs/` and any stray `casa*.log` is swept up, so the directory you launch from

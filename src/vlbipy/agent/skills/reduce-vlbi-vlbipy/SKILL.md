@@ -36,12 +36,12 @@ proprietary data, `--obsdate` if the date cannot be resolved). Products go into 
 | Path | Content |
 |---|---|
 | `CODE.ms` (Multi-MS) | imported data; CORRECTED_DATA written once, by the final apply |
-| `CODE_SOURCE.mms` (dask-ms), `CODE_2_1.mms` (CASA), `.phase_centres.json` | several phase centres: one Multi-MS per position other than the target (CASA: per correlator pass, with its calibrators), and their list |
+| `CODE_target_SOURCE.mms` (dask-ms), `CODE_2_1.mms` (CASA), `.phase_centres.json` | several phase centres: one Multi-MS per position other than the target (CASA: per correlator pass, with its calibrators), and their list |
 | `caltables/`, `.caltables.json`, `callibs/` | calibration tables, the persisted chain, per-solve priors |
 | `plots/`, `plots/ai/` | diagnostic and calibration-table plots |
 | `ai/` | AI-mode reports (`*.prediagnostic.json`, `*.features.jsonl`, distribution flag lists) |
 | `selfcal/` | difmapy sessions, gain records (`*.gains.json`), pre-self-cal radplot snapshots |
-| `calibrated_data/`, `images/` | per-source split MS/UVFITS, FITS images and search results |
+| `calibrated_data/`, `images/` | per-source split MS/UVFITS, FITS images and search results, named `CODE_ROLE_SOURCE.*` with the role `target`, `pcal`, `fringefinder` or `check` (older projects: `CODE_SOURCE.*`) |
 | `html/`, `summary.md`, `CODE.ipynb` | report, summary and notebook |
 | `.pipeline_state.json`, `.project.json`, `.run_warnings.json` | step state, project record, accumulated warnings |
 
@@ -84,7 +84,7 @@ Undeclared roles are inferred from the schedule structure (`.source_roles.json`)
 | `[calibration.emerlin] enabled`, `hold_reference` | e-MERLIN flux scale on 3C286 (amplitudes only; skipped with fewer than 3 e-MERLIN antennas with data on it); Jb is solved with the outstations unless `hold_reference` |
 | `[phase_referencing] strategy`, `inverse` | how calibrator phases reach targets; inverse phase referencing (`--inverse-phaseref`) |
 | `[phase_referencing] rates`, `max_separation` | `connect`: phases connected between calibrator scans on the turn the median rates predict; targets and check sources further than `max_separation` (10 deg) are not phase-referenced. Only targets and check sources ever take the phase calibrator's solutions |
-| `[selfcal] targets`, `target_min_snr` | `"auto"`: a target with signal-to-noise 20 per scan on its long baselines is self-calibrated on itself (phases, then station amplitudes; closure model; kept only when it helps); its position is that of `images/<code>_<source>.phaseref.fits` |
+| `[selfcal] targets`, `target_min_snr` | `"auto"`: a target with signal-to-noise 20 per scan on its long baselines is self-calibrated on itself (phases, then station amplitudes; closure model; kept only when it helps); its position is that of `images/<code>_target_<source>.phaseref.fits` |
 | `[selfcal] check_max_separation`, `max_anchor_shift` | check-source refinement from the nearest check source within 1 deg only; a hold of the e-MERLIN amplitudes refused when it moves the rest of the array by more than 20% |
 | `[selfcal] bayes_per_if`, `bayes_if_sigma` | per-station Bayesian gscale with per-subband shrinkage |
 | `[selfcal] transfer_max_misfit` | a fringe finder whose model misses its data by more than this fraction (0.10) keeps its amplitude table; otherwise it goes to every field but the finders solved before it |

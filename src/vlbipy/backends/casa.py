@@ -29,6 +29,7 @@ from ..errors import BackendError, EmptySelectionError
 from ..logging_utils import get_logger, warnings
 from ..models import (Antenna, CalTable, FreqSetup, ObsMetadata, QualityMetrics, Scan, ScanSNRSurvey,
                       Stokes)
+from ..products import find, product_name
 from ..results import Image
 from ..tools import CASA_LOG_ENV, ensure_casa_data_dir, fetch_eop_file, mjdsec2datetime, space_available_gb
 from .base import (TIME_EVOLUTION_CHANNEL_FRACTION, Backend, CalibrationOps, DataOps, ExportOps, FlagOps,
@@ -7142,7 +7143,8 @@ class CasaExportOps(ExportOps):
         return str(target)
 
     def phase_centre(self, project_code: str, source: str, reference: str, ms: str, *, tables: Optional[list] = None,
-                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None) -> str:
+                     chanbin: int = -1, timebin: str = "", metadata: Optional[ObsMetadata] = None,
+                     outputvis: str = "") -> str:
         """Split the phase centre ``source`` from its own measurement set ``ms`` (a name in the working directory),
         calibrated as ``reference``: ``applycal`` with the tables, fields and interpolation that ``reference`` gets
         from ``tables``, then its flags and weights (:func:`vlbipy.solvers.phase_centres.copy_state`)."""
@@ -7176,7 +7178,7 @@ class CasaExportOps(ExportOps):
             warnings.warn(f"{project_code}: {stats['unmatched']} of {stats['rows']} rows of {source} have no "
                           f"counterpart in {reference}; flagged, their calibration is not known")
         return CasaExportOps.ms(self, project_code, source, chanbin=chanbin, timebin=timebin, metadata=metadata,
-                                vis=str(own))
+                                vis=str(own), outputvis=outputvis)
 
     def ms(self, project_code: str, source: str, *, datacolumn: str = "corrected",
            chanbin: int = -1, timebin: str = "", keepflags: bool = True,
@@ -7202,7 +7204,8 @@ class CasaExportOps(ExportOps):
         keepflags : bool
             Keep flagged rows in the output (False drops them).
         outputvis : str
-            Explicit output path; defaults to ``<code>_<source>.ms``.
+            Output path; defaults to ``<code>_<source>.ms``. ``obs.export`` gives the one with the role of the
+            source in its name (:mod:`vlbipy.products`).
         vis : str
             Split from this measurement set instead of the one of the project.
 
@@ -7214,7 +7217,7 @@ class CasaExportOps(ExportOps):
         ms = Path(vis) if vis else self.backend.ms_path(project_code)
         outdir = self.work_dir / "calibrated_data"
         outdir.mkdir(parents=True, exist_ok=True)
-        target = Path(outputvis) if outputvis else outdir / f"{project_code}_{source}.ms"
+        target = Path(outputvis) if outputvis else outdir / f"{product_name(project_code, source)}.ms"
         if target.exists():
             shutil.rmtree(target)
         params = {"vis": str(ms), "outputvis": str(target), "field": source,
@@ -7428,13 +7431,9 @@ class CasaImagingOps(ImagingOps):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def imagename(self, project_code: str, source: str, robust: float) -> Path:
-        """Return the tclean image-name prefix ``<work_dir>/images/<code>_<source>.robust<r>``."""
-        return self.image_dir() / f"{project_code}_{source}.{robust_tag(robust)}"
-
-    def _vis_for(self, project_code: str, source: str) -> tuple[str, str, str]:
+    def _vis_for(self, project_code: str, source: str, split_ms: str = "") -> tuple[str, str, str]:
         """Return ``(vis, field, datacolumn)``: the split calibrated MS when it exists, else the main MS."""
-        split = self.work_dir / "calibrated_data" / f"{project_code}_{source}.ms"
+        split = Path(split_ms) if split_ms else find(self.work_dir / "calibrated_data", project_code, source, ".ms")
         if split.is_dir():
             return str(split), "", "data"
         return str(self.backend.ms_path(project_code)), source, "corrected"
@@ -7453,10 +7452,11 @@ class CasaImagingOps(ImagingOps):
     def clean(self, project_code: str, source: str, *, robust: float = 0.0, weighting: str = "briggs",
               niter: int = 4000, threshold_sigma: float = 3.0, imsize: Optional[list[int]] = None,
               cell: Optional[str] = None, produce_fits: bool = True, produce_png: bool = True,
-              metadata: Optional[ObsMetadata] = None, savemodel: str = "none", **kwargs) -> Image:
+              metadata: Optional[ObsMetadata] = None, savemodel: str = "none", imagename: str = "",
+              split_ms: str = "", **kwargs) -> Image:
         """Image one source with tclean (mfs, hogbom, Stokes I) and return its :class:`Image`.
 
-        Uses the split calibrated MS ``<work_dir>/calibrated_data/<code>_<source>.ms``
+        Uses the split calibrated MS ``<work_dir>/calibrated_data/<code>_<role>_<source>.ms``
         when present (its DATA column is already calibrated), otherwise the main MS
         with ``field=source`` on CORRECTED_DATA. Cleaning stops at ``niter`` or when the
         residual drops below ``threshold_sigma`` times the dirty-map rms.
@@ -7474,11 +7474,15 @@ class CasaImagingOps(ImagingOps):
         cell : str, optional
             Pixel size as a CASA quantity (default resolution / 5 from the metadata).
         produce_fits : bool
-            Export ``<imagename>.fits``.
+            Export ``<imagename>.robust<r>.fits``.
         produce_png : bool
             Recorded on the Image only; the PNG grid is rendered by the caller per source.
         savemodel : str
             tclean ``savemodel`` (``"none"`` | ``"modelcolumn"`` | ``"virtual"``).
+        imagename : str
+            Path and name of the images, before ``.robust<r>`` (default ``<work_dir>/images/<code>_<source>``).
+        split_ms : str
+            The split calibrated MS, wherever it is.
 
         Returns
         -------
@@ -7487,12 +7491,13 @@ class CasaImagingOps(ImagingOps):
         """
         kwargs.pop("imager", None)
         meta = metadata or self.backend.data.get_metadata(project_code, [], "")
-        vis, field, datacolumn = self._vis_for(project_code, source)
+        vis, field, datacolumn = self._vis_for(project_code, source, split_ms)
         size = [int(v) for v in imsize] if imsize else [self.DEFAULT_IMSIZE, self.DEFAULT_IMSIZE]
         if len(size) == 1:
             size = size * 2
         cell_value = cell or f"{self._cell_mas(meta, min(size)):.4g}mas"
-        name = self.imagename(project_code, source, robust)
+        name = Path(f"{imagename or self.image_dir() / product_name(project_code, source)}.{robust_tag(robust)}")
+        name.parent.mkdir(parents=True, exist_ok=True)
         for stale in name.parent.glob(f"{name.name}.*"):
             shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
         params = {"vis": vis, "imagename": str(name), "field": field, "datacolumn": datacolumn,

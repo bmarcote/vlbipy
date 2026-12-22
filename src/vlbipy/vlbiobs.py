@@ -906,12 +906,12 @@ class VLBIObs:
     def _figures_of_merit(obs: Observation) -> dict:
         """Peak, rms and dynamic range of every source's robust-0 image (from the imaging records), and the
         reduced chi-squared of the calibrators' self-calibrated models."""
-        work = Path(obs.work_dir)
+        from .solvers.phase_centres import load_record
         out: dict = {}
-        for path in sorted((work / "images").glob(f"{obs.project_code}_*.search.json")):
-            name = path.name[len(obs.project_code) + 1:-len(".search.json")]
+        names = [*(obs.metadata.source_names if obs.metadata else obs.sources.names), *load_record(obs.work_dir)]
+        for name in dict.fromkeys(names):
             try:
-                record = json.loads(path.read_text())
+                record = json.loads(obs.product("images", name, ".search.json").read_text())
             except (OSError, ValueError):
                 continue
             images = record.get("images") or {}
@@ -1040,7 +1040,7 @@ class VLBIObs:
             return images
         robust = self.config.get("imaging", {}).get("robust", [-2, 0, 2])
         for name, centre in record.items():
-            split = Path(obs.work_dir) / "calibrated_data" / f"{obs.project_code}_{name}.ms"
+            split = obs.product("calibrated_data", name, ".ms")
             if not split.is_dir() or not (obs._state.should_run(f"clean_{name}", force=force) or name in made):
                 continue
             try:

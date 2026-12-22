@@ -40,7 +40,7 @@ def test_recorded_model_moves_components_back_to_the_original_phase_centre(tmp_p
     record = {"model": {"components": [{"type": "gauss", "flux": 1e-3, "x": 0.5, "y": -0.2, "major": 1.0},
                                        {"type": "gauss", "flux": float("nan"), "x": 0.0, "y": 0.0}]},
               "shift_mas": [120.0, -40.0]}
-    (tmp_path / "images" / "P1_TGT.search.json").write_text(json.dumps(record))
+    (tmp_path / "images" / "P1_target_TGT.search.json").write_text(json.dumps(record))
     components = skymodel.recorded_model(tmp_path, "P1", "TGT")
     assert [(c["x"], c["y"]) for c in components] == [(120.5, -40.2)]
     assert skymodel.recorded_model(tmp_path, "P1", "OTHER") == []
