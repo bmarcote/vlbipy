@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vlbipy"
-version = "0.6.0"
+version = "0.7.0"
 description = "Backend-agnostic VLBI data reduction suite (API-first)"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,18 +23,21 @@ dependencies = [
     # The terminal display of a run (vlbipy pipeline --tui, vlbipy monitor).
     "textual",
     "casatools",
-    "casatasks"
+    "casatasks",
+    # Imaging, self-calibration and the smart outlier flagger. Not on PyPI yet: install it first, from
+    # https://github.com/bmarcote/difmapy (its address here would replace a checkout installed with -e).
+    "difmapy >= 0.7.0",
 ]
 
 [project.optional-dependencies]
-# CASA is part of the core install; the extra keeps `pip install "vlbipy[casa]"` valid.
+# CASA and difmapy are part of the core install; the extras keep `pip install "vlbipy[casa]"` valid.
 casa = ["casatools", "casatasks"]
-# The dask-ms backend (named after a library it no longer uses): difmapy images, numba speeds the calibration up.
-daskms = ["difmapy", "numba"]
-aips = ["parseltongue"]
 difmap = ["difmapy"]
+# The dask-ms backend (named after a library it no longer uses): numba speeds the calibration up.
+daskms = ["numba"]
+aips = ["parseltongue"]
 notebook = ["ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
-all = ["casatools", "casatasks", "parseltongue", "difmapy", "numba",
+all = ["casatools", "casatasks", "parseltongue", "numba",
        "ipykernel", "jupyterlab", "ipywidgets", "plotly", "anywidget"]
 dev = ["pytest", "ruff"]
 

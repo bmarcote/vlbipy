@@ -18,13 +18,17 @@ stub.
 Requires Python >= 3.12.
 
 ```bash
+# difmapy (imaging and self-calibration) first: it is required and not on PyPI yet.
+# It is compiled during the installation, which needs Rust (https://rustup.rs)
+pip install git+https://github.com/bmarcote/difmapy
+
 # Core, with the CASA backend; every run also writes its notebook (<code>.ipynb)
 pip install .
 
 # The same, named explicitly
 pip install ".[casa]"
 
-# With the dask-ms backend: fast calibration, needs CASA as well
+# With numba, which speeds up the calibration of the dask-ms backend
 pip install ".[casa,daskms]"
 
 # To open and run the notebook (JupyterLab, widgets, plotly)

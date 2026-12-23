@@ -73,8 +73,8 @@ anew.
 Imaging and self-calibration always run in difmapy on the per-source split
 measurement sets under this backend: a request for `tclean` or `wsclean`
 (`[imaging] imager`, `--imager`, `obs.clean.tclean()`) is redirected to
-difmapy with a log message. difmapy is installed by the `daskms` extra, with
-numba for the calibration loops.
+difmapy with a log message. The `daskms` extra adds numba, for the calibration
+loops.
 
 ```toml
 [global]

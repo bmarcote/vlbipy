@@ -2,7 +2,9 @@
 
 ## Build & test
 
-- Editable install in `/home/marcote/.venv` (`uv pip install -e .`); `difmapy` is the sibling checkout.
+- Editable install in `/home/marcote/.venv` (`uv pip install -e .`); `difmapy` is the sibling checkout,
+  a required dependency since 0.7.0. It is not on PyPI: installs, and the docs workflow, get it from GitHub first. Not as an
+  address in `pyproject.toml`: that would replace the editable checkout at every install.
 - `python -m pytest tests -q`. The AI mode has its own synthetic-data tests in `tests/test_ai.py`. On the macOS machine use
   `~/.venvs/venv313/bin/python` (the repo's `venv/` has a casacore built against a missing Homebrew library).
 - Tests never reach the network: `tests/conftest.py` makes `tools.download_file`/`fetch_url_text` fail for http(s).

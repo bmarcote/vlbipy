@@ -24,7 +24,8 @@ VLBI data reduction has traditionally required deep familiarity with observatory
 ## Quick Start
 
 ```bash
-# Install with the CASA backend
+# Install difmapy (required, not on PyPI yet), then vlbipy with the CASA backend
+pip install git+https://github.com/bmarcote/difmapy
 pip install "vlbipy[casa]"
 
 # Run the full pipeline

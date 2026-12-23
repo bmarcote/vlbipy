@@ -18,6 +18,17 @@ data reduction.
 
 ## Installation
 
+### difmapy first
+
+vlbipy images and self-calibrates with
+[difmapy](https://github.com/bmarcote/difmapy) (0.7.0 or newer), a required
+dependency that is not on PyPI yet, so install it before vlbipy. It is compiled
+during the installation, which needs [Rust](https://rustup.rs):
+
+```bash
+pip install git+https://github.com/bmarcote/difmapy
+```
+
 ### With the CASA backend (recommended)
 
 ```bash
@@ -47,7 +58,8 @@ or `--backend dask-ms` on the command line.
 Imaging and self-calibration always run in difmapy on the per-source split
 measurement sets under this backend: a request for `tclean` or `wsclean`
 (`[imaging] imager`, `--imager`, `obs.clean.tclean()`) is redirected to
-difmapy with a log message. difmapy is installed by the `daskms` extra.
+difmapy with a log message. The `daskms` extra adds numba, which speeds up the
+calibration loops.
 
 The backend reads and writes the measurement set and the calibration tables
 with vlbipy's own code; despite its name, it does not use the dask-ms library.

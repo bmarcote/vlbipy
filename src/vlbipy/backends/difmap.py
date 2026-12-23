@@ -85,19 +85,21 @@ MODEL_RESIDUAL_PRECISION = 8 * np.finfo(np.float32).eps
 
 
 def _load_difmapy():
-    """Import difmapy lazily so vlbipy imports without it; plots go off-screen."""
+    """Import difmapy when it is first needed; plots go off-screen."""
     import os
     os.environ.setdefault("DIFMAPY_PLOT_MODE", "inline")
     try:
-        import difmapy  # noqa: WPS433 - optional dependency
+        import difmapy  # noqa: WPS433 - not before it is needed
     except ImportError as exc:
-        raise BackendError("imaging and self-calibration need difmapy: pip install vlbipy[difmap]") from exc
+        raise BackendError("imaging and self-calibration need difmapy: "
+                           "pip install git+https://github.com/bmarcote/difmapy") from exc
     # A directory called "difmapy" on sys.path (a source checkout next to the project) imports as an empty
     # namespace package: say so instead of failing later with "module has no attribute 'load'".
     if not hasattr(difmapy, "load"):
         where = ", ".join(str(p) for p in getattr(difmapy, "__path__", [])) or "an unknown location"
         raise BackendError(f"difmapy is not installed: 'import difmapy' found only the directory {where}, not the "
-                           "package. Install it (pip install vlbipy[difmap], or 'pip install -e' on its checkout)")
+                           "package. Install it: pip install git+https://github.com/bmarcote/difmapy, or 'pip install -e' "
+                           "on its checkout")
     _read_and_write_natively()
     return difmapy
 

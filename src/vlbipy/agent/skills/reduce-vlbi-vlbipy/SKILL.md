@@ -16,8 +16,9 @@ and `docs/`: this skill describes the version it ships with.
 ## Install and environment
 
 ```bash
-pip install -e ".[daskms]"       # from a checkout: CASA backend + numpy calibration + difmapy imaging (recommended)
-pip install -e .                 # CASA backend only (no imaging/self-calibration)
+pip install git+https://github.com/bmarcote/difmapy   # first: required (>= 0.7.0), not on PyPI yet; needs Rust
+pip install -e ".[daskms]"       # from a checkout, with numba for the dask-ms calibration (recommended)
+pip install -e .                 # the same without numba
 pip install -e ".[all]"          # + AIPS (ParselTongue, stub), notebook extras
 vlbipy skills install            # make these skills available to your coding agent (see `vlbipy skills --help`)
 ```

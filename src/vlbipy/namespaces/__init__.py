@@ -2586,14 +2586,7 @@ class FlagNamespace(Namespace):
     def smart_enabled(self) -> bool:
         """Whether the pipeline flags with :meth:`smart_outliers` (``[flagging.smart].enabled`` and a backend that
         has it: dask-ms) instead of tfcrop before the calibration and per-baseline outliers after it."""
-        if not (self._smart_config().get("enabled", True) and self._backend.supports("flag", "smart_outliers")):
-            return False
-        import importlib.util
-        if importlib.util.find_spec("difmapy") is None:          # the statistics live in difmapy
-            warnings.warn(f"{self._code}: [flagging.smart] is enabled but difmapy is not installed; the pipeline "
-                          "flags with tfcrop and the per-baseline outlier pass instead")
-            return False
-        return True
+        return bool(self._smart_config().get("enabled", True) and self._backend.supports("flag", "smart_outliers"))
 
     def _smart_fields(self, stage: str) -> list[str]:
         """The fields a pass reads: every calibrator the fringe fit solves on (precal: fringe finders, phase
