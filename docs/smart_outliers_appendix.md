@@ -51,8 +51,8 @@ is the median of each part over the antenna's baselines (the phase part sign-tur
 | Bright sources have tiny thermal noise | Calibrated fringe finder: **34%** flagged (DE 66%, HH 52%), from residual calibration structure | Tolerance floors added in quadrature: 5% amplitude (`floor`), 20% for scan levels (`scan_floor`), 10° phase (`phase_floor`). Floors at 10% brought it to 1.8%; the defaults above are what ships |
 | Noise-free data (simulations, models) | The noise came out NaN | Zero noise is allowed; the floors alone then set the tolerance |
 
-The compiled (numba) medians and the numpy fallback (`DIFMAPY_NUMBA=0`) give identical flags. This is
-tested in `tests/test_outliers.py`.
+The medians are compiled in difmapy's core (until December 2026 they were optional numba kernels beside a numpy
+version, with identical flags). They are tested in difmapy's `tests/test_outliers.py`.
 
 ## 3. Complex values or amplitudes alone on raw data
 
