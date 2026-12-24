@@ -34,6 +34,8 @@ jobs:
       # needs to import the package to read its docstrings.
       - name: Install vlbipy and doc build tools
         run: |
+          # Required by vlbipy, and not on PyPI yet.
+          pip install git+https://github.com/bmarcote/difmapy
           pip install .
           pip install -r docs/requirements.txt
 
